@@ -5,7 +5,10 @@ namespace NoteManager.App.Services;
 public sealed record MarkdownFolderLoadResult(
     IReadOnlyList<NoteItem> Notes,
     int FailedFileCount,
-    EmbeddedMediaVaultIndex MediaIndex);
+    EmbeddedMediaVaultIndex MediaIndex)
+{
+    public IReadOnlyList<string> FailedFilePaths { get; init; } = [];
+}
 
 public static class MarkdownFolderService
 {
@@ -36,7 +39,7 @@ public static class MarkdownFolderService
         var mediaIndex = EmbeddedMediaVaultIndex.Create(normalizedFolder, options);
 
         var notes = new List<NoteItem>(files.Length);
-        var failedFileCount = 0;
+        var failedFilePaths = new List<string>();
 
         foreach (var file in files)
         {
@@ -44,20 +47,19 @@ public static class MarkdownFolderService
             {
                 notes.Add(CreateNote(normalizedFolder, file, mediaIndex));
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                failedFileCount++;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                failedFileCount++;
+                failedFilePaths.Add(file.FullName);
             }
         }
 
-        return new MarkdownFolderLoadResult(notes, failedFileCount, mediaIndex);
+        return new MarkdownFolderLoadResult(notes, failedFilePaths.Count, mediaIndex)
+        {
+            FailedFilePaths = failedFilePaths
+        };
     }
 
-    private static NoteItem CreateNote(
+    internal static NoteItem CreateNote(
         string rootFolder,
         FileInfo file,
         EmbeddedMediaVaultIndex mediaIndex)

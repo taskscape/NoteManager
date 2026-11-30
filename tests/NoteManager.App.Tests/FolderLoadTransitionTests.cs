@@ -157,6 +157,121 @@ public sealed class FolderLoadTransitionTests
         Assert.True(viewModel.SelectedNote.IsDirty);
     }
 
+    [Fact]
+    public async Task NewNote_WhenItsCreationFinishesAfterOpeningAnotherVault_LeavesTheNewVaultOpen()
+    {
+        using var original = new TemporaryNoteFolder();
+        using var destination = new TemporaryNoteFolder();
+        original.WriteNote("first.md", "First");
+        var destinationPath = destination.WriteNote("second.md", "Second");
+        using var creationStarted = new ManualResetEventSlim();
+        using var continueCreation = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel(MarkdownFolderService.LoadFolder, path =>
+        {
+            creationStarted.Set();
+            if (!continueCreation.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release note creation.");
+            }
+
+            Assert.Equal(original.Path, path);
+            return original.WriteNote("Untitled note.md", string.Empty);
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(original.Path);
+        await WaitForIndexAsync(viewModel);
+        var create = viewModel.CreateNewNoteAsync();
+        await WaitForSetAsync(creationStarted);
+        try
+        {
+            Assert.True(await viewModel.TryLoadMarkdownFolderAsync(destination.Path));
+        }
+        finally
+        {
+            continueCreation.Set();
+        }
+        await create;
+
+        Assert.Equal(destination.Path, viewModel.CurrentFolderPath);
+        Assert.Equal(destinationPath, viewModel.SelectedNote!.SourceFilePath);
+        Assert.True(File.Exists(Path.Combine(original.Path, "Untitled note.md")));
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAnOlderSnapshotFinishesLast_KeepsTheNewerSnapshot()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("first.md", "First");
+        using var oldSnapshotTaken = new ManualResetEventSlim();
+        using var releaseOlderSnapshot = new ManualResetEventSlim();
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                oldSnapshotTaken.Set();
+                if (!releaseOlderSnapshot.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release the older refresh.");
+                }
+            }
+
+            return snapshot;
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(viewModel);
+        var older = viewModel.RefreshMarkdownFolderAsync();
+        await WaitForSetAsync(oldSnapshotTaken);
+        var newPath = folder.WriteNote("new.md", "New");
+        try
+        {
+            await viewModel.RefreshMarkdownFolderAsync();
+        }
+        finally
+        {
+            releaseOlderSnapshot.Set();
+        }
+        await older;
+
+        Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == newPath);
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenANoteIsUnreadable_RetriesAndRetainsTheLastGoodRow()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var lockedPath = folder.WriteNote("locked.md", "Initial note");
+        var availablePath = folder.WriteNote("other.md", "Other note");
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            Interlocked.Increment(ref scans);
+            return MarkdownFolderService.LoadFolder(path);
+        });
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, availablePath);
+        await WaitForIndexAsync(viewModel);
+        var original = viewModel.NotesView.Single(note => note.SourceFilePath == lockedPath);
+
+        using (var exclusive = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await viewModel.RefreshMarkdownFolderAsync();
+            await WaitForIndexAsync(viewModel);
+
+            Assert.Equal(3, scans);
+            Assert.Contains(original, viewModel.NotesView);
+            Assert.Contains("unreadable", viewModel.StatusText);
+        }
+
+        File.WriteAllText(lockedPath, "Readable again");
+        await viewModel.RefreshMarkdownFolderAsync();
+        Assert.NotSame(original, viewModel.NotesView.Single(note => note.SourceFilePath == lockedPath));
+        await WaitForIndexAsync(viewModel);
+    }
+
     private static async Task WaitForSetAsync(ManualResetEventSlim gate)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);

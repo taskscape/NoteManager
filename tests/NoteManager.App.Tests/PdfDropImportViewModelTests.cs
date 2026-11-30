@@ -354,6 +354,38 @@ public sealed class PdfDropImportViewModelTests
     }
 
     [Fact]
+    public async Task ImportPdfFilesAsync_UnvisitedRowLoadsAndEmbedsThePdfInThatRow()
+    {
+        var vault = CreateTestRoot();
+        try
+        {
+            var selectedPath = Path.Combine(vault, "current.md");
+            var unvisitedPath = Path.Combine(vault, "unvisited.md");
+            var pdfPath = Path.Combine(vault, "reference.pdf");
+            File.WriteAllText(selectedPath, "Current note");
+            File.WriteAllText(unvisitedPath, "Target note");
+            File.SetLastWriteTimeUtc(unvisitedPath, DateTime.UtcNow.AddDays(-2));
+            File.WriteAllText(pdfPath, "PDF fixture");
+            using var viewModel = new MainViewModel();
+            await viewModel.LoadMarkdownFolderAsync(vault, selectedPath);
+            var target = viewModel.NotesView.Single(note => note.SourceFilePath == unvisitedPath);
+
+            Assert.False(target.IsContentLoaded);
+            Assert.True(viewModel.CanTargetPdfNote(target));
+            await viewModel.ImportPdfFilesAsync(target, [pdfPath], insertionIndex: null);
+            await WaitForIndexAsync(viewModel);
+
+            Assert.Same(target, viewModel.SelectedNote);
+            Assert.Contains("![[reference.pdf]]", File.ReadAllText(unvisitedPath));
+            Assert.Equal("Current note", File.ReadAllText(selectedPath));
+        }
+        finally
+        {
+            DeleteTestRoot(vault);
+        }
+    }
+
+    [Fact]
     public async Task RefreshMarkdownFolderAsync_AddsConvertedNotesAndPreservesTheUnsavedSelection()
     {
         var testRoot = Path.Combine(

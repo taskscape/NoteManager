@@ -2,14 +2,16 @@ using NoteManager.Plugins;
 
 namespace NoteManager.Plugin.DocumentConversion;
 
-public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConversionTrigger
+public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerPluginState, IDocumentConversionTrigger
 {
     public const string DefaultCliExecutablePath =
         @"C:\Program Files\Taskscape\DOC2MD\DOC2MD.Cli.exe";
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _conversionLock = new(1, 1);
+    private readonly HashSet<Task> _manualConversions = [];
     private readonly string _cliExecutablePath;
+    private readonly IDoc2MdProcessRunner? _processRunner;
     private CancellationTokenSource? _cancellation;
     private Task? _scheduler;
     private PluginHostContext? _context;
@@ -21,11 +23,14 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConv
     {
     }
 
-    internal DocumentConversionPlugin(string cliExecutablePath)
+    internal DocumentConversionPlugin(string cliExecutablePath, IDoc2MdProcessRunner? processRunner = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cliExecutablePath);
         _cliExecutablePath = Path.GetFullPath(cliExecutablePath);
+        _processRunner = processRunner;
     }
+
+    public string? InactiveReason { get; private set; }
 
     public PluginMetadata Metadata { get; } = new(
         "document-conversion",
@@ -41,12 +46,12 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConv
         try
         {
             await StopCoreAsync(cancellationToken);
+            InactiveReason = null;
             var options = DocumentConversionOptions.LoadOrCreate(
                 context.ConfigurationDirectory);
             if (!options.Enabled)
             {
-                context.ReportStatus(
-                    "Document Conversion is activated but disabled in its settings file.");
+                InactiveReason = "Disabled in its settings file";
                 return;
             }
 
@@ -61,18 +66,14 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConv
             }
 
             var log = new DocumentConversionLog(context.ConfigurationDirectory);
-            var runner = new Doc2MdProcessRunner(_cliExecutablePath, options);
+            var runner = _processRunner ?? new Doc2MdProcessRunner(_cliExecutablePath, options);
             var service = new DocumentConversionService(runner, log, options);
             _context = context;
             _service = service;
             _log = log;
             _cancellation = new CancellationTokenSource();
-            _scheduler = RunSchedulerAsync(
-                context,
-                options,
-                service,
-                log,
-                _cancellation.Token);
+            var sessionToken = _cancellation.Token;
+            _scheduler = Task.Run(() => RunSchedulerAsync(context, options, service, log, sessionToken));
             context.ReportStatus(
                 $"Document conversion scheduled every {options.IntervalMinutes:N0} minute(s). First scan is starting now.");
         }
@@ -98,25 +99,34 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConv
     public async Task ConvertPendingDocumentsAsync(
         CancellationToken cancellationToken = default)
     {
-        PluginHostContext context;
-        DocumentConversionService service;
-        DocumentConversionLog log;
+        Task conversion;
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
-            context = _context ?? throw new InvalidOperationException(
-                "Document Conversion must be active before it can convert imported documents.");
-            service = _service ?? throw new InvalidOperationException(
-                "Document Conversion is not ready to process imported documents.");
-            log = _log ?? throw new InvalidOperationException(
-                "Document Conversion is not ready to report imported-document progress.");
+            if (_context is not { } context || _service is not { } service
+                || _log is not { } log || _cancellation is not { } session)
+            {
+                return;
+            }
+
+            // Register the job before releasing the lock so StopAsync can cancel and drain it.
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(session.Token, cancellationToken);
+            conversion = Task.Run(async () =>
+            {
+                using (linked)
+                {
+                    await RunConversionAsync(context, service, log, linked.Token);
+                }
+            });
+            _manualConversions.RemoveWhere(task => task.IsCompleted);
+            _manualConversions.Add(conversion);
         }
         finally
         {
             _lifecycleLock.Release();
         }
 
-        await RunConversionAsync(context, service, log, cancellationToken);
+        await conversion;
     }
 
     public async ValueTask DisposeAsync()
@@ -203,27 +213,30 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, IDocumentConv
         var scheduler = _scheduler;
         _cancellation = null;
         _scheduler = null;
-        cancellation?.Cancel();
-
+        var operations = _manualConversions.ToList();
+        _manualConversions.Clear();
         if (scheduler is not null)
         {
-            try
-            {
-                await scheduler.WaitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (
-                cancellation?.IsCancellationRequested == true
-                || cancellationToken.IsCancellationRequested)
-            {
-                // Expected when plugin activity is being stopped.
-            }
+            operations.Add(scheduler);
         }
 
-        cancellation?.Dispose();
-        // A stopped plugin must not accept an import-triggered conversion with its previous vault context.
         _context = null;
         _service = null;
         _log = null;
+        cancellation?.Cancel();
+        try
+        {
+            await Task.WhenAll(operations).WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (
+            cancellation?.IsCancellationRequested == true || cancellationToken.IsCancellationRequested)
+        {
+            // Cancellation is expected when the session or the caller is stopping.
+        }
+        finally
+        {
+            cancellation?.Dispose();
+        }
     }
 
 }

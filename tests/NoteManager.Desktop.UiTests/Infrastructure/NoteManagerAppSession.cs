@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
@@ -12,21 +13,24 @@ internal sealed class NoteManagerAppSession : IDisposable
 {
     private readonly UIA3Automation _automation;
     private readonly Application _application;
+    private readonly string? _automationPipeName;
     private bool _disposed;
 
     private NoteManagerAppSession(
         Application application,
         UIA3Automation automation,
-        Window mainWindow)
+        Window mainWindow,
+        string? automationPipeName)
     {
         _application = application;
         _automation = automation;
         MainWindow = mainWindow;
+        _automationPipeName = automationPipeName;
     }
 
     public Window MainWindow { get; }
 
-    public static NoteManagerAppSession Launch(string folderPath)
+    public static NoteManagerAppSession Launch(string folderPath, bool enableAutomation = false)
     {
         var startInfo = new ProcessStartInfo(UiTestPaths.ApplicationExecutable)
         {
@@ -36,6 +40,12 @@ internal sealed class NoteManagerAppSession : IDisposable
         };
         startInfo.ArgumentList.Add("--folder");
         startInfo.ArgumentList.Add(folderPath);
+        var automationPipeName = enableAutomation ? $"nm-ui-{Guid.NewGuid():N}"[..32] : null;
+        if (automationPipeName is not null)
+        {
+            startInfo.ArgumentList.Add("--automation-pipe");
+            startInfo.ArgumentList.Add(automationPipeName);
+        }
 
         var application = Application.Launch(startInfo);
         var automation = new UIA3Automation();
@@ -50,7 +60,8 @@ internal sealed class NoteManagerAppSession : IDisposable
             var session = new NoteManagerAppSession(
                 application,
                 automation,
-                mainWindow);
+                mainWindow,
+                automationPipeName);
             session.WaitForByAutomationId("SearchBox");
             return session;
         }
@@ -239,19 +250,39 @@ internal sealed class NoteManagerAppSession : IDisposable
             () => WaitForByAutomationId("SortNotesButton").IsEnabled == expected,
             $"sort button enabled state to be {expected}");
 
-    public void SelectNavigationItem(string itemName)
+    public async Task<string?> ChangeFolderAsync(string path)
     {
-        var list = WaitForByAutomationId("NavigationList").AsListBox();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new NamedPipeClientStream(".", _automationPipeName
+            ?? throw new InvalidOperationException("Launch the app with automation enabled."),
+            PipeDirection.InOut, PipeOptions.Asynchronous);
+        await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
+        using var writer = new StreamWriter(client, leaveOpen: true);
+        using var reader = new StreamReader(client, leaveOpen: true);
+        await writer.WriteLineAsync($"folder|{path}".AsMemory(), timeout.Token).ConfigureAwait(false);
+        await writer.FlushAsync(timeout.Token).ConfigureAwait(false);
+        return await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    public void SelectNote(string fileName)
+        => SelectListItem("NotesList", fileName);
+
+    public void SelectNavigationItem(string itemName)
+        => SelectListItem("NavigationList", itemName);
+
+    private void SelectListItem(string listId, string itemName)
+    {
+        var list = WaitForByAutomationId(listId).AsListBox();
         var item = UiWait.UntilNotNull(
             () => FindContainingListBoxItem(
                 list.FindFirstDescendant(conditionFactory =>
                     conditionFactory.ByName(itemName))),
-            $"navigation item '{itemName}'");
+            $"item '{itemName}' in '{listId}'");
         item.ScrollIntoView();
         item.Select();
         UiWait.Until(
             () => item.IsSelected,
-            $"navigation item '{itemName}' to be selected");
+            $"item '{itemName}' to be selected");
     }
 
     public string DumpAutomationTree()

@@ -147,6 +147,50 @@ public sealed class GitSynchronizationServiceTests
     }
 
     [Fact]
+    public async Task SynchronizeAsync_CompletesWhenItsLogDirectoryIsUnavailable()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        File.WriteAllText(Path.Combine(repository.WorkingCopy, "note.md"), "update despite blocked log");
+        var config = Directory.CreateDirectory(Path.Combine(repository.WorkingCopy, ".note", "git-test")).FullName;
+        File.WriteAllText(Path.Combine(config, "logs"), "log directory is unavailable");
+        var context = new PluginHostContext(repository.WorkingCopy, config, _ => Task.FromResult(true), _ => { });
+        var service = new GitSynchronizationService(
+            new GitProcessRunner("git", TimeSpan.FromSeconds(30)), new GitSynchronizationLog(config));
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        repository.CloneForVerification();
+        Assert.Equal("update despite blocked log", File.ReadAllText(Path.Combine(repository.VerificationCopy, "note.md")));
+    }
+
+    [Fact]
+    public async Task Scheduler_RetriesAfterARecoverableCycleFailure()
+    {
+        using var repository = new DisposableGitRepository();
+        var config = Directory.CreateDirectory(Path.Combine(repository.WorkingCopy, ".note", "git-test")).FullName;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var statuses = new List<string>();
+        var context = new PluginHostContext(repository.WorkingCopy, config, _ => Task.FromResult(true), statuses.Add);
+        var cycles = 0;
+
+        await GitIntegrationPlugin.RunCyclesAsync(context, TimeSpan.Zero, _ =>
+        {
+            if (++cycles == 1)
+            {
+                throw new IOException("Temporary failure");
+            }
+
+            cancellation.Cancel();
+            return Task.CompletedTask;
+        }, new GitSynchronizationLog(config), cancellation.Token);
+
+        Assert.Equal(2, cycles);
+        Assert.Contains("Temporary failure", Assert.Single(statuses));
+    }
+
+    [Fact]
     public async Task SynchronizeAsync_RefreshesDocumentsAfterPullBeforeAPushFailure()
     {
         if (!GitIsAvailable())

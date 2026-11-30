@@ -2,13 +2,15 @@ using NoteManager.Plugins;
 
 namespace NoteManager.Plugin.GitIntegration;
 
-public sealed class GitIntegrationPlugin : INoteManagerPlugin
+public sealed class GitIntegrationPlugin : INoteManagerPlugin, INoteManagerPluginState
 {
     internal const string PluginId = "git-integration";
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private CancellationTokenSource? _cancellation;
     private Task? _scheduler;
+
+    public string? InactiveReason { get; private set; }
 
     public PluginMetadata Metadata { get; } = new(
         PluginId,
@@ -24,12 +26,12 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin
         try
         {
             await StopCoreAsync(cancellationToken);
+            InactiveReason = null;
             var options = GitSynchronizationOptions.LoadOrCreate(
                 context.ConfigurationDirectory);
             if (!options.Enabled)
             {
-                GitSynchronizationIndicators.ReportError(context);
-                context.ReportStatus("Git Integration is activated but disabled in its settings file.");
+                InactiveReason = "Disabled in its settings file";
                 return;
             }
 
@@ -89,37 +91,48 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin
                 log,
                 options.CommitMessagePrefix);
 
-            try
+            await RunCyclesAsync(
+                context,
+                TimeSpan.FromMinutes(options.IntervalMinutes),
+                token => service.SynchronizeAsync(context, token),
+                log,
+                cancellationToken);
+        }
+    }
+
+    internal static async Task RunCyclesAsync(
+        PluginHostContext context,
+        TimeSpan interval,
+        Func<CancellationToken, Task> synchronizeAsync,
+        GitSynchronizationLog log,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
             {
-                while (true)
-                {
-                    await Task.Delay(
-                        TimeSpan.FromMinutes(options.IntervalMinutes),
-                        cancellationToken);
-                    await service.SynchronizeAsync(context, cancellationToken);
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                // Deactivation, a folder switch, or shutdown ends this scheduler.
-            }
-            catch (Exception exception)
-            {
-                GitSynchronizationIndicators.ReportError(context);
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Delay(interval, cancellationToken);
                 try
                 {
-                    await log.WriteAsync(
-                        $"Git synchronization scheduler stopped: {exception.Message}",
-                        CancellationToken.None);
+                    await synchronizeAsync(cancellationToken);
                 }
-                catch
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    // The UI status remains the final fallback when logging fails.
+                    throw;
                 }
-
-                context.ReportStatus(
-                    $"Git synchronization stopped: {exception.Message}");
+                catch (Exception exception)
+                {
+                    var message = $"Git synchronization failed. The next scheduled cycle will retry. {exception.Message}";
+                    GitSynchronizationIndicators.ReportError(context);
+                    await log.TryWriteAsync(message, CancellationToken.None);
+                    context.ReportStatus(message);
+                }
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Deactivation, a folder switch, or shutdown ends this scheduler.
         }
     }
 

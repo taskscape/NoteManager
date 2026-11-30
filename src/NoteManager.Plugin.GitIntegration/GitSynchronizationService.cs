@@ -248,7 +248,7 @@ public sealed class GitSynchronizationService(
                 : result.WasCancelled
                     ? "cancelled"
                     : $"exit {result.ExitCode}: {Bound(result.StandardError)}";
-        await log.WriteAsync(
+        await log.TryWriteAsync(
             $"git {command} -> {detail} ({result.Duration.TotalMilliseconds:N0} ms)",
             CancellationToken.None);
         return result;
@@ -276,7 +276,7 @@ public sealed class GitSynchronizationService(
         string message,
         CancellationToken cancellationToken)
     {
-        await log.WriteAsync(message, cancellationToken);
+        await log.TryWriteAsync(message, cancellationToken);
         context.ReportStatus(message);
     }
 

@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using NoteManager.App.Models;
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using Xunit;
 
@@ -120,6 +121,34 @@ public sealed class ExternalSaveConflictTests
         Assert.Equal("newer external revision", File.ReadAllText(notePath));
         Assert.Equal("local draft", viewModel.SelectedNote.PlainTextContent);
         Assert.True(viewModel.SelectedNote.IsDirty);
+    }
+
+    [Fact]
+    public void AtomicSave_WhenAnotherWriterReplacesTheCheckedPath_RestoresThatRevision()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("note.md", "Original");
+        var competingPath = folder.WriteNote("external.md", "External update");
+        var discardedPath = Path.Combine(folder.Path, "original-copy");
+        void ReplaceFromOutside()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                File.Replace(competingPath, notePath, discardedPath);
+            }
+            else
+            {
+                File.Move(competingPath, notePath, overwrite: true);
+            }
+        }
+
+        var conflict = Assert.Throws<NoteSaveConflictException>(() => AtomicNoteFile.Replace(
+            notePath, "Local draft", contents => contents == "Original", ReplaceFromOutside));
+
+        Assert.Equal(NoteSaveConflictKind.ExternalModification, conflict.Kind);
+        Assert.Equal("External update", conflict.ExternalContent);
+        Assert.Equal("External update", File.ReadAllText(notePath));
+        Assert.Empty(Directory.EnumerateFiles(folder.Path, "*.recovery"));
     }
 
     private static async Task WaitForIndexAsync(MainViewModel viewModel)

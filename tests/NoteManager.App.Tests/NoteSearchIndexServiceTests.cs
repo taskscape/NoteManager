@@ -383,6 +383,25 @@ public sealed class NoteSearchIndexServiceTests
     }
 
     [Fact]
+    public void UpdateIndex_DetectsChangedContentEvenWithUnchangedSizeAndTimestamp()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("revision.md", "alphafact", modifiedDaysAgo: 1);
+        var path = Path.Combine(folder.Path, "revision.md");
+        var timestamp = File.GetLastWriteTimeUtc(path);
+        folder.UpdateIndex();
+
+        File.WriteAllText(path, "betafacts");
+        File.SetLastWriteTimeUtc(path, timestamp);
+        Assert.Equal(1, NoteSearchIndexService.UpdateIndex(folder.Path, null, default).UpdatedFiles);
+
+        Assert.Empty(NoteSearchIndexService.Search(folder.Path, "alphafact", 10, default).Hits);
+        Assert.Equal(path, Assert.Single(NoteSearchIndexService.Search(folder.Path, "betafacts", 10, default).Hits).Path);
+        Assert.Equal(0, NoteSearchIndexService.UpdateIndex(folder.Path, null, default).UpdatedFiles);
+        Assert.Equal(1, NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true).UpdatedFiles);
+    }
+
+    [Fact]
     public void UpdateIndex_RebuildsAnOlderDisposableSchema()
     {
         using var folder = new SearchTestFolder();
@@ -433,7 +452,7 @@ public sealed class NoteSearchIndexServiceTests
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
 
         // Schema version 3 stores a volume-aware primary-key collation for paths.
-        Assert.Equal(3L, (long)(versionCommand.ExecuteScalar() ?? -1L));
+        Assert.Equal(4L, (long)(versionCommand.ExecuteScalar() ?? -1L));
         // The rebuilt index must persist the same identity semantics detected for this test volume.
         Assert.Contains(
             FileSystemPathIdentity.GetComparer(folder.Path).Equals(StringComparer.OrdinalIgnoreCase)

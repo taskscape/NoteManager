@@ -94,21 +94,11 @@ public sealed class DocumentConversionService(
                 document.InputPath);
             context.ReportStatus(
                 $"Converting document {index + 1:N0} of {pendingDocuments.Count:N0}: {relativePath}");
-            var stagingOutput = CreateStagingOutput(document.OutputPath);
+            StagingOutput? stagingOutput = null;
             try
             {
-                string conversionInputPath;
-                try
-                {
-                    conversionInputPath = PrepareTextInput(document, stagingOutput.DirectoryPath);
-                }
-                catch (Exception exception) when (
-                    exception is IOException or UnauthorizedAccessException or InvalidDataException)
-                {
-                    failures++;
-                    await LogItemFailureAsync(relativePath, exception.Message);
-                    continue;
-                }
+                stagingOutput = CreateStagingOutput(document.OutputPath);
+                var conversionInputPath = PrepareTextInput(document, stagingOutput.DirectoryPath);
 
                 var process = await runner.ConvertFileAsync(
                     conversionInputPath,
@@ -170,25 +160,15 @@ public sealed class DocumentConversionService(
                     && item.Succeeded
                     && File.Exists(stagingOutput.OutputPath))
                 {
-                    try
-                    {
-                        // Complete post-processing while the output is private so failures cannot affect a concurrent note.
-                        AppendConversionSourceReference(document, stagingOutput.OutputPath);
-                        AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
-                        if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
-                        {
-                            failures++;
-                            await LogItemFailureAsync(
-                                relativePath,
-                                "the Markdown output path was created by another writer during conversion");
-                            continue;
-                        }
-                    }
-                    catch (Exception exception) when (
-                        exception is IOException or UnauthorizedAccessException)
+                    // Complete post-processing while the output is private so failures cannot affect a concurrent note.
+                    AppendConversionSourceReference(document, stagingOutput.OutputPath);
+                    AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
+                    if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
                     {
                         failures++;
-                        await LogItemFailureAsync(relativePath, exception.Message);
+                        await LogItemFailureAsync(
+                            relativePath,
+                            "the Markdown output path was created by another writer during conversion");
                         continue;
                     }
 
@@ -202,10 +182,18 @@ public sealed class DocumentConversionService(
                     : Bound(process.StandardError);
                 await LogItemFailureAsync(relativePath, failureDetail);
             }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                failures++;
+                await LogItemFailureAsync(relativePath, exception.Message);
+            }
             finally
             {
-                // Each operation cleans only its own private staging directory, never a shared output location.
-                CleanupStagingOutput(stagingOutput);
+                if (stagingOutput is not null)
+                {
+                    CleanupStagingOutput(stagingOutput);
+                }
             }
         }
 

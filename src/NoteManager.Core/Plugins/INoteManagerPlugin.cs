@@ -12,6 +12,14 @@ public interface INoteManagerPlugin : IAsyncDisposable
 }
 
 /// <summary>
+/// Distinguishes a configured inactive plugin from a plugin that started successfully.
+/// </summary>
+public interface INoteManagerPluginState
+{
+    string? InactiveReason { get; }
+}
+
+/// <summary>
 /// Lets the desktop request an immediate conversion after it imports a document.
 /// </summary>
 public interface IDocumentConversionTrigger

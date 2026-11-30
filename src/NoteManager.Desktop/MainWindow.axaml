@@ -268,18 +268,12 @@
               <ListBox.ItemTemplate>
                 <DataTemplate>
                   <!-- Row drops are handled by the row so an unselected note becomes the explicit PDF target. -->
-                  <Border Padding="0,0,0,14"
+                  <Border Padding="0,0,0,5"
                           AutomationProperties.Name="{Binding Title}"
                           BorderBrush="{DynamicResource BorderBrush}"
                           BorderThickness="0,0,0,1"
                           DragDrop.DragOver="NoteRow_OnDragOver"
                           DragDrop.Drop="NoteRow_OnDrop">
-                    <StackPanel Spacing="5">
-                      <TextBlock FontSize="15"
-                  <Border Padding="0,0,0,5"
-                          AutomationProperties.Name="{Binding Title}"
-                          BorderBrush="{DynamicResource BorderBrush}"
-                          BorderThickness="0,0,0,1">
                     <StackPanel Spacing="2">
                       <TextBlock FontSize="11"
                                  FontWeight="SemiBold"
@@ -430,7 +424,7 @@
                              IsReadOnly="True"
                              Text="{Binding PendingSaveConflict.ExternalContent}"
                              TextWrapping="Wrap"
-                             Watermark="The file was deleted outside NoteManager." />
+                             PlaceholderText="The file was deleted outside NoteManager." />
                     <StackPanel HorizontalAlignment="Right"
                                 Orientation="Horizontal"
                                 Spacing="7">
@@ -465,6 +459,7 @@
                                TextWrapping="Wrap" />
                     <Button HorizontalAlignment="Right"
                             Classes="editorAction"
+                            AutomationProperties.AutomationId="RetryLoadSelectedNote"
                             Command="{Binding RetryLoadSelectedNoteCommand}">
                       <TextBlock Text="Retry reading note" />
                     </Button>
@@ -496,6 +491,8 @@
                              FontFamily="avares://Avalonia.Fonts.Inter/Assets#Inter"
                              FontSize="{StaticResource NoteContentFontSize}"
                              LineHeight="19"
+                             AutomationProperties.AutomationId="MarkdownEditor"
+                             IsEnabled="{Binding CanEditSelectedNote}"
                              TextWrapping="Wrap"
                              VerticalContentAlignment="Top"
                              Text="{Binding SelectedNote.PlainTextContent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />

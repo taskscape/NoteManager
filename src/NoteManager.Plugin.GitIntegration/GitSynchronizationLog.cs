@@ -27,6 +27,18 @@ public sealed class GitSynchronizationLog(string configurationDirectory)
         }
     }
 
+    internal async Task TryWriteAsync(string message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await WriteAsync(message, cancellationToken);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // An unavailable diagnostic log must not interrupt repository synchronization.
+        }
+    }
+
     private void DeleteExpiredLogs()
     {
         var threshold = DateTime.Today.AddMonths(-RetentionMonths);
@@ -42,7 +54,14 @@ public sealed class GitSynchronizationLog(string configurationDirectory)
                     out var date)
                 && date < threshold)
             {
-                File.Delete(path);
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Leave a locked log for the next retention pass and still write the current log.
+                }
             }
         }
     }

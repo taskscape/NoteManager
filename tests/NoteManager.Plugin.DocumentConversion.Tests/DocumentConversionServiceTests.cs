@@ -60,6 +60,40 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Fact]
+    public async Task ConvertPendingAsync_ProcessesOtherDocumentsAfterStagingFails()
+    {
+        using var folder = new TemporaryFolder();
+        var stagingParent = Directory.CreateDirectory(Path.Combine(folder.Path, "unavailable")).FullName;
+        var affected = Path.Combine(stagingParent, "newest.pdf");
+        var unaffected = Path.Combine(folder.Path, "other.pdf");
+        File.WriteAllText(affected, "PDF fixture");
+        File.WriteAllText(unaffected, "Other PDF fixture");
+        File.SetLastWriteTimeUtc(unaffected, DateTime.UtcNow.AddMinutes(-5));
+        var context = CreateContext(folder.Path, status =>
+        {
+            if (status.StartsWith("Converting document 1 ", StringComparison.Ordinal))
+            {
+                Directory.Move(stagingParent, Path.Combine(folder.Path, "moved"));
+                File.WriteAllText(stagingParent, "This path now contains a file");
+            }
+        });
+        var runner = new StubRunner((input, output) =>
+        {
+            Assert.Equal(unaffected, input);
+            File.WriteAllText(output, "converted content");
+            return SuccessResult();
+        });
+
+        var result = await new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new DocumentConversionOptions())
+            .ConvertPendingAsync(context);
+
+        Assert.Equal(1, result.Failures);
+        Assert.Equal(1, result.Converted);
+        Assert.StartsWith("converted content", File.ReadAllText(Path.ChangeExtension(unaffected, ".md")));
+    }
+
+    [Fact]
     public async Task ConvertPendingAsync_AppendsOriginalPdfEmbedAfterExtractedText()
     {
         using var folder = new TemporaryFolder();

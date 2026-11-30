@@ -69,6 +69,84 @@ public sealed class DocumentConversionPluginTests
     }
 
     [Fact]
+    public async Task DisabledConverterExposesInactiveStateAndManualTriggerIsHarmless()
+    {
+        using var folder = new TemporaryFolder();
+        File.WriteAllText(Path.Combine(folder.Path, "settings.json"), """{"Enabled":false}""");
+        await using var plugin = new DocumentConversionPlugin(Path.Combine(folder.Path, "missing.exe"));
+        var context = new PluginHostContext(folder.Path, folder.Path, _ => Task.FromResult(true), _ => { });
+
+        await plugin.StartAsync(context);
+        await plugin.ConvertPendingDocumentsAsync();
+
+        Assert.Equal("Disabled in its settings file", ((INoteManagerPluginState)plugin).InactiveReason);
+    }
+
+    [Fact]
+    public async Task StopAsync_CancelsManualConversionAndWaitsForItToDrain()
+    {
+        using var folder = new TemporaryFolder();
+        var cli = Path.Combine(folder.Path, "converter.exe");
+        File.WriteAllText(cli, string.Empty);
+        var firstScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = new CancelableRunner();
+        var context = new PluginHostContext(
+            folder.Path, Path.Combine(folder.Path, ".note"), _ => Task.FromResult(true),
+            status =>
+            {
+                if (status.StartsWith("Document conversion complete", StringComparison.Ordinal))
+                {
+                    firstScan.TrySetResult();
+                }
+            });
+        await using var plugin = new DocumentConversionPlugin(cli, runner);
+        var deadline = TimeSpan.FromSeconds(10);
+
+        await plugin.StartAsync(context);
+        await firstScan.Task.WaitAsync(deadline);
+        File.WriteAllText(Path.Combine(folder.Path, "manual.pdf"), "PDF fixture");
+        var manual = plugin.ConvertPendingDocumentsAsync();
+        await runner.Started.Task.WaitAsync(deadline);
+        var stopping = plugin.StopAsync();
+        try
+        {
+            await runner.CancellationObserved.Task.WaitAsync(deadline);
+            Assert.False(stopping.IsCompleted);
+        }
+        finally
+        {
+            runner.AllowExit.TrySetResult();
+        }
+
+        await stopping.WaitAsync(deadline);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manual);
+        await plugin.ConvertPendingDocumentsAsync();
+    }
+
+    private sealed class CancelableRunner : IDoc2MdProcessRunner
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CancellationObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource AllowExit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<Doc2MdProcessResult> ConvertFileAsync(
+            string inputPath, string outputPath, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Expected conversion to be canceled.");
+            }
+            finally
+            {
+                CancellationObserved.TrySetResult();
+                await AllowExit.Task;
+            }
+        }
+    }
+
+    [Fact]
     public void DefaultCliExecutablePath_UsesTheDOC2MDInstallerLocation()
     {
         Assert.Equal(

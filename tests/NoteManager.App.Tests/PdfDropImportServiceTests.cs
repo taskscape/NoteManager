@@ -70,6 +70,34 @@ public sealed class PdfDropImportServiceTests
     }
 
     [Fact]
+    public void Import_NestedPdfResolvesTheSameFileInThePreviewAndPublication()
+    {
+        var vault = CreateTestRoot();
+        try
+        {
+            var noteFolder = Directory.CreateDirectory(Path.Combine(vault, "notes")).FullName;
+            var notePath = Path.Combine(noteFolder, "note.md");
+            var intendedFolder = Directory.CreateDirectory(Path.Combine(noteFolder, "files")).FullName;
+            var competingFolder = Directory.CreateDirectory(Path.Combine(vault, "files")).FullName;
+            var intendedPath = Path.Combine(intendedFolder, "report.pdf");
+            File.WriteAllText(intendedPath, "intended file");
+            File.WriteAllText(Path.Combine(competingFolder, "report.pdf"), "other file");
+            var imported = PdfDropImportService.Import(intendedPath, vault, notePath);
+            File.WriteAllText(notePath, imported.MarkdownEmbed);
+
+            var note = Assert.Single(MarkdownFolderService.LoadFolder(vault).Notes);
+            var publication = new InfostackerPublishingService();
+            Assert.Equal("![[./files/report.pdf]]", imported.MarkdownEmbed);
+            Assert.Equal(intendedPath, Assert.Single(note.EmbeddedMediaReferences).ResolvedPath);
+            Assert.Equal(intendedPath, Assert.Single(publication.PreviewAttachments(note, vault, imported.MarkdownEmbed)).ResolvedPath);
+        }
+        finally
+        {
+            Directory.Delete(vault, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Import_ReservedFilename_EscapesLiteralCharactersForEmbed()
     {
         var testRoot = CreateTestRoot();

@@ -234,21 +234,10 @@ public partial class MainWindow : Window
     {
         try
         {
-            var requestedVaultPath = Path.GetFullPath(folder);
-            if (_pluginManager.VaultPath is { } activePluginVaultPath
-                && !requestedVaultPath.Equals(
-                    activePluginVaultPath,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                // Stop old-vault schedulers before ViewModel changes host state, preventing cross-vault callbacks.
-                await _pluginManager.StopAllAsync();
-            }
-
-            await ViewModel.LoadMarkdownFolderAsync(folder);
-            if (ViewModel.IsFolderMode
-                && Path.GetFullPath(folder).Equals(
-                    ViewModel.CurrentFolderPath,
-                    StringComparison.Ordinal))
+            // The old vault and its plugins stay active if the requested load fails.
+            if (await ViewModel.TryLoadMarkdownFolderAsync(folder)
+                && ViewModel.IsOpenVault(folder)
+                && !_shutdownInProgress)
             {
                 _lastOpenedFolderService.TrySave(ViewModel.CurrentFolderPath);
                 if (source == FolderOpenSource.UserSelection)
@@ -318,11 +307,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        var paths = await PickPdfPathsAsync("Import PDF documents");
-        if (paths.Length > 0)
+        try
         {
-            // This command deliberately creates converted notes instead of modifying the selected editor.
-            await ImportPdfDocumentsAsync(paths);
+            var paths = await PickPdfPathsAsync("Import PDF documents");
+            if (paths.Length > 0)
+            {
+                await ImportPdfDocumentsAsync(paths);
+            }
+        }
+        catch (Exception exception)
+        {
+            ReportUnhandled("PDF document picker", exception);
         }
     }
 
@@ -357,20 +352,33 @@ public partial class MainWindow : Window
 
     private async Task ImportPdfDocumentsAsync(IReadOnlyList<string> paths)
     {
-        var importedPdfs = await ViewModel.ImportPdfDocumentsAsync(paths);
-        if (importedPdfs.Length == 0)
+        var vaultPath = ViewModel.CurrentFolderPath;
+        try
         {
-            return;
-        }
+            var importedPdfs = await ViewModel.ImportPdfDocumentsAsync(paths);
+            if (importedPdfs.Length == 0 || !ViewModel.IsOpenVault(vaultPath))
+            {
+                return;
+            }
 
-        if (!await _pluginManager.TriggerDocumentConversionAsync())
+            if (!await _pluginManager.TriggerDocumentConversionAsync(vaultPath) && ViewModel.IsOpenVault(vaultPath))
+            {
+                ViewModel.StatusText =
+                    "PDF documents were imported. Enable Document Conversion to create their Markdown notes.";
+            }
+        }
+        catch (OperationCanceledException)
         {
-            ViewModel.StatusText =
-                "PDF documents were imported. Activate Document Conversion to create their Markdown notes.";
-            return;
+            // A vault switch, plugin deactivation, or shutdown ended the conversion session.
         }
-
-        // The conversion completion callback refreshes the document list and index on the UI thread.
+        catch (Exception exception)
+        {
+            _activityLog.TryWriteUnhandledException("PDF document import", exception);
+            if (ViewModel.IsOpenVault(vaultPath))
+            {
+                ViewModel.StatusText = $"Could not import or convert PDFs: {exception.Message}";
+            }
+        }
     }
 
     private void MainWindow_OnDragOver(object? sender, DragEventArgs e)
@@ -387,6 +395,7 @@ public partial class MainWindow : Window
     private void NoteRow_OnDragOver(object? sender, DragEventArgs e)
     {
         SetPdfDragEffects(e, (sender as Control)?.DataContext as NoteItem);
+        e.Handled = true;
     }
 
     private async void NoteRow_OnDrop(object? sender, DragEventArgs e)
@@ -414,11 +423,10 @@ public partial class MainWindow : Window
         var hasPdf = e.DataTransfer.TryGetFiles()?
             .Select(file => file.TryGetLocalPath())
             .Any(IsPdfPath) == true;
-        e.DragEffects = hasPdf
-                        && (ViewModel.CanImportPdfIntoNote(targetNote)
-                            || ViewModel.CanImportPdfDocuments)
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
+        var canImport = targetNote is { IsMarkdownFile: true }
+            ? ViewModel.CanTargetPdfNote(targetNote)
+            : ViewModel.CanImportPdfDocuments;
+        e.DragEffects = hasPdf && canImport ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
     private async Task HandlePdfDropAsync(
@@ -439,11 +447,11 @@ public partial class MainWindow : Window
         }
 
         e.Handled = true;
-        if (ViewModel.CanImportPdfIntoNote(targetNote))
+        if (targetNote is { IsMarkdownFile: true })
         {
-            // MainViewModel saves the prior draft before switching and revalidates this exact note after copying.
+            // A drop on a note remains a note import even if the body cannot be loaded.
             await ViewModel.ImportPdfFilesAsync(
-                targetNote!,
+                targetNote,
                 paths,
                 insertionIndex);
             return;
@@ -809,11 +817,6 @@ public partial class MainWindow : Window
     }
 
     private bool IsCurrentPluginVault(string vaultPath)
-        => ViewModel.IsFolderMode
-           && !string.IsNullOrWhiteSpace(ViewModel.CurrentFolderPath)
-           // Full paths avoid treating relative spellings of different folders as the same vault.
-           && Path.GetFullPath(vaultPath).Equals(
-               Path.GetFullPath(ViewModel.CurrentFolderPath),
-               StringComparison.OrdinalIgnoreCase);
+        => !string.IsNullOrEmpty(vaultPath) && ViewModel.IsOpenVault(vaultPath);
 
 }

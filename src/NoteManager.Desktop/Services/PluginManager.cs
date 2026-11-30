@@ -134,8 +134,7 @@ public sealed class PluginManager
                 entry.Status = entry.IsEnabled ? "Starting…" : "Available";
                 if (entry.IsEnabled)
                 {
-                    await StartEntryAsync(entry, cancellationToken);
-                    if (!entry.IsRunning)
+                    if (!await TryStartEntryAsync(entry, cancellationToken))
                     {
                         entry.IsEnabled = false;
                         activationChanged |= _enabledPluginIds.Remove(entry.Id);
@@ -177,8 +176,7 @@ public sealed class PluginManager
             if (enabled)
             {
                 entry.Status = "Starting…";
-                await StartEntryAsync(entry, cancellationToken);
-                if (!entry.IsRunning)
+                if (!await TryStartEntryAsync(entry, cancellationToken))
                 {
                     entry.IsEnabled = false;
                     throw new InvalidOperationException(entry.Status);
@@ -217,12 +215,22 @@ public sealed class PluginManager
         }
     }
 
-    public async Task<bool> TriggerDocumentConversionAsync(
+    public Task<bool> TriggerDocumentConversionAsync(CancellationToken cancellationToken = default)
+        => TriggerDocumentConversionAsync(_vaultPath, cancellationToken);
+
+    internal async Task<bool> TriggerDocumentConversionAsync(
+        string? expectedVaultPath,
         CancellationToken cancellationToken = default)
     {
+        Task conversion;
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
+            if (expectedVaultPath is null || !string.Equals(_vaultPath, expectedVaultPath, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
             var converter = Plugins
                 .Where(plugin => plugin.IsRunning)
                 .Select(plugin => plugin.DiscoveredPlugin.Instance)
@@ -233,23 +241,25 @@ public sealed class PluginManager
                 return false;
             }
 
-            // Reuse the active plugin so imports retain the configured converter and its status reporting.
-            await converter.ConvertPendingDocumentsAsync(cancellationToken);
-            return true;
+            // Start registration under the lock, then let lifecycle operations cancel the session.
+            conversion = converter.ConvertPendingDocumentsAsync(cancellationToken);
         }
         finally
         {
             _lifecycleLock.Release();
         }
+
+        await conversion;
+        return true;
     }
 
-    private async Task StartEntryAsync(
+    private async Task<bool> TryStartEntryAsync(
         PluginListItemViewModel entry,
         CancellationToken cancellationToken)
     {
         if (_vaultPath is null || entry.DiscoveredPlugin.Instance is null)
         {
-            return;
+            return false;
         }
 
         try
@@ -268,9 +278,11 @@ public sealed class PluginManager
                     ? null
                     : cancellation => _refreshDocumentsAsync(contextVaultPath, cancellation));
             await entry.DiscoveredPlugin.Instance.StartAsync(context, cancellationToken);
-            entry.IsRunning = true;
-            entry.Status = "Active";
-            _reportIndicatorVisibility(contextVaultPath, entry.Id, true);
+            var inactiveReason = (entry.DiscoveredPlugin.Instance as INoteManagerPluginState)?.InactiveReason;
+            entry.IsRunning = inactiveReason is null;
+            entry.Status = inactiveReason ?? "Active";
+            _reportIndicatorVisibility(contextVaultPath, entry.Id, entry.IsRunning);
+            return true;
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -278,6 +290,7 @@ public sealed class PluginManager
             entry.Status = $"Could not start: {exception.Message}";
             _reportIndicatorVisibility(_vaultPath, entry.Id, false);
             _reportStatus(_vaultPath, $"{entry.Name} could not start: {exception.Message}");
+            return false;
         }
     }
 

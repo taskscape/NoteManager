@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 
 namespace NoteManager.App.Services;
@@ -37,8 +39,7 @@ public static class NoteSearchIndexService
     // Only these SQLite codes prove the file itself is unsafe to retain during an explicit rebuild.
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
-    // Schema version 3 persists a path key collation that matches the indexed volume.
-    private const int SchemaVersion = 3;
+    private const int SchemaVersion = 4;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
 
@@ -49,6 +50,13 @@ public static class NoteSearchIndexService
         string folderPath,
         IProgress<NoteSearchIndexProgress>? progress,
         CancellationToken cancellationToken)
+        => UpdateIndex(folderPath, progress, cancellationToken, forceRebuild: false);
+
+    internal static NoteSearchIndexResult UpdateIndex(
+        string folderPath,
+        IProgress<NoteSearchIndexProgress>? progress,
+        CancellationToken cancellationToken,
+        bool forceRebuild)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folderPath);
 
@@ -79,18 +87,11 @@ public static class NoteSearchIndexService
         }
 
         var currentPaths = files
-            .Select(file => file.FullPath)
             .ToHashSet(pathComparer);
         var removedPaths = indexedFiles.Keys
             .Where(path => !currentPaths.Contains(path))
             .ToArray();
-        var changedFiles = files
-            .Where(file => !indexedFiles.TryGetValue(file.FullPath, out var indexed)
-                           || indexed.ModifiedUtcTicks != file.ModifiedUtcTicks
-                           || indexed.Length != file.Length)
-            .ToArray();
-
-        var processedFiles = files.Length - changedFiles.Length;
+        var processedFiles = 0;
         var updatedFiles = 0;
         var removedFiles = 0;
         var failedFiles = 0;
@@ -127,7 +128,7 @@ public static class NoteSearchIndexService
             removedFiles,
             failedFiles));
 
-        foreach (var batch in changedFiles.Chunk(BatchSize))
+        foreach (var batch in files.Chunk(BatchSize))
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -147,7 +148,7 @@ public static class NoteSearchIndexService
             using var insertLiteralSearch =
                 CreateInsertLiteralSearchCommand(connection, transaction);
 
-            foreach (var file in batch)
+            foreach (var path in batch)
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -159,28 +160,42 @@ public static class NoteSearchIndexService
                         databasePath);
                 }
 
+                processedFiles++;
+                MarkdownFileSnapshot file;
+                string markdown;
                 try
                 {
-                    var markdown = File.ReadAllText(file.FullPath);
-                    var tags = string.Join(' ', MarkdownMetadataParser.ParseTags(markdown));
-
-                    DeleteIndexedNote(deleteSearch, deleteMetadata, file.FullPath);
-                    UpsertMetadata(upsertMetadata, file, tags);
-                    InsertSearchDocument(
-                        insertSearch,
-                        insertLiteralSearch,
-                        file,
-                        tags,
-                        markdown);
-                    updatedFiles++;
+                    var info = new FileInfo(path);
+                    file = new MarkdownFileSnapshot(
+                        path,
+                        Path.GetRelativePath(rootFolder, path),
+                        info.Name,
+                        info.LastWriteTimeUtc.Ticks,
+                        info.Length);
+                    markdown = File.ReadAllText(path);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    DeleteIndexedNote(deleteSearch, deleteMetadata, file.FullPath);
+                    // Retain the last successful result if the existing file is temporarily unreadable.
                     failedFiles++;
+                    continue;
                 }
 
-                processedFiles++;
+                var contentHash = SHA256.HashData(MemoryMarshal.AsBytes(markdown.AsSpan()));
+                if (!forceRebuild
+                    && indexedFiles.TryGetValue(path, out var indexed)
+                    && indexed.ModifiedUtcTicks == file.ModifiedUtcTicks
+                    && indexed.Length == file.Length
+                    && contentHash.AsSpan().SequenceEqual(indexed.ContentHash))
+                {
+                    continue;
+                }
+
+                var tags = string.Join(' ', MarkdownMetadataParser.ParseTags(markdown));
+                DeleteIndexedNote(deleteSearch, deleteMetadata, path);
+                UpsertMetadata(upsertMetadata, file, tags, contentHash);
+                InsertSearchDocument(insertSearch, insertLiteralSearch, file, tags, markdown);
+                updatedFiles++;
             }
 
             transaction.Commit();
@@ -394,7 +409,7 @@ public static class NoteSearchIndexService
             IsAvailable: true,
             IsCanceled: true);
 
-    private static MarkdownFileSnapshot[] EnumerateMarkdownFiles(
+    private static string[] EnumerateMarkdownFiles(
         string rootFolder,
         string indexFolder,
         StringComparer pathComparer,
@@ -410,7 +425,7 @@ public static class NoteSearchIndexService
         var indexPrefix = Path.GetFullPath(indexFolder)
                           + Path.DirectorySeparatorChar;
 
-        var files = new List<MarkdownFileSnapshot>();
+        var files = new List<string>();
         foreach (var path in Directory.EnumerateFiles(rootFolder, "*.md", options))
         {
             if (cancellationToken.IsCancellationRequested)
@@ -424,13 +439,7 @@ public static class NoteSearchIndexService
                 continue;
             }
 
-            var info = new FileInfo(fullPath);
-            files.Add(new MarkdownFileSnapshot(
-                fullPath,
-                Path.GetRelativePath(rootFolder, fullPath),
-                info.Name,
-                info.LastWriteTimeUtc.Ticks,
-                info.Length));
+            files.Add(fullPath);
         }
 
         return files.ToArray();
@@ -535,7 +544,8 @@ public static class NoteSearchIndexService
                 title TEXT NOT NULL,
                 tags TEXT NOT NULL,
                 modified_utc_ticks INTEGER NOT NULL,
-                file_length INTEGER NOT NULL
+                file_length INTEGER NOT NULL,
+                content_hash BLOB NOT NULL
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS note_search USING fts5(
@@ -556,7 +566,7 @@ public static class NoteSearchIndexService
                 tokenize = 'trigram'
             );
 
-            PRAGMA user_version = 3;
+            PRAGMA user_version = {SchemaVersion};
             """;
         create.ExecuteNonQuery();
     }
@@ -568,7 +578,7 @@ public static class NoteSearchIndexService
     {
         using var command = connection.CreateCommand();
         command.CommandText =
-            "SELECT path, modified_utc_ticks, file_length FROM indexed_notes;";
+            "SELECT path, modified_utc_ticks, file_length, content_hash FROM indexed_notes;";
 
         // Metadata comparison must not treat case-distinct files as one incremental update.
         var indexed = new Dictionary<string, IndexedFileSnapshot>(pathComparer);
@@ -582,7 +592,8 @@ public static class NoteSearchIndexService
 
             indexed[reader.GetString(0)] = new IndexedFileSnapshot(
                 reader.GetInt64(1),
-                reader.GetInt64(2));
+                reader.GetInt64(2),
+                reader.GetFieldValue<byte[]>(3));
         }
 
         return indexed;
@@ -628,7 +639,8 @@ public static class NoteSearchIndexService
                 title,
                 tags,
                 modified_utc_ticks,
-                file_length
+                file_length,
+                content_hash
             )
             VALUES (
                 $path,
@@ -636,7 +648,8 @@ public static class NoteSearchIndexService
                 $title,
                 $tags,
                 $modifiedUtcTicks,
-                $fileLength
+                $fileLength,
+                $contentHash
             );
             """;
         command.Parameters.Add("$path", SqliteType.Text);
@@ -645,6 +658,7 @@ public static class NoteSearchIndexService
         command.Parameters.Add("$tags", SqliteType.Text);
         command.Parameters.Add("$modifiedUtcTicks", SqliteType.Integer);
         command.Parameters.Add("$fileLength", SqliteType.Integer);
+        command.Parameters.Add("$contentHash", SqliteType.Blob);
         return command;
     }
 
@@ -724,7 +738,8 @@ public static class NoteSearchIndexService
     private static void UpsertMetadata(
         SqliteCommand command,
         MarkdownFileSnapshot file,
-        string tags)
+        string tags,
+        byte[] contentHash)
     {
         command.Parameters["$path"].Value = file.FullPath;
         command.Parameters["$relativePath"].Value = file.RelativePath;
@@ -732,6 +747,7 @@ public static class NoteSearchIndexService
         command.Parameters["$tags"].Value = tags;
         command.Parameters["$modifiedUtcTicks"].Value = file.ModifiedUtcTicks;
         command.Parameters["$fileLength"].Value = file.Length;
+        command.Parameters["$contentHash"].Value = contentHash;
         command.ExecuteNonQuery();
     }
 
@@ -1129,7 +1145,8 @@ public static class NoteSearchIndexService
 
     private sealed record IndexedFileSnapshot(
         long ModifiedUtcTicks,
-        long Length);
+        long Length,
+        byte[] ContentHash);
 
     private sealed record SearchDocument(
         string Path,

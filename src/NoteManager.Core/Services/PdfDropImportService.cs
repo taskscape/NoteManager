@@ -55,6 +55,13 @@ public static class PdfDropImportService
             .GetRelativePath(embedBaseFolder, destinationPath)
             .Replace(Path.DirectorySeparatorChar, '/');
 
+        if (markdownFilePath is not null
+            && relativePath.Contains('/')
+            && !relativePath.StartsWith("../", StringComparison.Ordinal))
+        {
+            relativePath = "./" + relativePath;
+        }
+
         return new ImportedPdf(
             fullSourcePath,
             destinationPath,

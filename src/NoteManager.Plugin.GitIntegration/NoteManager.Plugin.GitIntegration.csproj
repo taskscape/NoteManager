@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\NoteManager.Core\NoteManager.Core.csproj" />
+    <InternalsVisibleTo Include="NoteManager.Plugin.GitIntegration.Tests" />
   </ItemGroup>
 
   <Target Name="DeployPluginBesideDesktop" AfterTargets="Build">

@@ -42,9 +42,10 @@ internal abstract class UiTestBase
 
     protected NoteManagerAppSession Launch(
         int expectedNoteCount = 7,
-        bool waitForIndex = true)
+        bool waitForIndex = true,
+        bool enableAutomation = false)
     {
-        Session = NoteManagerAppSession.Launch(Vault.RootPath);
+        Session = NoteManagerAppSession.Launch(Vault.RootPath, enableAutomation);
         Session.WaitForNoteCount(expectedNoteCount);
         if (waitForIndex)
         {
