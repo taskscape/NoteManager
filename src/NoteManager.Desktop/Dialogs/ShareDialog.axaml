@@ -4,8 +4,8 @@
         xmlns:desktop="using:NoteManager.Desktop"
         xmlns:icons="using:FluentIcons.Avalonia"
         x:Class="NoteManager.Desktop.Dialogs.ShareDialog"
-        Width="640"
-        Height="390"
+        Width="560"
+        SizeToContent="Height"
         CanResize="False"
         CanMinimize="False"
         Background="{DynamicResource AppBackgroundBrush}"
@@ -15,37 +15,38 @@
     <desktop:InverseBooleanConverter x:Key="NotBool" />
   </Window.Resources>
 
-  <Grid RowDefinitions="*,Auto">
-    <Border Padding="28,26"
+  <Grid RowDefinitions="Auto,Auto">
+    <Border Padding="16,14"
             Background="{DynamicResource PanelBackgroundBrush}">
       <Grid ColumnDefinitions="Auto,*"
-            ColumnSpacing="16">
-        <Border Width="44"
-                Height="44"
+            ColumnSpacing="9">
+        <Border Width="32"
+                Height="32"
+                VerticalAlignment="Top"
                 Background="{DynamicResource SelectionSurfaceBrush}"
-                CornerRadius="22">
+                CornerRadius="16">
           <icons:FluentIcon HorizontalAlignment="Center"
                             VerticalAlignment="Center"
                             Icon="Share"
-                            IconSize="Size20"
-                            Foreground="{DynamicResource AccentBrush}" />
+                            IconSize="Size16"
+                            Foreground="{DynamicResource AccentTextBrush}" />
         </Border>
 
         <StackPanel Grid.Column="1"
-                    Spacing="6">
-          <TextBlock FontSize="22"
+                    Spacing="4">
+          <TextBlock FontSize="16"
                      FontWeight="SemiBold"
                      Text="Publish public link" />
           <TextBlock Classes="secondary"
                      Text="Create a public link for the selected note and copy it to the clipboard."
                      TextWrapping="Wrap" />
-          <TextBlock Margin="0,10,0,0"
+          <TextBlock Margin="0,6,0,0"
                      FontWeight="SemiBold"
                      Text="Attachments" />
           <TextBlock Classes="secondary"
                      Text="{Binding PublishAttachmentSummary}"
                      TextWrapping="Wrap" />
-          <Border Padding="10,7"
+          <Border Padding="6,4"
                   Background="{DynamicResource SubtleSurfaceBrush}"
                   CornerRadius="5">
             <ScrollViewer MaxHeight="100">
@@ -61,8 +62,8 @@
             </ScrollViewer>
           </Border>
           <TextBlock x:Name="ShareStatusText"
-                     Margin="0,8,0,0"
-                     Foreground="{DynamicResource AccentBrush}"
+                     Margin="0,5,0,0"
+                     Foreground="{DynamicResource AccentTextBrush}"
                      Text="{Binding ShareStatusText}"
                      TextWrapping="Wrap" />
         </StackPanel>
@@ -70,13 +71,13 @@
     </Border>
 
     <Border Grid.Row="1"
-            Padding="24,16"
+            Padding="14,8"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
       <StackPanel HorizontalAlignment="Right"
                   Orientation="Horizontal"
-                  Spacing="10">
+                  Spacing="6">
         <Button x:Name="CloseSharePanelButton"
                 Classes="command"
                 Click="Close_OnClick"

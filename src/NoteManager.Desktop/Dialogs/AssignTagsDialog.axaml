@@ -9,12 +9,12 @@
         WindowStartupLocation="CenterOwner"
         Title="Assign tags">
   <Grid RowDefinitions="Auto,*,Auto">
-    <Border Padding="24,21"
+    <Border Padding="14,12"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,0,0,1">
-      <StackPanel Spacing="6">
-        <TextBlock FontSize="22"
+      <StackPanel Spacing="4">
+        <TextBlock FontSize="16"
                    FontWeight="SemiBold"
                    Text="Organize note" />
         <TextBlock x:Name="HeadingText"
@@ -24,15 +24,15 @@
     </Border>
 
     <Grid Grid.Row="1"
-          Margin="24,20"
+          Margin="14,10"
           RowDefinitions="Auto,*,Auto,Auto"
-          RowSpacing="13">
+          RowSpacing="7">
       <Grid>
         <TextBox x:Name="SearchBox"
-                 Padding="38,8,12,8"
+                 Padding="30,4,8,4"
                  PlaceholderText="Filter tags"
                  TextChanged="SearchBox_OnTextChanged" />
-        <icons:FluentIcon Margin="13,0,0,0"
+        <icons:FluentIcon Margin="8,0,0,0"
                           HorizontalAlignment="Left"
                           VerticalAlignment="Center"
                           IsHitTestVisible="False"
@@ -47,7 +47,7 @@
         <ItemsControl x:Name="TagItems">
           <ItemsControl.ItemTemplate>
             <DataTemplate>
-              <CheckBox Margin="14,8"
+              <CheckBox Margin="8,1"
                         Content="{Binding Name}"
                         IsChecked="{Binding IsSelected, Mode=TwoWay}" />
             </DataTemplate>
@@ -55,7 +55,7 @@
         </ItemsControl>
       </ScrollViewer>
       </Border>
-      <StackPanel Grid.Row="2" Spacing="7">
+      <StackPanel Grid.Row="2" Spacing="4">
         <TextBlock Classes="section" Text="ADD NEW TAGS" />
         <TextBox x:Name="NewTagsBox"
                  PlaceholderText="Separate tags with spaces, commas, or semicolons" />
@@ -67,14 +67,14 @@
     </Grid>
 
     <Border Grid.Row="2"
-            Padding="24,16"
+            Padding="14,8"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
       <StackPanel
                 HorizontalAlignment="Right"
                 Orientation="Horizontal"
-                Spacing="10">
+                Spacing="6">
       <Button Classes="command"
               Click="Cancel_OnClick"
               Content="Cancel" />

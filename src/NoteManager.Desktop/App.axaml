@@ -15,7 +15,7 @@
           <Color x:Key="StrongBorderColor">#D2D2DC</Color>
           <Color x:Key="TextPrimaryColor">#17171C</Color>
           <Color x:Key="TextSecondaryColor">#696A7A</Color>
-          <Color x:Key="TextTertiaryColor">#8B8C9A</Color>
+          <Color x:Key="TextTertiaryColor">#6F707F</Color>
           <SolidColorBrush x:Key="AppBackgroundBrush" Color="{DynamicResource AppBackgroundColor}" />
           <SolidColorBrush x:Key="PanelBackgroundBrush" Color="{DynamicResource PanelBackgroundColor}" />
           <SolidColorBrush x:Key="RailBackgroundBrush" Color="{DynamicResource RailBackgroundColor}" />
@@ -26,6 +26,7 @@
           <SolidColorBrush x:Key="TextPrimaryBrush" Color="{DynamicResource TextPrimaryColor}" />
           <SolidColorBrush x:Key="TextSecondaryBrush" Color="{DynamicResource TextSecondaryColor}" />
           <SolidColorBrush x:Key="TextTertiaryBrush" Color="{DynamicResource TextTertiaryColor}" />
+          <SolidColorBrush x:Key="AccentTextBrush" Color="{DynamicResource AccentColor}" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Dark">
           <Color x:Key="AppBackgroundColor">#17171B</Color>
@@ -48,9 +49,13 @@
           <SolidColorBrush x:Key="TextPrimaryBrush" Color="{DynamicResource TextPrimaryColor}" />
           <SolidColorBrush x:Key="TextSecondaryBrush" Color="{DynamicResource TextSecondaryColor}" />
           <SolidColorBrush x:Key="TextTertiaryBrush" Color="{DynamicResource TextTertiaryColor}" />
+          <SolidColorBrush x:Key="AccentTextBrush" Color="#A8A3FF" />
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
 
+      <x:Double x:Key="ControlContentThemeFontSize">10.5</x:Double>
+      <x:Double x:Key="SmallUiFontSize">8.25</x:Double>
+      <x:Double x:Key="TextControlPlaceholderOpacity">1</x:Double>
       <Color x:Key="AccentColor">#5146E5</Color>
       <Color x:Key="AccentHoverColor">#4338CA</Color>
       <Color x:Key="DangerColor">#D63C45</Color>
@@ -64,7 +69,7 @@
   </Application.Resources>
 
   <Application.Styles>
-    <FluentTheme DensityStyle="Normal" />
+    <FluentTheme DensityStyle="Compact" />
 
     <Style Selector="Window">
       <Setter Property="Background" Value="{DynamicResource AppBackgroundBrush}" />
@@ -73,8 +78,8 @@
     </Style>
 
     <Style Selector="Button">
-      <Setter Property="MinHeight" Value="36" />
-      <Setter Property="Padding" Value="13,7" />
+      <Setter Property="MinHeight" Value="26" />
+      <Setter Property="Padding" Value="8,4" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="FontWeight" Value="Medium" />
     </Style>
@@ -93,7 +98,7 @@
     <Style Selector="Button.command">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Padding" Value="10,7" />
+      <Setter Property="Padding" Value="7,4" />
       <Setter Property="CornerRadius" Value="7" />
     </Style>
 
@@ -120,18 +125,18 @@
     </Style>
 
     <Style Selector="Button.icon">
-      <Setter Property="Width" Value="36" />
+      <Setter Property="Width" Value="26" />
       <Setter Property="Padding" Value="0" />
     </Style>
 
     <Style Selector="Button.editorAction">
-      <Setter Property="MinHeight" Value="28" />
-      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="MinHeight" Value="22" />
+      <Setter Property="Padding" Value="6,3" />
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="CornerRadius" Value="6" />
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontSize" Value="9" />
       <Setter Property="FontWeight" Value="Medium" />
     </Style>
 
@@ -142,7 +147,7 @@
 
     <Style Selector="Button.noteTitle">
       <Setter Property="MinHeight" Value="0" />
-      <Setter Property="Padding" Value="3,2" />
+      <Setter Property="Padding" Value="2,1" />
       <Setter Property="HorizontalAlignment" Value="Left" />
       <Setter Property="HorizontalContentAlignment" Value="Left" />
       <Setter Property="Background" Value="Transparent" />
@@ -160,10 +165,12 @@
     </Style>
 
     <Style Selector="TextBox">
-      <Setter Property="MinHeight" Value="38" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Padding" Value="7,4" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderBrush" Value="{DynamicResource StrongBorderBrush}" />
       <Setter Property="Background" Value="{DynamicResource PanelBackgroundBrush}" />
+      <Setter Property="PlaceholderForeground" Value="{DynamicResource TextSecondaryBrush}" />
       <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
     </Style>
 
@@ -172,7 +179,7 @@
     </Style>
 
     <Style Selector="TextBlock.section">
-      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontSize" Value="{StaticResource SmallUiFontSize}" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="LetterSpacing" Value="0.7" />
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
@@ -205,9 +212,10 @@
     </Style>
 
     <Style Selector="ListBox.rail > ListBoxItem">
-      <Setter Property="MinHeight" Value="42" />
-      <Setter Property="Margin" Value="0,2" />
-      <Setter Property="Padding" Value="13,9" />
+      <Setter Property="MinHeight" Value="27" />
+      <Setter Property="Margin" Value="0,1" />
+      <Setter Property="Padding" Value="7,4" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderThickness" Value="3,0,0,0" />
       <Setter Property="BorderBrush" Value="Transparent" />
@@ -215,7 +223,7 @@
 
     <Style Selector="ListBox.notes > ListBoxItem">
       <Setter Property="Margin" Value="0" />
-      <Setter Property="Padding" Value="17,14" />
+      <Setter Property="Padding" Value="8,4" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderThickness" Value="3,0,0,0" />
       <Setter Property="BorderBrush" Value="Transparent" />

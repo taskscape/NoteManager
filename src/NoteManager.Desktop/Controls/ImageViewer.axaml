@@ -4,20 +4,20 @@
              x:Class="NoteManager.Desktop.Controls.ImageViewer">
   <Grid RowDefinitions="Auto,*"
         Background="{DynamicResource AppBackgroundBrush}">
-    <Grid Margin="2,0,2,10" ColumnDefinitions="*,Auto">
-      <StackPanel Spacing="3">
+    <Grid Margin="2,0,2,5" ColumnDefinitions="*,Auto">
+      <StackPanel Spacing="2">
         <TextBlock x:Name="FileNameText"
                    FontWeight="SemiBold"
                    TextTrimming="CharacterEllipsis" />
         <TextBlock x:Name="StatusText"
                    Classes="secondary"
-                   FontSize="11"
+                   FontSize="{StaticResource SmallUiFontSize}"
                    Text="Preparing image…" />
       </StackPanel>
       <Button Grid.Column="1"
               Classes="command"
               Click="OpenExternally_OnClick">
-        <StackPanel Orientation="Horizontal" Spacing="8">
+        <StackPanel Orientation="Horizontal" Spacing="5">
           <icons:FluentIcon Icon="Open" IconSize="Size16" />
           <TextBlock VerticalAlignment="Center" Text="Open externally" />
         </StackPanel>
@@ -26,7 +26,7 @@
     <Border Grid.Row="1"
             MinHeight="96"
             MaxHeight="720"
-            Padding="8"
+            Padding="4"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="1"
