@@ -8,6 +8,47 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Database")]
 public sealed class PdfDropImportViewModelTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReloadingConflictedImport_RemovesOnlyTheUnreferencedCopy(bool referencedByAnotherNote)
+    {
+        var testRoot = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(testRoot, "vault")).FullName;
+        var source = Path.Combine(testRoot, "Report draft.pdf");
+        var copy = Path.Combine(vault, "Report draft.pdf");
+        var target = Path.Combine(vault, "target.md");
+        File.WriteAllText(source, "PDF content");
+        File.WriteAllText(target, "original note");
+
+        using var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, target);
+            await WaitForIndexAsync(viewModel);
+            File.WriteAllText(target, "external revision");
+
+            await viewModel.ImportPdfFilesAsync(viewModel.SelectedNote!, [source], insertionIndex: null);
+            Assert.True(viewModel.HasPendingSaveConflict);
+            Assert.True(File.Exists(copy));
+            if (referencedByAnotherNote)
+            {
+                File.WriteAllText(Path.Combine(vault, "external.md"), "[Report](Report%20draft.pdf)");
+            }
+
+            Assert.True(viewModel.TryReloadSelectedNoteAfterSaveConflict());
+            Assert.Equal("external revision", viewModel.SelectedNote!.PlainTextContent);
+            Assert.Equal(referencedByAnotherNote, File.Exists(copy));
+            Assert.True(File.Exists(source));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(testRoot);
+        }
+    }
+
     [Fact]
     public async Task ImportPdfFilesAsync_UnselectedTarget_EmbedsOnlyInTargetNote()
     {

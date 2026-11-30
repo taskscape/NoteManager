@@ -84,6 +84,14 @@ public static partial class NoteSearchQueryParser
         }
 
         var expressionText = source[expressionOffset..].Trim();
+        const int maximumLength = 8_192;
+        const int maximumTokens = 256;
+        if (expressionText.Length > maximumLength)
+        {
+            return new NoteSearchParseResult(null,
+                $"Search expressions can contain up to {maximumLength:N0} characters.", maximumLength);
+        }
+
         if (expressionText.Length == 0)
         {
             return new NoteSearchParseResult(
@@ -101,6 +109,13 @@ public static partial class NoteSearchQueryParser
         {
             var tokens = Tokenize(expressionText);
             tokens = InsertImplicitOperators(tokens, mode);
+            // This also bounds parser nesting and the depth of the resulting expression tree.
+            if (tokens.Count > maximumTokens + 1)
+            {
+                return new NoteSearchParseResult(null,
+                    "The search expression has too many terms or operators.", tokens[maximumTokens].Position);
+            }
+
             var parser = new Parser(tokens);
             var root = parser.ParseExpression();
             parser.RequireEnd();
@@ -356,21 +371,18 @@ public static partial class NoteSearchQueryParser
         }
 
         var separator = text.IndexOf(':');
-        if (separator > 0
-            && TryParseField(text[..separator], out var field))
+        while (separator > 0
+               && TryParseField(text[..separator], out var field))
         {
             tokens.Add(new Token(TokenType.Field, text[..(separator + 1)], position, field));
-            var remainder = text[(separator + 1)..];
-            if (remainder.Length > 0)
+            position += separator + 1;
+            text = text[(separator + 1)..];
+            if (text.Length == 0)
             {
-                AddBareToken(
-                    tokens,
-                    remainder,
-                    position + separator + 1,
-                    recognizeOperator: false);
+                return;
             }
 
-            return;
+            separator = text.IndexOf(':');
         }
 
         tokens.Add(

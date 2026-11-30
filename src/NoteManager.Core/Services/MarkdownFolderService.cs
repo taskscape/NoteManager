@@ -29,6 +29,7 @@ public static class MarkdownFolderService
             MatchCasing = MatchCasing.CaseInsensitive,
             ReturnSpecialDirectories = false
         };
+        options.AttributesToSkip |= FileAttributes.ReparsePoint;
 
         var files = Directory
             .EnumerateFiles(normalizedFolder, "*.md", options)

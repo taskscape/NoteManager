@@ -44,6 +44,29 @@ public sealed class NoteRenamingTests
     }
 
     [Fact]
+    public async Task RenameNote_WhenRefreshReplacesTheTarget_UpdatesTheCurrentRow()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var originalPath = folder.WriteNote("original.md", "note");
+        var newPath = Path.Combine(folder.Path, "renamed.md");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, originalPath);
+        var target = viewModel.CreateSelectedNoteOperationTarget()!;
+        var original = viewModel.SelectedNote;
+
+        await viewModel.RefreshMarkdownFolderAsync();
+        var refreshed = viewModel.SelectedNote!;
+        Assert.NotSame(original, refreshed);
+
+        Assert.True(viewModel.TryRenameNoteTarget(target, "renamed"));
+        Assert.Same(refreshed, Assert.Single(viewModel.NotesView));
+        Assert.Same(refreshed, viewModel.SelectedNote);
+        Assert.Equal(newPath, refreshed.SourceFilePath);
+        Assert.False(File.Exists(originalPath));
+        Assert.True(File.Exists(newPath));
+    }
+
+    [Fact]
     public async Task RenameNote_WhenNamesExist_UsesFirstAvailableNumberedSuffix()
     {
         using var folder = new TemporaryNoteFolder();

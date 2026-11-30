@@ -213,6 +213,65 @@ public sealed class DocumentConversionServiceTests
         Assert.Empty(Directory.EnumerateDirectories(folder.Path, ".notemanager-doc2md-*"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertPendingAsync_RefreshesPublishedResultsAfterCancellation(bool throwsCancellation)
+    {
+        using var folder = new TemporaryFolder();
+        using var cancellation = new CancellationTokenSource();
+        var firstSource = Path.Combine(folder.Path, "first.txt");
+        var secondSource = Path.Combine(folder.Path, "second.txt");
+        var firstOutput = Path.ChangeExtension(firstSource, ".md");
+        var secondOutput = Path.ChangeExtension(secondSource, ".md");
+        File.WriteAllText(firstSource, "first document");
+        File.WriteAllText(secondSource, "second document");
+        File.SetLastWriteTimeUtc(secondSource, DateTime.UtcNow.AddMinutes(-1));
+        var refreshCount = 0;
+        var context = CreateContext(folder.Path, refreshDocumentsAsync: token =>
+        {
+            Assert.False(token.IsCancellationRequested);
+            Assert.True(File.Exists(firstOutput));
+            Assert.False(File.Exists(secondOutput));
+            refreshCount++;
+            return Task.CompletedTask;
+        });
+        var convertedItems = 0;
+        var runner = new StubRunner((_, stagingPath) =>
+        {
+            if (++convertedItems == 1)
+            {
+                File.WriteAllText(stagingPath, "published first document");
+                return SuccessResult();
+            }
+
+            cancellation.Cancel();
+            if (throwsCancellation)
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+            }
+
+            return CancelledResult();
+        });
+        var service = new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new DocumentConversionOptions());
+
+        if (throwsCancellation)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => service.ConvertPendingAsync(context, cancellation.Token));
+        }
+        else
+        {
+            var result = await service.ConvertPendingAsync(context, cancellation.Token);
+            Assert.True(result.Skipped);
+            Assert.Equal(1, result.Converted);
+        }
+
+        Assert.Equal(1, refreshCount);
+        Assert.Empty(Directory.EnumerateDirectories(folder.Path, ".notemanager-doc2md-*"));
+    }
+
     [Fact]
     public void FindPendingDocuments_OrdersNewestFirstAndPrefersModernSource()
     {

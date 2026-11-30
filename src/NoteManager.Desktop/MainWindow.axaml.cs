@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private bool _isCommittingTitleEdit;
     private bool _shutdownInProgress;
     private bool _shutdownCompleted;
-    private NoteItem? _titleEditNote;
+    private MainViewModel.NoteOperationTarget? _titleEditTarget;
 
     public MainWindow()
         : this(new ApplicationOptions(null, null, null))
@@ -101,12 +101,13 @@ public partial class MainWindow : Window
         RoutedEventArgs e)
     {
         var note = ViewModel.SelectedNote;
-        if (note is null || !ViewModel.CanDeleteSelectedNote)
+        var target = ViewModel.CreateSelectedNoteOperationTarget();
+        if (note is null || target is null || !ViewModel.CanDeleteSelectedNote)
         {
             return;
         }
 
-        _titleEditNote = note;
+        _titleEditTarget = target;
         SelectedNoteTitleEditor.Text = note.FileName;
         SelectedNoteTitle.IsVisible = false;
         SelectedNoteTitleEditor.IsVisible = true;
@@ -140,7 +141,7 @@ public partial class MainWindow : Window
 
     private void CommitTitleEdit(bool keepOpenOnFailure)
     {
-        if (_isCommittingTitleEdit || _titleEditNote is null)
+        if (_isCommittingTitleEdit || _titleEditTarget is null)
         {
             return;
         }
@@ -148,8 +149,8 @@ public partial class MainWindow : Window
         _isCommittingTitleEdit = true;
         try
         {
-            if (ViewModel.TryRenameNote(
-                    _titleEditNote,
+            if (ViewModel.TryRenameNoteTarget(
+                    _titleEditTarget,
                     SelectedNoteTitleEditor.Text ?? string.Empty))
             {
                 EndTitleEdit();
@@ -172,7 +173,7 @@ public partial class MainWindow : Window
 
     private void EndTitleEdit()
     {
-        _titleEditNote = null;
+        _titleEditTarget = null;
         SelectedNoteTitleEditor.IsVisible = false;
         SelectedNoteTitle.IsVisible = true;
     }
@@ -232,6 +233,11 @@ public partial class MainWindow : Window
         string folder,
         FolderOpenSource source = FolderOpenSource.Other)
     {
+        if (_shutdownInProgress || _shutdownCompleted)
+        {
+            return;
+        }
+
         try
         {
             // The old vault and its plugins stay active if the requested load fails.
@@ -662,28 +668,36 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!ViewModel.TrySaveSelectedNote(updateSearchIndex: false))
+        if (!ViewModel.TrySaveVaultDrafts())
         {
-            ViewModel.StatusText =
-                "The window remains open because the current note could not be saved.";
             return;
         }
 
         _shutdownInProgress = true;
-        _automationServer?.Dispose();
-        _automationServer = null;
+        IsEnabled = false;
         try
         {
             using var stopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try
             {
-                await _pluginManager.StopAllAsync(stopTimeout.Token);
+                await _pluginManager.StopAllAsync(stopTimeout.Token).WaitAsync(stopTimeout.Token);
             }
             catch (OperationCanceledException)
             {
                 // Shutdown remains bounded even when an external Git process is slow.
             }
+            catch (Exception exception)
+            {
+                _activityLog.TryWriteOperationFailure("Plugin shutdown", exception);
+            }
 
+            if (!ViewModel.TrySaveVaultDrafts())
+            {
+                return;
+            }
+
+            _automationServer?.Dispose();
+            _automationServer = null;
             ViewModel.Dispose();
             _shutdownCompleted = true;
             Close();
@@ -691,6 +705,10 @@ public partial class MainWindow : Window
         finally
         {
             _shutdownInProgress = false;
+            if (!_shutdownCompleted)
+            {
+                IsEnabled = true;
+            }
         }
     }
 
@@ -757,7 +775,7 @@ public partial class MainWindow : Window
         string vaultPath,
         CancellationToken cancellationToken)
         => RunOnUiThreadAsync(
-            () => IsCurrentPluginVault(vaultPath)
+            () => !_shutdownInProgress && !_shutdownCompleted && IsCurrentPluginVault(vaultPath)
                 // Never allow a plugin from an old vault to reload documents into the current vault.
                 ? ViewModel.RefreshMarkdownFolderAsync(cancellationToken)
                 : Task.CompletedTask,

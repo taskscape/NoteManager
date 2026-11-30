@@ -10,6 +10,7 @@ namespace NoteManager.App.Tests;
 /// Covers the guarded hand-off between vaults so a late draft cannot become
 /// detached from the folder and collection that own it.
 /// </summary>
+[Trait("Category", "Database")]
 public sealed class FolderLoadTransitionTests
 {
     [Fact]
@@ -238,6 +239,54 @@ public sealed class FolderLoadTransitionTests
 
         Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == newPath);
         await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenSaveFinishesAfterTheScan_PreservesSavedTagsAndNewNotes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("tags.md", "tags:\n  - before\n\nOriginal");
+        using var snapshotRead = new ManualResetEventSlim();
+        using var releaseSnapshot = new ManualResetEventSlim();
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                snapshotRead.Set();
+                if (!releaseSnapshot.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release refresh.");
+                }
+            }
+
+            return snapshot;
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var original = viewModel.SelectedNote!;
+        var newPath = folder.WriteNote("external.md", "Created externally");
+        var refresh = viewModel.RefreshMarkdownFolderAsync();
+        await WaitForSetAsync(snapshotRead);
+        try
+        {
+            original.PlainTextContent = "tags:\n  - after\n\nSaved edit";
+            Assert.True(viewModel.TrySaveSelectedNote());
+            await WaitForIndexAsync(viewModel);
+        }
+        finally
+        {
+            releaseSnapshot.Set();
+        }
+
+        await refresh;
+        await WaitForIndexAsync(viewModel);
+        Assert.Same(original, viewModel.SelectedNote);
+        Assert.Contains(viewModel.NavigationItems, item => item.FilterKey == "after");
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "before");
+        Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == newPath);
     }
 
     [Fact]

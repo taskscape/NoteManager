@@ -87,6 +87,38 @@ public sealed class NoteSearchQueryParserTests
     }
 
     [Theory]
+    [InlineData("groups")]
+    [InlineData("unary")]
+    [InlineData("implicit operators")]
+    [InlineData("fields")]
+    public void Parse_OversizedExpression_ReturnsAnErrorBeforeBuildingTheTree(string shape)
+    {
+        var expression = shape switch
+        {
+            "groups" => new string('(', 300) + "note" + new string(')', 300),
+            "unary" => new string('-', 300) + "note",
+            "fields" => string.Concat(Enumerable.Repeat("tag:", 300)) + "note",
+            _ => string.Join(' ', Enumerable.Repeat("note", 300))
+        };
+
+        var result = NoteSearchQueryParser.Parse(expression);
+
+        Assert.False(result.IsValid);
+        Assert.Contains("too many terms or operators", result.Error);
+        Assert.InRange(result.ErrorPosition, 0, expression.Length - 1);
+    }
+
+    [Fact]
+    public void Parse_LongLiteral_ReportsTheLengthLimit()
+    {
+        var result = NoteSearchQueryParser.Parse(new string('a', 8_193));
+
+        Assert.False(result.IsValid);
+        Assert.Contains("characters", result.Error);
+        Assert.Equal(8_192, result.ErrorPosition);
+    }
+
+    [Theory]
     [InlineData("\"unfinished", "Incomplete quoted phrase")]
     [InlineData("alpha OR", "incomplete")]
     [InlineData("()", "cannot be empty")]

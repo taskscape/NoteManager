@@ -1,5 +1,8 @@
 using FlaUI.Core.AutomationElements;
+using NoteManager.App.Services;
+using NoteManager.Desktop.Services;
 using NoteManager.Desktop.UiTests.Infrastructure;
+using NoteManager.Plugins;
 using NUnit.Framework;
 
 namespace NoteManager.Desktop.UiTests;
@@ -10,6 +13,50 @@ namespace NoteManager.Desktop.UiTests;
 [NonParallelizable]
 internal sealed class PluginUiTests : UiTestBase
 {
+    [Test]
+    public async Task StopAllAsync_LogsAPluginFailureAndStopsTheRemainingPlugin()
+    {
+        var stopCalls = new List<string>();
+        var faulty = new ShutdownPlugin("first", () =>
+        {
+            stopCalls.Add("first");
+            return Task.FromException(new IOException("Plugin stop failure for this test."));
+        });
+        var healthy = new ShutdownPlugin("second", () =>
+        {
+            stopCalls.Add("second");
+            return Task.CompletedTask;
+        });
+        var logDirectory = Path.Combine(Vault.WorkspacePath, "shutdown-logs");
+        new PluginActivationStore().Save(Vault.RootPath, [faulty.Metadata.Id, healthy.Metadata.Id]);
+        var manager = new PluginManager(
+            [new DiscoveredPlugin("first.dll", faulty, null), new DiscoveredPlugin("second.dll", healthy, null)],
+            (_, _) => Task.FromResult(true), (_, _) => { }, (_, _) => { }, (_, _, _) => { },
+            refreshDocumentsAsync: null, activityLog: new ApplicationActivityLog(logDirectory));
+        await manager.SetVaultAsync(Vault.RootPath);
+        Assert.That(manager.Plugins.All(plugin => plugin.IsRunning), Is.True);
+
+        await manager.StopAllAsync();
+
+        Assert.That(stopCalls, Is.EqualTo(new[] { "first", "second" }));
+        Assert.That(manager.Plugins[0].Status, Does.Contain("Could not stop"));
+        Assert.That(manager.Plugins[1].IsRunning, Is.False);
+        Assert.That(File.ReadAllText(Directory.GetFiles(logDirectory).Single()),
+            Does.Contain("Plugin stop failure for this test."));
+    }
+
+    private sealed class ShutdownPlugin(string id, Func<Task> stop) : INoteManagerPlugin
+    {
+        public PluginMetadata Metadata { get; } = new(id, id, "Shutdown fixture", "1.0");
+
+        public Task StartAsync(PluginHostContext context, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken = default) => stop();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     [Test]
     public void PluginsDialog_ShowsConfiguredDisabledConverterAsInactive()
     {

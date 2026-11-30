@@ -244,6 +244,51 @@ public sealed class GitSynchronizationServiceTests
     }
 
     [Fact]
+    public async Task SynchronizeAsync_RefreshesWorkingTreeBeforeReportingARebaseConflict()
+    {
+        if (!GitIsAvailable())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var localNote = Path.Combine(repository.WorkingCopy, "note.md");
+        File.WriteAllText(localNote, "local changes");
+        RunGit(repository.WorkingCopy, "commit", "-am", "Local change");
+
+        File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "note.md"), "remote changes");
+        File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "new.md"), "new note");
+        RunGit(repository.RemoteWorkingCopy, "add", "note.md", "new.md");
+        RunGit(repository.RemoteWorkingCopy, "commit", "-m", "Conflicting remote change");
+        RunGit(repository.RemoteWorkingCopy, "push");
+
+        var configuration = Path.Combine(repository.WorkingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(
+            new GitProcessRunner("git", TimeSpan.FromSeconds(30)),
+            new GitSynchronizationLog(configuration));
+        var statuses = new List<string>();
+        var seenChanges = 0;
+        var context = new PluginHostContext(repository.WorkingCopy, configuration,
+            _ => Task.FromResult(true), statuses.Add,
+            RefreshDocumentsAsync: _ =>
+            {
+                Assert.True(File.Exists(Path.Combine(repository.WorkingCopy, "new.md")));
+                Assert.Contains("<<<<<<<", File.ReadAllText(localNote));
+                seenChanges++;
+                return Task.CompletedTask;
+            });
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(1, seenChanges);
+        Assert.StartsWith("Git pull failed", result.Message);
+        Assert.Equal(result.Message, statuses[^1]);
+    }
+
+    [Fact]
     public async Task InspectAsync_RejectsARepositoryWithoutAnUpstream()
     {
         if (!GitIsAvailable())

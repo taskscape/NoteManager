@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using NoteManager.App.Models;
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using Xunit;
 
@@ -8,6 +10,7 @@ namespace NoteManager.App.Tests;
 /// <summary>
 /// Verifies that destructive modal actions keep their captured note target across worker/UI scheduling gaps.
 /// </summary>
+[Trait("Category", "Database")]
 public sealed class NoteDeletionConcurrencyTests
 {
     [Fact]
@@ -71,6 +74,153 @@ public sealed class NoteDeletionConcurrencyTests
     }
 
     [Fact]
+    public async Task FailedDeleteWithDraft_BlocksVaultExitUntilTheDraftCanBeSaved()
+    {
+        using var folder = new TemporaryNoteFolder();
+        using var otherVault = new TemporaryNoteFolder();
+        var draftPath = folder.WriteNote("draft.md", "on disk");
+        folder.WriteNote("other.md", "other note");
+        otherVault.WriteNote("elsewhere.md", "another vault");
+        using var workerStarted = new ManualResetEventSlim();
+        using var allowDeleteToFinish = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel(new Action<string>(_ =>
+        {
+            workerStarted.Set();
+            if (!allowDeleteToFinish.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release deletion.");
+            }
+
+            throw new IOException("Transient sharing failure.");
+        }));
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, draftPath);
+        await WaitForIndexAsync(viewModel);
+        var draft = viewModel.SelectedNote!;
+        draft.PlainTextContent = "recover this draft";
+        var deletion = viewModel.DeleteSelectedNoteAsync();
+        await WaitForSetAsync(workerStarted);
+        try
+        {
+            viewModel.SelectedNote = viewModel.NotesView.Single(note => note.FileName == "other.md");
+            Assert.False(viewModel.TrySaveVaultDrafts());
+            Assert.False(await viewModel.TryLoadMarkdownFolderAsync(otherVault.Path));
+            Assert.Equal(folder.Path, viewModel.CurrentFolderPath);
+        }
+        finally
+        {
+            allowDeleteToFinish.Set();
+        }
+
+        Assert.False(await deletion);
+        Assert.True(draft.IsDirty);
+        Assert.True(await viewModel.TryLoadMarkdownFolderAsync(otherVault.Path));
+        Assert.Equal("recover this draft", File.ReadAllText(draftPath));
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task RefreshDuringDelete_KeepsTargetUntilTheDeleteCompletes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var deletedPath = folder.WriteNote("deleted.md", "uniquedeletiontoken");
+        folder.WriteNote("retained.md", "other note");
+        using var workerStarted = new ManualResetEventSlim();
+        using var allowDeleteToFinish = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel((string path) =>
+        {
+            workerStarted.Set();
+            if (!allowDeleteToFinish.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release deletion.");
+            }
+
+            File.Delete(path);
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, deletedPath);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote;
+        var deletion = viewModel.DeleteSelectedNoteAsync();
+        await WaitForSetAsync(workerStarted);
+        try
+        {
+            await viewModel.RefreshMarkdownFolderAsync();
+            await WaitForIndexAsync(viewModel);
+            Assert.Same(note, viewModel.SelectedNote);
+            Assert.False(viewModel.CanDeleteSelectedNote);
+        }
+        finally
+        {
+            allowDeleteToFinish.Set();
+        }
+
+        Assert.True(await deletion);
+        await WaitForIndexAsync(viewModel);
+        Assert.False(File.Exists(deletedPath));
+        Assert.DoesNotContain(viewModel.NotesView, item => item.SourceFilePath == deletedPath);
+        var search = NoteSearchIndexService.Search(folder.Path, "uniquedeletiontoken", 10, default);
+        Assert.True(search.IsAvailable);
+        Assert.Empty(search.Hits);
+    }
+
+    [Fact]
+    public async Task LinkedDescendant_IsExcludedAndAnAlreadyLoadedPathCannotMutateItsTarget()
+    {
+        using var folder = new TemporaryNoteFolder();
+        using var outside = new TemporaryNoteFolder();
+        var outsideNote = outside.WriteNote("linked.md", "outofvaultword");
+        var subfolder = Directory.CreateDirectory(Path.Combine(folder.Path, "nested")).FullName;
+        var notePath = Path.Combine(subfolder, "linked.md");
+        File.WriteAllText(notePath, "real vault note");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var target = viewModel.CreateSelectedNoteOperationTarget()!;
+        var note = viewModel.SelectedNote!;
+        File.Delete(notePath);
+        Directory.Delete(subfolder);
+        CreateDirectoryLink(subfolder, outside.Path);
+        try
+        {
+            note.PlainTextContent = "local draft";
+            Assert.False(viewModel.TrySaveSelectedNote());
+            Assert.False(viewModel.TryRenameNoteTarget(target, "renamed"));
+            Assert.False(await viewModel.DeleteNoteAsync(target));
+            Assert.Equal("outofvaultword", File.ReadAllText(outsideNote));
+            Assert.False(File.Exists(Path.Combine(outside.Path, "renamed.md")));
+
+            Assert.Empty(MarkdownFolderService.LoadFolder(folder.Path).Notes);
+            NoteSearchIndexService.UpdateIndex(folder.Path, progress: null, CancellationToken.None);
+            var search = NoteSearchIndexService.Search(folder.Path, "outofvaultword", 10, default);
+            Assert.True(search.IsAvailable);
+            Assert.Empty(search.Hits);
+        }
+        finally
+        {
+            Directory.Delete(subfolder);
+        }
+    }
+
+    private static void CreateDirectoryLink(string path, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(path, target);
+            return;
+        }
+
+        using var process = Process.Start(new ProcessStartInfo(
+            "cmd.exe", $"/d /c mklink /J \"{path}\" \"{target}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        })!;
+        Assert.True(process.WaitForExit(5000));
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    [Fact]
     public async Task DeleteNoteAsync_WhenSelectionChangesAfterConfirmation_DeletesTheConfirmedNote()
     {
         using var folder = new TemporaryNoteFolder();
@@ -101,6 +251,7 @@ public sealed class NoteDeletionConcurrencyTests
         var fallbackPath = folder.WriteNote("beta.md", "fallback note");
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(folder.Path, confirmedPath);
+        await WaitForIndexAsync(viewModel);
         var target = Assert.IsType<MainViewModel.NoteOperationTarget>(
             viewModel.CreateSelectedNoteOperationTarget());
 
@@ -170,6 +321,7 @@ public sealed class NoteDeletionConcurrencyTests
         var fallbackPath = folder.WriteNote("beta.md", "fallback note");
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(folder.Path, confirmedPath);
+        await WaitForIndexAsync(viewModel);
         var target = Assert.IsType<MainViewModel.NoteOperationTarget>(
             viewModel.CreateSelectedNoteOperationTarget());
 

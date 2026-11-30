@@ -54,6 +54,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private EmbeddedMediaVaultIndex? _mediaIndex;
     // Tracks drafts whose authorized deletion is in flight so navigation cannot autosave them back to disk.
     private readonly HashSet<NoteItem> _deletingNotes = [];
+    private readonly Dictionary<NoteItem, List<ImportedPdf>> _pendingPdfCopies = [];
     // Changes only when the active vault changes, so same-vault work can outlive index restarts.
     private long _vaultGeneration;
     // Identifies individual index runs without changing the active vault's identity.
@@ -62,6 +63,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private long _folderLoadGeneration;
     private long _searchGeneration;
     private long _refreshGeneration;
+    private HashSet<NoteItem>? _notesSavedDuringRefresh;
 
     private const string AllNotesFilterKey = "*";
     private const string UntaggedFilterKey = "__untagged__";
@@ -591,7 +593,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ? null
             : new NoteOperationTarget(
                 Path.GetFullPath(note.SourceFilePath),
-                Path.GetFullPath(CurrentFolderPath));
+                Path.GetFullPath(CurrentFolderPath))
+            {
+                VaultGeneration = _vaultGeneration
+            };
     }
 
     public TagAssignmentContext? CreateTagAssignmentContext()
@@ -898,7 +903,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            await Task.Run(() => _deleteMarkdownFile(filePath));
+            await Task.Run(() =>
+            {
+                VerifyVaultFilePath(folderPath, filePath, allowMissingFile: true);
+                _deleteMarkdownFile(filePath);
+            });
             if (CanApplyDeletionToOriginalVault(operation))
             {
                 // Remove only the operation's note, avoiding a late folder reload that can replace another vault.
@@ -941,6 +950,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         note = null!;
         if (!IsFolderMode
             || string.IsNullOrWhiteSpace(CurrentFolderPath)
+            || (target.VaultGeneration is { } generation && generation != _vaultGeneration)
             || !_vaultPathComparer.Equals(CurrentFolderPath, target.VaultPath))
         {
             SetStatus($"{operationName} cancelled because the notes folder changed while the dialog was open.");
@@ -979,6 +989,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         _refreshGeneration++;
         _allNotes.Remove(operation.Note);
+        FinishPdfImports(operation.Note, string.Empty);
         var selectedFilterKey = SelectedNavigationItem?.FilterKey ?? AllNotesFilterKey;
         RebuildTagNavigation();
         // Preserve the current filter when it still exists, otherwise return to a valid vault-wide filter.
@@ -1010,7 +1021,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public sealed record NoteOperationTarget(
         string SourceFilePath,
-        string VaultPath);
+        string VaultPath)
+    {
+        internal long? VaultGeneration { get; init; }
+    }
 
     public bool CanTargetPdfNote(NoteItem? note)
         => note is { IsMarkdownFile: true }
@@ -1162,6 +1176,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            var copiedPdfs = importedPdfs.Where(pdf => pdf.WasCopied).ToArray();
+            if (copiedPdfs.Length > 0)
+            {
+                if (!_pendingPdfCopies.TryGetValue(targetNote, out var pending))
+                {
+                    pending = [];
+                    _pendingPdfCopies.Add(targetNote, pending);
+                }
+
+                pending.AddRange(copiedPdfs);
+            }
+
             targetNote.PlainTextContent = PdfDropImportService.InsertMarkdownEmbeds(
                 targetNote.PlainTextContent,
                 importedPdfs.Select(pdf => pdf.MarkdownEmbed),
@@ -1255,6 +1281,58 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
     }
+
+    private void FinishPdfImports(NoteItem note, string savedContent)
+    {
+        if (!_pendingPdfCopies.Remove(note, out var copies))
+        {
+            return;
+        }
+
+        foreach (var pdf in copies)
+        {
+            var fileName = Path.GetFileName(pdf.DestinationPath);
+            if (MentionsPdf(savedContent, fileName))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (!VaultFilePath.IsUnlinkedDescendant(CurrentFolderPath, pdf.DestinationPath)
+                    || ImportedPdf.ReadCopyRevision(pdf.DestinationPath) != pdf.CopyRevision
+                    || _allNotes.Any(other => !ReferenceEquals(other, note) && other.IsDirty
+                                              && MentionsPdf(other.PlainTextContent, fileName)))
+                {
+                    continue;
+                }
+
+                // Include external notes and both Markdown links and wiki embeds. An ambiguous
+                // mention or an unreadable note is enough reason to retain the attachment.
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = false,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                    MatchCasing = MatchCasing.CaseInsensitive
+                };
+                if (!Directory.EnumerateFiles(CurrentFolderPath, "*.md", options)
+                        .Where(path => !_vaultPathComparer.Equals(path, note.SourceFilePath))
+                        .Any(path => MentionsPdf(File.ReadAllText(path), fileName)))
+                {
+                    File.Delete(pdf.DestinationPath);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                _activityLog.TryWriteOperationFailure("Discarded PDF import cleanup", exception);
+            }
+        }
+    }
+
+    private static bool MentionsPdf(string markdown, string fileName)
+        => markdown.Contains(fileName, StringComparison.OrdinalIgnoreCase)
+           || Uri.UnescapeDataString(markdown).Contains(fileName, StringComparison.OrdinalIgnoreCase);
 
     public async Task<string?> PublishSelectedNoteAsync()
     {
@@ -1434,8 +1512,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool TryRenameNote(NoteItem note, string requestedFileName)
     {
         ArgumentNullException.ThrowIfNull(note);
+        return TryRenameNoteTarget(new NoteOperationTarget(note.SourceFilePath, CurrentFolderPath), requestedFileName);
+    }
 
-        if (!CanRenameNote(note))
+    public bool TryRenameNoteTarget(NoteOperationTarget target, string requestedFileName)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (!TryResolveCurrentNoteTarget(target, "Rename", out var note))
+        {
+            return false;
+        }
+
+        if (!CanDeleteNote(note))
         {
             SetStatus("Select a Markdown note from the current folder before renaming");
             return false;
@@ -1465,18 +1553,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return true;
         }
 
-        if (ReferenceEquals(note, SelectedNote) && !TrySaveSelectedNote())
+        if (!TrySaveNote(note, updateSearchIndex: false, allowConflictOverwrite: false))
         {
             return false;
         }
 
         try
         {
+            VerifyVaultFilePath(CurrentFolderPath, sourcePath);
             var destinationPath = FindAvailableMarkdownPath(
                 sourceFolder,
                 fileName,
                 sourcePath,
                 _vaultPathComparer);
+            VerifyVaultFilePath(CurrentFolderPath, destinationPath, allowMissingFile: true);
             File.Move(sourcePath, destinationPath);
             _refreshGeneration++;
             note.UpdateFileIdentity(
@@ -1497,12 +1587,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return false;
         }
     }
-
-    private bool CanRenameNote(NoteItem note)
-        => note.IsMarkdownFile
-           && IsFolderMode
-           && !IsLoadingFolder
-           && IsMarkdownPathInCurrentFolder(note.SourceFilePath);
 
     private static string NormalizeMarkdownFileName(string requestedFileName)
     {
@@ -1569,6 +1653,32 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool TrySaveSelectedNote(bool updateSearchIndex = true)
         => TrySaveSelectedNote(updateSearchIndex, allowConflictOverwrite: false);
 
+    public bool TrySaveVaultDrafts()
+    {
+        if (_deletingNotes.Any(note => note.IsDirty))
+        {
+            SetStatus("Wait for the pending note deletion to finish, then try again.");
+            return false;
+        }
+
+        if (!TrySaveSelectedNote(updateSearchIndex: false))
+        {
+            return false;
+        }
+
+        // A failed deletion can leave a draft in the list after the user has selected another note.
+        foreach (var note in _allNotes.Where(note => note.IsDirty).ToArray())
+        {
+            if (!TrySaveNote(note, updateSearchIndex: false, allowConflictOverwrite: false))
+            {
+                SelectedNote = note;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Reloads the externally changed file only after the user chooses this
     /// resolution; normal refreshes must continue preserving the draft.
@@ -1593,12 +1703,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath);
             var content = File.ReadAllText(note.SourceFilePath);
             note.LoadPlainTextContent(content);
-            UpdateNoteMetadataFromDisk(note);
+            _notesSavedDuringRefresh?.Add(note);
             PendingSaveConflict = null;
-            RefreshEmbeddedMediaReferences(note);
-            RefreshNoteFilter();
+            RefreshSavedNoteMetadata(note);
+            FinishPdfImports(note, content);
             SetStatus($"Reloaded the external revision of {note.FileName}");
             return true;
         }
@@ -1685,6 +1796,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath, allowMissingFile: true);
             if (hasMatchingConflict && conflict!.Kind == NoteSaveConflictKind.ExternalDeletion)
             {
                 // A deleted file is recreated only after an explicit choice and only if it remains absent.
@@ -1708,10 +1820,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             note.MarkSaved();
+            _notesSavedDuringRefresh?.Add(note);
             // A successful replacement becomes the new authoritative save baseline.
             note.CaptureFileRevisionBaseline(note.PlainTextContent);
             PendingSaveConflict = null;
             RefreshSavedNoteMetadata(note);
+            FinishPdfImports(note, note.PlainTextContent);
             SetStatus($"Saved {note.FileName}");
             if (updateSearchIndex)
             {
@@ -1828,6 +1942,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                    StringComparison.Ordinal);
     }
 
+    private static void VerifyVaultFilePath(string vaultPath, string filePath, bool allowMissingFile = false)
+    {
+        if (!VaultFilePath.IsUnlinkedDescendant(vaultPath, filePath, allowMissingFile))
+        {
+            throw new IOException("The file path must be accessible inside the vault without following a linked entry.");
+        }
+    }
+
     // Reference identity keeps suppression scoped to the exact NoteItem captured by deletion authorization.
     private bool IsNoteDeleting(NoteItem? note)
         => note is not null && _deletingNotes.Contains(note);
@@ -1923,7 +2045,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         // A later open supersedes every earlier request, even when the later request cannot begin.
         var loadGeneration = ++_folderLoadGeneration;
-        if (!TrySaveSelectedNote(updateSearchIndex: false))
+        if (!TrySaveVaultDrafts())
         {
             // Stop exposing the old request as an active transition after its successor was rejected.
             IsLoadingFolder = false;
@@ -1946,7 +2068,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             // Revalidate immediately before replacement because an already-queued edit can arrive during the read.
-            if (!TrySaveSelectedNote(updateSearchIndex: false))
+            if (!TrySaveVaultDrafts())
             {
                 return false;
             }
@@ -2040,6 +2162,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var folderPath = CurrentFolderPath;
         var vaultGeneration = _vaultGeneration;
         var refreshGeneration = ++_refreshGeneration;
+        var notesSavedDuringRefresh = new HashSet<NoteItem>();
+        _notesSavedDuringRefresh = notesSavedDuringRefresh;
 
         bool IsCurrentRefresh()
             => refreshGeneration == _refreshGeneration && IsCurrentVault(folderPath, vaultGeneration);
@@ -2065,22 +2189,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             // Capture live state only after the worker completes so navigation and typing during the await win.
             var selectedPath = SelectedNote?.SourceFilePath;
             var selectedFilterKey = SelectedNavigationItem?.FilterKey ?? AllNotesFilterKey;
-            var dirtyNotes = _allNotes
-                .Where(note => note.IsDirty)
-                // Dirty-draft preservation must keep separate notes whose names differ only by case.
+            var preservedNotes = _allNotes
+                .Where(note => note.IsDirty || IsNoteDeleting(note) || notesSavedDuringRefresh.Contains(note))
                 .ToDictionary(note => note.SourceFilePath, _vaultPathComparer);
 
             // Preserve drafts and keep the last good row for files that could not be read.
             var unreadablePaths = result.FailedFilePaths.ToHashSet(_vaultPathComparer);
             var refreshedNotes = result.Notes
-                .Select(note => dirtyNotes.TryGetValue(note.SourceFilePath, out var dirtyNote)
-                    ? dirtyNote
+                .Select(note => preservedNotes.TryGetValue(note.SourceFilePath, out var liveNote)
+                    ? liveNote
                     : note)
                 .ToList();
             var refreshedPaths = refreshedNotes.Select(note => note.SourceFilePath).ToHashSet(_vaultPathComparer);
             foreach (var previousNote in _allNotes)
             {
-                if ((previousNote.IsDirty || unreadablePaths.Contains(previousNote.SourceFilePath))
+                if ((preservedNotes.ContainsKey(previousNote.SourceFilePath)
+                     || unreadablePaths.Contains(previousNote.SourceFilePath))
                     && refreshedPaths.Add(previousNote.SourceFilePath))
                 {
                     refreshedNotes.Add(previousNote);
@@ -2111,7 +2235,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 ? string.Empty
                 : $" ({result.FailedFileCount:N0} unreadable file(s), retaining known notes)";
             SetStatus($"Refreshed {result.Notes.Count:N0} Markdown note(s) from {CurrentFolderPath}{skippedText}");
-            StartBackgroundIndex(CurrentFolderPath, reportStatus: skippedText.Length == 0);
+            StartBackgroundIndex(CurrentFolderPath, reportStatus: false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -2125,6 +2249,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (IsCurrentRefresh())
             {
                 SetStatus($"Notes could not be refreshed: {exception.Message}");
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_notesSavedDuringRefresh, notesSavedDuringRefresh))
+            {
+                _notesSavedDuringRefresh = null;
             }
         }
     }
@@ -2541,6 +2672,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
+            VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath);
             note.LoadPlainTextContent(_readMarkdownContent(note.SourceFilePath));
             UpdateNoteMetadataFromDisk(note);
             RefreshEmbeddedMediaReferences(note);

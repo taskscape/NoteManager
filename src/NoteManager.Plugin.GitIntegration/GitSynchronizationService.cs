@@ -88,17 +88,16 @@ public sealed class GitSynchronizationService(
             context.VaultPath,
             ["pull", "--rebase", "--autostash"],
             cancellationToken);
+        if (context.RefreshDocumentsAsync is not null && !cancellationToken.IsCancellationRequested)
+        {
+            // A failed rebase can leave conflict markers and remote files in the working tree.
+            context.ReportStatus("Refreshing notes after Git pull…");
+            await context.RefreshDocumentsAsync(cancellationToken);
+        }
+
         if (!pull.Succeeded)
         {
             return await FailureAsync(context, "Git pull failed", pull, cancellationToken);
-        }
-
-        if (context.RefreshDocumentsAsync is not null)
-        {
-            // A successful pull can replace, add, or remove Markdown files; reconcile now so this also
-            // indexes the plugin-saved note before a later stage, commit, or push operation can fail.
-            context.ReportStatus("Refreshing notes after Git pull…");
-            await context.RefreshDocumentsAsync(cancellationToken);
         }
 
         var refreshedState = await _inspector.InspectAsync(context.VaultPath, cancellationToken);

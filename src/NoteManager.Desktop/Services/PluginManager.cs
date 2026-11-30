@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using NoteManager.App.Infrastructure;
+using NoteManager.App.Services;
 using NoteManager.Plugins;
 
 namespace NoteManager.Desktop.Services;
@@ -65,6 +66,7 @@ public sealed class PluginManager
 {
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly PluginActivationStore _activationStore = new();
+    private readonly ApplicationActivityLog _activityLog;
     // Each host callback carries its originating vault so the desktop can reject stale plugin work.
     private readonly Func<string, CancellationToken, Task<bool>> _saveActiveNoteAsync;
     private readonly Func<string, CancellationToken, Task>? _refreshDocumentsAsync;
@@ -81,16 +83,30 @@ public sealed class PluginManager
         Action<string, PluginIndicatorStatus> reportIndicatorStatus,
         Action<string, string, bool> reportIndicatorVisibility,
         Func<string, CancellationToken, Task>? refreshDocumentsAsync = null)
+        : this(new PluginCatalog().Discover(applicationDirectory),
+            saveActiveNoteAsync, reportStatus, reportIndicatorStatus, reportIndicatorVisibility,
+            refreshDocumentsAsync, new ApplicationActivityLog())
     {
+    }
+
+    internal PluginManager(
+        IEnumerable<DiscoveredPlugin> discoveredPlugins,
+        Func<string, CancellationToken, Task<bool>> saveActiveNoteAsync,
+        Action<string, string> reportStatus,
+        Action<string, PluginIndicatorStatus> reportIndicatorStatus,
+        Action<string, string, bool> reportIndicatorVisibility,
+        Func<string, CancellationToken, Task>? refreshDocumentsAsync,
+        ApplicationActivityLog activityLog)
+    {
+        _activityLog = activityLog;
         _saveActiveNoteAsync = saveActiveNoteAsync;
         _refreshDocumentsAsync = refreshDocumentsAsync;
         _reportStatus = reportStatus;
         _reportIndicatorStatus = reportIndicatorStatus;
         _reportIndicatorVisibility = reportIndicatorVisibility;
 
-        var catalog = new PluginCatalog();
         Plugins = new ObservableCollection<PluginListItemViewModel>(
-            catalog.Discover(applicationDirectory)
+            discoveredPlugins
                 .Select(plugin => new PluginListItemViewModel(plugin))
                 .OrderBy(plugin => plugin.Name, StringComparer.OrdinalIgnoreCase));
     }
@@ -207,7 +223,7 @@ public sealed class PluginManager
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
-            await StopAllCoreAsync(cancellationToken);
+            await StopAllCoreAsync(cancellationToken, continueOnFailure: true);
         }
         finally
         {
@@ -307,14 +323,22 @@ public sealed class PluginManager
         entry.IsRunning = false;
     }
 
-    private async Task StopAllCoreAsync(CancellationToken cancellationToken)
+    private async Task StopAllCoreAsync(CancellationToken cancellationToken, bool continueOnFailure = false)
     {
         foreach (var entry in Plugins.Where(plugin => plugin.IsRunning))
         {
-            await StopEntryAsync(entry, cancellationToken);
-            // Retain the stopped plugin's vault so delayed UI work cannot alter a replacement vault.
-            _reportIndicatorVisibility(_vaultPath ?? string.Empty, entry.Id, false);
-            entry.Status = entry.IsEnabled ? "Inactive" : "Available";
+            try
+            {
+                await StopEntryAsync(entry, cancellationToken);
+                _reportIndicatorVisibility(_vaultPath ?? string.Empty, entry.Id, false);
+                entry.Status = entry.IsEnabled ? "Inactive" : "Available";
+            }
+            catch (Exception exception) when (continueOnFailure
+                && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+            {
+                entry.Status = $"Could not stop: {exception.Message}";
+                _activityLog.TryWriteOperationFailure($"Stopping plugin {entry.Id}", exception);
+            }
         }
     }
 }

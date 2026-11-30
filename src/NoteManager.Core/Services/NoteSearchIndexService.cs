@@ -422,6 +422,7 @@ public static class NoteSearchIndexService
             MatchCasing = MatchCasing.CaseInsensitive,
             ReturnSpecialDirectories = false
         };
+        options.AttributesToSkip |= FileAttributes.ReparsePoint;
         var indexPrefix = Path.GetFullPath(indexFolder)
                           + Path.DirectorySeparatorChar;
 

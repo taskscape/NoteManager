@@ -77,145 +77,156 @@ public sealed class DocumentConversionService(
             CancellationToken.None);
 
         var converted = 0;
-        var skipped = 0;
-        var failures = 0;
-        for (var index = 0; index < pendingDocuments.Count; index++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var document = pendingDocuments[index];
-            if (File.Exists(document.OutputPath))
+            return await ConvertBatchAsync();
+        }
+        finally
+        {
+            if (converted > 0 && context.RefreshDocumentsAsync is not null)
             {
-                skipped++;
-                continue;
+                // Published files survive cancellation. The host checks that the vault is still open.
+                await context.RefreshDocumentsAsync(CancellationToken.None);
             }
+        }
 
-            var relativePath = Path.GetRelativePath(
-                context.VaultPath,
-                document.InputPath);
-            context.ReportStatus(
-                $"Converting document {index + 1:N0} of {pendingDocuments.Count:N0}: {relativePath}");
-            StagingOutput? stagingOutput = null;
-            try
+        async Task<DocumentConversionResult> ConvertBatchAsync()
+        {
+            var skipped = 0;
+            var failures = 0;
+            for (var index = 0; index < pendingDocuments.Count; index++)
             {
-                stagingOutput = CreateStagingOutput(document.OutputPath);
-                var conversionInputPath = PrepareTextInput(document, stagingOutput.DirectoryPath);
-
-                var process = await runner.ConvertFileAsync(
-                    conversionInputPath,
-                    stagingOutput.OutputPath,
-                    cancellationToken);
-
-                if (process.WasCancelled)
-                {
-                    var message =
-                        $"Document conversion was cancelled after {converted:N0} successful conversion(s).";
-                    await LogAndReportAsync(context, message, CancellationToken.None);
-                    return new DocumentConversionResult(
-                        false,
-                        true,
-                        message,
-                        pendingDocuments.Count,
-                        converted,
-                        skipped,
-                        failures);
-                }
-
-                if (process.TimedOut)
-                {
-                    failures++;
-                    await LogItemFailureAsync(
-                        relativePath,
-                        $"exceeded the {options.CommandTimeoutMinutes:N0}-minute timeout");
-                    continue;
-                }
-
-                if (!TryReadItemResult(process.StandardOutput, out var item))
-                {
-                    failures++;
-                    var detail = process.Succeeded
-                        ? $"returned an invalid JSON result: {Bound(process.StandardOutput)}"
-                        : $"failed with exit code {process.ExitCode}: {Bound(process.StandardError)}";
-                    await LogItemFailureAsync(relativePath, detail);
-                    continue;
-                }
-
-                if (item.Skipped)
+                cancellationToken.ThrowIfCancellationRequested();
+                var document = pendingDocuments[index];
+                if (File.Exists(document.OutputPath))
                 {
                     skipped++;
                     continue;
                 }
 
-                if (IsPasswordProtectedPdf(document, item))
+                var relativePath = Path.GetRelativePath(
+                    context.VaultPath,
+                    document.InputPath);
+                context.ReportStatus(
+                    $"Converting document {index + 1:N0} of {pendingDocuments.Count:N0}: {relativePath}");
+                StagingOutput? stagingOutput = null;
+                try
                 {
-                    skipped++;
-                    // DOC2MD keeps its source-side .ex diagnostic, so encryption remains visible without inflating errors.
-                    await LogAndReportAsync(
-                        context,
-                        $"Document conversion skipped for '{relativePath}': PDF is password protected; DOC2MD diagnostics were preserved.",
-                        CancellationToken.None);
-                    continue;
-                }
+                    stagingOutput = CreateStagingOutput(document.OutputPath);
+                    var conversionInputPath = PrepareTextInput(document, stagingOutput.DirectoryPath);
 
-                if (process.Succeeded
-                    && item.Succeeded
-                    && File.Exists(stagingOutput.OutputPath))
-                {
-                    // Complete post-processing while the output is private so failures cannot affect a concurrent note.
-                    AppendConversionSourceReference(document, stagingOutput.OutputPath);
-                    AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
-                    if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
+                    var process = await runner.ConvertFileAsync(
+                        conversionInputPath,
+                        stagingOutput.OutputPath,
+                        cancellationToken);
+
+                    if (process.WasCancelled)
+                    {
+                        var message =
+                            $"Document conversion was cancelled after {converted:N0} successful conversion(s).";
+                        await LogAndReportAsync(context, message, CancellationToken.None);
+                        return new DocumentConversionResult(
+                            false,
+                            true,
+                            message,
+                            pendingDocuments.Count,
+                            converted,
+                            skipped,
+                            failures);
+                    }
+
+                    if (process.TimedOut)
                     {
                         failures++;
                         await LogItemFailureAsync(
                             relativePath,
-                            "the Markdown output path was created by another writer during conversion");
+                            $"exceeded the {options.CommandTimeoutMinutes:N0}-minute timeout");
                         continue;
                     }
 
-                    converted++;
-                    continue;
-                }
+                    if (!TryReadItemResult(process.StandardOutput, out var item))
+                    {
+                        failures++;
+                        var detail = process.Succeeded
+                            ? $"returned an invalid JSON result: {Bound(process.StandardOutput)}"
+                            : $"failed with exit code {process.ExitCode}: {Bound(process.StandardError)}";
+                        await LogItemFailureAsync(relativePath, detail);
+                        continue;
+                    }
 
-                failures++;
-                var failureDetail = string.IsNullOrWhiteSpace(process.StandardError)
-                    ? "DOC2MD reported that the document was not converted"
-                    : Bound(process.StandardError);
-                await LogItemFailureAsync(relativePath, failureDetail);
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                failures++;
-                await LogItemFailureAsync(relativePath, exception.Message);
-            }
-            finally
-            {
-                if (stagingOutput is not null)
+                    if (item.Skipped)
+                    {
+                        skipped++;
+                        continue;
+                    }
+
+                    if (IsPasswordProtectedPdf(document, item))
+                    {
+                        skipped++;
+                        // DOC2MD keeps its source-side .ex diagnostic, so encryption remains visible without inflating errors.
+                        await LogAndReportAsync(
+                            context,
+                            $"Document conversion skipped for '{relativePath}': PDF is password protected; DOC2MD diagnostics were preserved.",
+                            CancellationToken.None);
+                        continue;
+                    }
+
+                    if (process.Succeeded
+                        && item.Succeeded
+                        && File.Exists(stagingOutput.OutputPath))
+                    {
+                        // Complete post-processing while the output is private so failures cannot affect a concurrent note.
+                        AppendConversionSourceReference(document, stagingOutput.OutputPath);
+                        AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
+                        if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
+                        {
+                            failures++;
+                            await LogItemFailureAsync(
+                                relativePath,
+                                "the Markdown output path was created by another writer during conversion");
+                            continue;
+                        }
+
+                        converted++;
+                        continue;
+                    }
+
+                    failures++;
+                    var failureDetail = string.IsNullOrWhiteSpace(process.StandardError)
+                        ? "DOC2MD reported that the document was not converted"
+                        : Bound(process.StandardError);
+                    await LogItemFailureAsync(relativePath, failureDetail);
+                }
+                catch (Exception exception) when (
+                    exception is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
-                    CleanupStagingOutput(stagingOutput);
+                    failures++;
+                    await LogItemFailureAsync(relativePath, exception.Message);
+                }
+                finally
+                {
+                    if (stagingOutput is not null)
+                    {
+                        CleanupStagingOutput(stagingOutput);
+                    }
                 }
             }
-        }
 
-        var resultMessage = failures == 0
-            ? $"Document conversion complete: {converted:N0} converted, {skipped:N0} already converted or skipped."
-            : $"Document conversion completed with {failures:N0} failure(s): "
-              + $"{converted:N0} converted, {skipped:N0} skipped. Successful outputs were preserved.";
-        await LogAndReportAsync(context, resultMessage, CancellationToken.None);
-        var result = new DocumentConversionResult(
-            failures == 0,
-            false,
-            resultMessage,
-            pendingDocuments.Count,
-            converted,
-            skipped,
-            failures);
-        if (result.Converted > 0 && context.RefreshDocumentsAsync is not null)
-        {
-            await context.RefreshDocumentsAsync(cancellationToken);
+            var resultMessage = failures == 0
+                ? $"Document conversion complete: {converted:N0} converted, {skipped:N0} already converted or skipped."
+                : $"Document conversion completed with {failures:N0} failure(s): "
+                  + $"{converted:N0} converted, {skipped:N0} skipped. Successful outputs were preserved.";
+            await LogAndReportAsync(context, resultMessage, CancellationToken.None);
+            var result = new DocumentConversionResult(
+                failures == 0,
+                false,
+                resultMessage,
+                pendingDocuments.Count,
+                converted,
+                skipped,
+                failures);
+            return result;
         }
-
-        return result;
 
         async Task LogItemFailureAsync(string path, string detail)
         {

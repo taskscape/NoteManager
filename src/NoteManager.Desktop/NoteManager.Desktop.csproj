@@ -24,6 +24,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="NoteManager.Desktop.UiTests" />
     <ProjectReference Include="..\NoteManager.Core\NoteManager.Core.csproj" />
     <ProjectReference Include="..\NoteManager.Plugin.DocumentConversion\NoteManager.Plugin.DocumentConversion.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\NoteManager.Plugin.GitIntegration\NoteManager.Plugin.GitIntegration.csproj" ReferenceOutputAssembly="false" />

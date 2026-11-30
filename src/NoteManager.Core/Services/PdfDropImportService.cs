@@ -7,6 +7,14 @@ public sealed record ImportedPdf(
     bool WasCopied)
 {
     public string MarkdownEmbed => $"![[{EmbedTarget}]]";
+
+    internal (long Length, DateTime LastWriteUtc, DateTime CreatedUtc)? CopyRevision { get; init; }
+
+    internal static (long, DateTime, DateTime) ReadCopyRevision(string path)
+    {
+        var file = new FileInfo(path);
+        return (file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc);
+    }
 }
 
 public static class PdfDropImportService
@@ -44,13 +52,11 @@ public static class PdfDropImportService
                 $"Only PDF files can be embedded: {Path.GetFileName(fullSourcePath)}");
         }
 
-        var isInsideVault = IsPathInsideFolder(fullSourcePath, fullVaultRoot);
+        var embedBaseFolder = ResolveEmbedBaseFolder(markdownFilePath, fullVaultRoot);
+        var isInsideVault = VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, fullSourcePath);
         var destinationPath = isInsideVault
             ? fullSourcePath
             : CopyToVaultRootWithUniqueName(fullSourcePath, fullVaultRoot);
-        var embedBaseFolder = ResolveEmbedBaseFolder(
-            markdownFilePath,
-            fullVaultRoot);
         var relativePath = Path
             .GetRelativePath(embedBaseFolder, destinationPath)
             .Replace(Path.DirectorySeparatorChar, '/');
@@ -66,7 +72,10 @@ public static class PdfDropImportService
             fullSourcePath,
             destinationPath,
             ObsidianEmbedTarget.EscapeLiteralPath(relativePath),
-            WasCopied: !isInsideVault);
+            WasCopied: !isInsideVault)
+        {
+            CopyRevision = isInsideVault ? null : ImportedPdf.ReadCopyRevision(destinationPath)
+        };
     }
 
     public static string InsertMarkdownEmbeds(
@@ -163,16 +172,6 @@ public static class PdfDropImportService
             $"No available filename was found for {Path.GetFileName(sourcePath)}.");
     }
 
-    private static bool IsPathInsideFolder(string filePath, string folderPath)
-    {
-        var relativePath = Path.GetRelativePath(folderPath, filePath);
-        return !Path.IsPathRooted(relativePath)
-               && !relativePath.Equals("..", StringComparison.Ordinal)
-               && !relativePath.StartsWith(
-                   $"..{Path.DirectorySeparatorChar}",
-                   StringComparison.Ordinal);
-    }
-
     private static string DetectNewLine(string markdown)
         => markdown.Contains("\r\n", StringComparison.Ordinal)
             ? "\r\n"
@@ -190,7 +189,7 @@ public static class PdfDropImportService
         }
 
         var fullMarkdownPath = Path.GetFullPath(markdownFilePath);
-        if (!IsPathInsideFolder(fullMarkdownPath, vaultRoot))
+        if (!VaultFilePath.IsUnlinkedDescendant(vaultRoot, fullMarkdownPath, allowMissingFile: true))
         {
             throw new ArgumentException(
                 "The target note is outside the open notes folder.",
