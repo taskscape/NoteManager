@@ -88,9 +88,9 @@ if [[ "$codesign_identity" != "-" ]]; then
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/macos/stage-bundle-metadata.sh"
 repo_root="$(cd "$script_dir/.." && pwd)"
 project="$repo_root/src/NoteManager.Desktop/NoteManager.Desktop.csproj"
-plist_template="$script_dir/macos/Info.plist"
 entitlements_file="$script_dir/macos/entitlements.plist"
 output_dir="$script_dir/Output"
 artifact_name="NoteManager-$version-$runtime"
@@ -144,10 +144,9 @@ if [[ ! -x "$publish_dir/NoteManager" ]]; then
   exit 1
 fi
 
-mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+mkdir -p "$app_dir/Contents/MacOS"
 ditto "$publish_dir" "$app_dir/Contents/MacOS"
-sed "s/__VERSION__/$version/g" \
-  "$plist_template" > "$app_dir/Contents/Info.plist"
+stage_macos_bundle_metadata "$app_dir" "$version"
 
 sign_code() {
   local code_path="$1"

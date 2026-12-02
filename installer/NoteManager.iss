@@ -76,6 +76,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
+SetupIconFile=..\src\NoteManager.Desktop\Assets\NoteManager.ico
 Compression=lzma2/max
 SolidCompression=yes
 PrivilegesRequired=admin

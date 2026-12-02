@@ -9,6 +9,8 @@
   <string>NoteManager</string>
   <key>CFBundleExecutable</key>
   <string>NoteManager</string>
+  <key>CFBundleIconFile</key>
+  <string>NoteManager.icns</string>
   <key>CFBundleIdentifier</key>
   <string>com.taskscape.notemanager</string>
   <key>CFBundleInfoDictionaryVersion</key>

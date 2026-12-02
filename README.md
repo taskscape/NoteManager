@@ -9,14 +9,14 @@ far faster to search repository contents than your Obsidian would ever be.
 
 ## Run
 
-From the repository root on Windows or macOS:
+From the repository root on Windows:
 
 ```bash
 dotnet run --project src/NoteManager.Desktop/NoteManager.Desktop.csproj
 ```
 
-The repository pins the .NET 8 SDK through `global.json`. On startup, the application recursively loads the Obsidian vault at:
-On macOS or Linux, the included launcher compiles the app and starts it:
+On macOS, the included launcher builds and starts a local `NoteManager.app`
+with the Dock icon. The launcher also works on Linux:
 
 ```bash
 ./run-notemanager.sh
@@ -43,11 +43,10 @@ was opened successfully. If neither is available, use **File → Open folder…*
 `Ctrl+O` on Windows, or `Command+O` on macOS to select an Obsidian vault or
 another folder containing Markdown notes.
 
-For a dialog-free automated launch, inject the startup folder:
+For a dialog-free launch on macOS or Linux, specify the startup folder:
 
 ```bash
-dotnet run --project src/NoteManager.Desktop/NoteManager.Desktop.csproj -- \
-  --folder /path/to/your/vault
+./run-notemanager.sh --folder /path/to/your/vault
 ```
 
 On Windows PowerShell, a typical invocation is:

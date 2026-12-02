@@ -59,10 +59,10 @@ for command_name in dotnet ditto codesign shasum; do
 done
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/macos/stage-bundle-metadata.sh"
 repo_root="$(cd "$script_dir/.." && pwd)"
 project="$repo_root/src/NoteManager.Desktop/NoteManager.Desktop.csproj"
 solution="$repo_root/NoteManager.sln"
-plist_template="$script_dir/macos/Info.plist"
 output_dir="$script_dir/Output"
 
 mac_archive="$output_dir/NoteManager-$version-$mac_runtime.zip"
@@ -128,10 +128,9 @@ if [[ ! -x "$mac_publish_dir/NoteManager" ]]; then
   exit 1
 fi
 
-mkdir -p "$mac_app/Contents/MacOS" "$mac_app/Contents/Resources"
+mkdir -p "$mac_app/Contents/MacOS"
 cp -R "$mac_publish_dir/." "$mac_app/Contents/MacOS/"
-sed "s/__VERSION__/$version/g" \
-  "$plist_template" > "$mac_app/Contents/Info.plist"
+stage_macos_bundle_metadata "$mac_app" "$version"
 
 codesign_identity="${NOTEMANAGER_CODESIGN_IDENTITY:--}"
 codesign --force --deep --sign "$codesign_identity" "$mac_app"

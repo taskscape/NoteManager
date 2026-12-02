@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">NoteManager logo</title>
+  <defs>
+    <linearGradient id="tile" x1="13" y1="10" x2="86" y2="91" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#655BF2"/>
+      <stop offset=".48" stop-color="#5146E5"/>
+      <stop offset="1" stop-color="#3828AA"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="16" y1="9" x2="78" y2="92" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A59DFF"/>
+      <stop offset=".52" stop-color="#7164F0"/>
+      <stop offset="1" stop-color="#4430B2"/>
+    </linearGradient>
+    <linearGradient id="back-page" x1="38" y1="27" x2="73" y2="67" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C8BFFF"/>
+      <stop offset="1" stop-color="#9685FF"/>
+    </linearGradient>
+    <linearGradient id="page" x1="31" y1="31" x2="65" y2="72" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EBE9FF"/>
+    </linearGradient>
+    <linearGradient id="bookmark" x1="57" y1="47" x2="73" y2="75" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A7F6DF"/>
+      <stop offset="1" stop-color="#57D6B8"/>
+    </linearGradient>
+    <path id="tile-shape" d="M37 10.5h26c19 0 26.5 7.5 26.5 26.5v26c0 19-7.5 26.5-26.5 26.5H37c-19 0-26.5-7.5-26.5-26.5V37c0-19 7.5-26.5 26.5-26.5Z"/>
+    <path id="ribbon-shape" d="M60.5 46.5h9a3 3 0 0 1 3 3v23a1 1 0 0 1-1.6.8L65 68.7l-5.9 4.6a1 1 0 0 1-1.6-.8v-23a3 3 0 0 1 3-3Z"/>
+  </defs>
+  <use href="#tile-shape" y="1.25" fill="#17103F" opacity=".22"/>
+  <use href="#tile-shape" fill="url(#tile)" stroke="url(#edge)" stroke-width="1"/>
+  <rect x="34" y="27" width="39" height="38.5" rx="6" fill="url(#back-page)"/>
+  <rect x="26.5" y="34" width="40" height="40" rx="6" fill="#25197E" opacity=".38"/>
+  <rect x="26.5" y="32" width="40" height="40" rx="6" fill="url(#page)"/>
+  <path d="M35.5 45h17m-17 9h11" fill="none" stroke="#5146C1" stroke-width="4.25" stroke-linecap="round"/>
+  <use href="#ribbon-shape" x="-1" y="1.25" fill="#32258D" opacity=".24"/>
+  <use href="#ribbon-shape" fill="url(#bookmark)"/>
+</svg>

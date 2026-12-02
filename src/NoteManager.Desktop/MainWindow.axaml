@@ -10,6 +10,7 @@
         MinHeight="680"
         Background="{DynamicResource AppBackgroundBrush}"
         DragDrop.AllowDrop="True"
+        Icon="/Assets/NoteManager.ico"
         Title="NoteManager">
   <Window.Resources>
     <desktop:InverseBooleanConverter x:Key="NotBool" />
