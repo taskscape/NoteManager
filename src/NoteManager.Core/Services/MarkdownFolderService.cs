@@ -65,9 +65,19 @@ public static class MarkdownFolderService
         FileInfo file,
         EmbeddedMediaVaultIndex mediaIndex)
     {
-        var markdown = File.ReadAllText(file.FullName);
-        var tags = MarkdownMetadataParser.ParseTags(markdown);
-        var mediaReferences = mediaIndex.ResolveAll(markdown, file.FullName);
+        string? markdown;
+        try
+        {
+            markdown = MarkdownFileRevision.ReadContent(file.FullName);
+        }
+        catch (InvalidMarkdownEncodingException)
+        {
+            // Keep the row so the editor can explain the read failure and offer a retry.
+            markdown = null;
+        }
+
+        var tags = markdown is null ? [] : MarkdownMetadataParser.ParseTags(markdown);
+        var mediaReferences = markdown is null ? [] : mediaIndex.ResolveAll(markdown, file.FullName);
         var relativePath = Path.GetRelativePath(rootFolder, file.FullName);
         var relativeFolder = Path.GetDirectoryName(relativePath);
         var subtitleParts = new List<string>();

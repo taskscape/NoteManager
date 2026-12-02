@@ -8,6 +8,34 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Database")]
 public sealed class MarkdownTagSaveRefreshTests
 {
+    [Fact]
+    public async Task AcceptingUnchangedTagsAfterLazyLoad_UsesTheReadRevisionAndPreservesTheBytes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var first = folder.WriteNote("First.md", "first note");
+        var lazy = folder.WriteNote("Lazy.md", "tags:\n  - originaltag\n");
+        File.SetLastWriteTimeUtc(lazy, File.GetLastWriteTimeUtc(first).AddMinutes(-5));
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, first);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.NotesView.Single(candidate => candidate.SourceFilePath == lazy);
+        Assert.False(note.IsContentLoaded);
+        const string external = "tags: # External metadata\n - \"UpdatedTag\" # Retain this comment\n\nExternal edit.\n";
+        File.WriteAllText(lazy, external);
+        var bytes = File.ReadAllBytes(lazy);
+
+        viewModel.SelectedNote = note;
+
+        Assert.Equal(external, note.PlainTextContent);
+        Assert.Equal(["updatedtag"], note.Tags);
+        Assert.Contains(viewModel.NavigationItems, item => item.FilterKey == "updatedtag");
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "originaltag");
+        var context = viewModel.CreateTagAssignmentContext()!;
+        Assert.Equal(["updatedtag"], context.SelectedTags);
+        Assert.True(viewModel.ApplyTagsToSelectedNote(context.SelectedTags));
+        Assert.Equal(bytes, File.ReadAllBytes(lazy));
+    }
+
     [Theory]
     [InlineData("Example:\n\n", "    ")]
     [InlineData("Example:\n\n", "\t")]

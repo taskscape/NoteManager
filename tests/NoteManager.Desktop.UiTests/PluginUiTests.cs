@@ -70,6 +70,47 @@ internal sealed class PluginUiTests : UiTestBase
         await manager.StopAllAsync();
     }
 
+    [Test]
+    public async Task SetVaultAsync_FailedStopQuarantinesTheOldRunAndRebindsActivation()
+    {
+        var failStop = true;
+        PluginHostContext? oldContext = null;
+        var faulty = new ShutdownPlugin("first",
+            () => failStop ? Task.FromException(new IOException("Plugin could not stop.")) : Task.CompletedTask,
+            context => oldContext = context);
+        var healthy = new ShutdownPlugin("second", () => Task.CompletedTask);
+        var store = new PluginActivationStore();
+        store.Save(Vault.RootPath, [faulty.Metadata.Id]);
+        var next = Directory.CreateDirectory(Path.Combine(Vault.WorkspacePath, "next-vault")).FullName;
+        var statuses = new List<string>();
+        var manager = new PluginManager(
+            [new DiscoveredPlugin("first.dll", faulty, null), new DiscoveredPlugin("second.dll", healthy, null)],
+            (_, _) => Task.FromResult(true), (_, status) => statuses.Add(status),
+            (_, _) => { }, (_, _, _) => { }, refreshDocumentsAsync: null,
+            activityLog: new ApplicationActivityLog(Path.Combine(Vault.WorkspacePath, "plugin-logs")));
+        await manager.SetVaultAsync(Vault.RootPath);
+        var previousGeneration = manager.ActivationGeneration;
+
+        await manager.SetVaultAsync(next);
+
+        Assert.That(manager.VaultPath, Is.EqualTo(next));
+        Assert.That(manager.Plugins[0].IsRunning, Is.False);
+        Assert.That(manager.Plugins[0].CanChangeActivation, Is.False);
+        Assert.That(manager.Plugins[0].Status, Does.Contain("Plugin could not stop."));
+        Assert.That(await oldContext!.SaveActiveNoteAsync(CancellationToken.None), Is.False);
+        oldContext.ReportStatus("late status from previous vault");
+        Assert.That(statuses, Does.Not.Contain("late status from previous vault"));
+        Assert.ThrowsAsync<InvalidOperationException>(async () => await manager.SetEnabledAsync(
+            manager.Plugins[1], true, Vault.RootPath, previousGeneration));
+
+        await manager.SetEnabledAsync(manager.Plugins[1], true);
+
+        Assert.That(store.Load(Vault.RootPath), Is.EquivalentTo(new[] { faulty.Metadata.Id }));
+        Assert.That(store.Load(next), Is.EquivalentTo(new[] { healthy.Metadata.Id }));
+        failStop = false;
+        await manager.StopAllAsync();
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public async Task SetEnabledAsync_IfActivationCannotBeSavedKeepsThePreviousRunningState(bool enable)
@@ -108,9 +149,15 @@ internal sealed class PluginUiTests : UiTestBase
     public async Task SetEnabledAsync_FailedStopRestoresThePreviousActivation()
     {
         var failStop = true;
-        var plugin = new ShutdownPlugin("retry-stop",
-            () => failStop ? Task.FromException(new IOException("Plugin is still working.")) : Task.CompletedTask);
         var store = new PluginActivationStore();
+        var plugin = new ShutdownPlugin("retry-stop", async () =>
+        {
+            if (failStop)
+            {
+                await new PluginActivationStore().SetEnabledAsync(Vault.RootPath, "other-plugin", true);
+                throw new IOException("Plugin is still working.");
+            }
+        });
         store.Save(Vault.RootPath, [plugin.Metadata.Id]);
         var manager = CreatePluginManager(plugin);
         await manager.SetVaultAsync(Vault.RootPath);
@@ -122,6 +169,7 @@ internal sealed class PluginUiTests : UiTestBase
         Assert.That(entry.IsRunning, Is.True);
         Assert.That(entry.Status, Does.Contain("Plugin is still working"));
         Assert.That(store.Load(Vault.RootPath), Does.Contain(plugin.Metadata.Id));
+        Assert.That(store.Load(Vault.RootPath), Does.Contain("other-plugin"));
 
         failStop = false;
         await manager.SetEnabledAsync(entry, false);
@@ -138,10 +186,18 @@ internal sealed class PluginUiTests : UiTestBase
 
     private sealed class ShutdownPlugin(string id, Func<Task> stop, Func<Task>? start = null) : INoteManagerPlugin
     {
+        private readonly Action<PluginHostContext>? _captureContext;
+
+        public ShutdownPlugin(string id, Func<Task> stop, Action<PluginHostContext> captureContext)
+            : this(id, stop) => _captureContext = captureContext;
+
         public PluginMetadata Metadata { get; } = new(id, id, "Shutdown fixture", "1.0");
 
         public Task StartAsync(PluginHostContext context, CancellationToken cancellationToken = default)
-            => start?.Invoke() ?? Task.CompletedTask;
+        {
+            _captureContext?.Invoke(context);
+            return start?.Invoke() ?? Task.CompletedTask;
+        }
 
         public Task StopAsync(CancellationToken cancellationToken = default) => stop();
 

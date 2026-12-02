@@ -135,4 +135,18 @@ public sealed class NoteSearchQueryParserTests
             result.Error!,
             StringComparison.OrdinalIgnoreCase);
     }
+
+    [Theory]
+    [InlineData("\u0301", 0)]
+    [InlineData("\"\u0301\"", 0)]
+    [InlineData("body:\"\u0301\"", 5)]
+    [InlineData("  all: NOT body:\"\u0301\"", 16)]
+    public void Parse_TermContainingOnlyAnUnsearchableMark_ReportsItsPosition(string query, int position)
+    {
+        var result = NoteSearchQueryParser.Parse(query);
+
+        Assert.False(result.IsValid);
+        Assert.Equal(position, result.ErrorPosition);
+        Assert.Contains("must contain a searchable character", result.Error);
+    }
 }

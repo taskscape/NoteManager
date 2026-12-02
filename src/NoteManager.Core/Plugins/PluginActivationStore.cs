@@ -14,19 +14,22 @@ public sealed class PluginActivationStore
     };
 
     public IReadOnlySet<string> Load(string vaultPath)
+        => LoadActivation(GetActivationFilePath(vaultPath));
+
+    private static HashSet<string> LoadActivation(string activationPath)
     {
-        var activationPath = GetActivationFilePath(vaultPath);
-        if (!File.Exists(activationPath))
+        try
+        {
+            using var stream = new FileStream(activationPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            var document = JsonSerializer.Deserialize<ActivationDocument>(reader.ReadToEnd(), JsonOptions);
+            return new HashSet<string>(document?.EnabledPluginIds ?? [], StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-
-        var document = JsonSerializer.Deserialize<ActivationDocument>(
-            File.ReadAllText(activationPath),
-            JsonOptions);
-        return new HashSet<string>(
-            document?.EnabledPluginIds ?? [],
-            StringComparer.OrdinalIgnoreCase);
     }
 
     public void Save(string vaultPath, IEnumerable<string> enabledPluginIds)
@@ -34,9 +37,69 @@ public sealed class PluginActivationStore
         ArgumentNullException.ThrowIfNull(enabledPluginIds);
 
         var activationPath = GetActivationFilePath(vaultPath);
+        using var writeLock = AcquireWriteLock(activationPath);
+        SaveActivation(activationPath, enabledPluginIds);
+    }
+
+    /// <summary>
+    /// Applies a single plugin setting to the latest file and returns its previous value.
+    /// </summary>
+    public async Task<bool> SetEnabledAsync(string vaultPath, string pluginId, bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        var activationPath = GetActivationFilePath(vaultPath);
+        using var writeLock = await AcquireWriteLockAsync(activationPath, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var activation = LoadActivation(activationPath);
+        var wasEnabled = activation.Contains(pluginId);
+        if (enabled == wasEnabled)
+        {
+            return wasEnabled;
+        }
+
+        if (enabled)
+        {
+            activation.Add(pluginId);
+        }
+        else
+        {
+            activation.Remove(pluginId);
+        }
+
+        SaveActivation(activationPath, activation);
+        return wasEnabled;
+    }
+
+    private static async Task<FileStream> AcquireWriteLockAsync(string activationPath,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return AcquireWriteLock(activationPath);
+            }
+            catch (IOException) when (attempt < 20)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
+            }
+        }
+    }
+
+    private static FileStream AcquireWriteLock(string activationPath)
+    {
         var directory = Path.GetDirectoryName(activationPath)!;
         Directory.CreateDirectory(directory);
+        // Keep the lock in place so every process locks the same file, including on Unix.
+        return new FileStream(Path.Combine(directory, $".{ActivationFileName}.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
+    }
 
+    private static void SaveActivation(string activationPath, IEnumerable<string> enabledPluginIds)
+    {
+        var directory = Path.GetDirectoryName(activationPath)!;
         var document = new ActivationDocument
         {
             EnabledPluginIds = enabledPluginIds

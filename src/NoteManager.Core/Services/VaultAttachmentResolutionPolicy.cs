@@ -72,13 +72,13 @@ public static class VaultAttachmentResolutionPolicy
         var noteRelative = Path.GetFullPath(Path.Combine(noteFolder, windowsTarget));
         if (IsPathInsideRoot(noteRelative, rootPath) && File.Exists(noteRelative))
         {
-            return new VaultAttachmentResolution(noteRelative, Issue: null);
+            return ResolveCandidate(noteRelative, rootPath);
         }
 
         var rootRelative = Path.GetFullPath(Path.Combine(rootPath, windowsTarget));
         if (File.Exists(rootRelative))
         {
-            return new VaultAttachmentResolution(rootRelative, Issue: null);
+            return ResolveCandidate(rootRelative, rootPath);
         }
 
         var requestedName = Path.GetFileName(windowsTarget);
@@ -95,7 +95,7 @@ public static class VaultAttachmentResolutionPolicy
 
         return matches.Length switch
         {
-            1 => new VaultAttachmentResolution(matches[0], Issue: null),
+            1 => ResolveCandidate(matches[0], rootPath),
             > 1 => new VaultAttachmentResolution(
                 ResolvedPath: null,
                 "filename is ambiguous in the current folder; use an explicit vault-relative or note-relative path"),
@@ -131,11 +131,18 @@ public static class VaultAttachmentResolutionPolicy
                 "points outside the current folder; move it into the folder or use a vault-relative path");
         }
 
-        return File.Exists(candidate)
-            ? new VaultAttachmentResolution(candidate, Issue: null)
-            : new VaultAttachmentResolution(
+        if (!File.Exists(candidate))
+        {
+            return new VaultAttachmentResolution(
                 ResolvedPath: null,
                 "referenced in Markdown but not found inside the current folder");
+        }
+
+        var vaultPath = Path.GetFullPath(Path.GetRelativePath(rootPath, candidate), rootPath);
+        return FileSystemPathIdentity.AreSameFilePath(candidate, vaultPath)
+               && VaultFilePath.IsUnlinkedDescendant(rootPath, vaultPath)
+            ? new VaultAttachmentResolution(vaultPath, Issue: null)
+            : new VaultAttachmentResolution(null, "attachment path is linked or outside the current folder");
     }
 
     private static bool IsPathInsideRoot(string path, string rootPath)

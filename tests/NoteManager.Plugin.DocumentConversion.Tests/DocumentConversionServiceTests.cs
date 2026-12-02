@@ -567,6 +567,41 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Theory]
+    [InlineData(".rtf", ".docx", false)]
+    [InlineData(".xls", ".xlsx", true)]
+    [InlineData(".pptm", ".pptx", false)]
+    public async Task ConvertPendingAsync_RenamedLegacyConversion_CoversItsModernizedSibling(
+        string legacyExtension, string modernExtension, bool removeLegacySource)
+    {
+        using var folder = new TemporaryFolder();
+        var source = Path.Combine(folder.Path, "report" + legacyExtension);
+        var modern = Path.ChangeExtension(source, modernExtension);
+        var output = Path.ChangeExtension(source, ".md");
+        File.WriteAllText(source, "legacy source");
+        var context = CreateContext(folder.Path);
+        var runner = new StubRunner((inputPath, outputPath) =>
+        {
+            Assert.Equal(source, inputPath);
+            File.WriteAllText(modern, "modernized sibling");
+            File.WriteAllText(outputPath, "converted Markdown");
+            return SuccessResult();
+        });
+        var service = new DocumentConversionService(runner,
+            new DocumentConversionLog(context.ConfigurationDirectory), new DocumentConversionOptions());
+
+        var result = await service.ConvertPendingAsync(context);
+        Assert.True(result.Succeeded);
+        File.Move(output, Path.Combine(folder.Path, "renamed.md"));
+        if (removeLegacySource)
+        {
+            File.Delete(source);
+        }
+
+        Assert.Empty(DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true));
+        Assert.False(File.Exists(output));
+    }
+
+    [Theory]
     [InlineData("\u0060\u0060\u0060markdown\n", "\n\u0060\u0060\u0060")]
     [InlineData("~~~markdown\n", "\n~~~")]
     [InlineData("    ", "")]
@@ -715,10 +750,10 @@ public sealed class DocumentConversionServiceTests
     [InlineData("true")]
     [InlineData("null")]
     [InlineData("{}")]
-    [InlineData("{ \"succeeded\": true }")]
     [InlineData("{ \"skipped\": false }")]
     [InlineData("{ \"succeeded\": \"true\", \"skipped\": false }")]
     [InlineData("{ \"succeeded\": true, \"skipped\": 0 }")]
+    [InlineData("{ \"succeeded\": true, \"skipped\": null }")]
     [InlineData("{")]
     public async Task ConvertPendingAsync_InvalidJsonResult_FailsOnlyItsDocumentAndContinues(
         string invalidResult)
@@ -783,9 +818,8 @@ public sealed class DocumentConversionServiceTests
             RefreshDocumentsAsync: refreshDocumentsAsync);
 
     private static Doc2MdProcessResult SuccessResult() =>
-        SuccessfulProcessResult("""{ "succeeded": true, "skipped": false, "exitCode": 0 }""");
+        SuccessfulProcessResult("""{ "succeeded": true }""");
 
-    // This helper keeps synthetic protocol-success responses complete as the production boundary requires.
     private static Doc2MdProcessResult SuccessfulProcessResult(string standardOutput) =>
         new(0, standardOutput, string.Empty, TimeSpan.FromSeconds(1), false, false);
 
@@ -813,7 +847,7 @@ public sealed class DocumentConversionServiceTests
     private static Doc2MdProcessResult PasswordProtectedPdfResult() =>
         new(
             1,
-            """{ "succeeded": false, "skipped": false, "error": "The document was encrypted and none of the provided passwords were the user or owner password." }""",
+            """{ "succeeded": false, "error": "The document was encrypted and none of the provided passwords were the user or owner password." }""",
             string.Empty,
             TimeSpan.FromSeconds(1),
             false,

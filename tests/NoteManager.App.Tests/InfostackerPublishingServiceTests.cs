@@ -212,7 +212,8 @@ public sealed class InfostackerPublishingServiceTests
         var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
-        Assert.False(File.Exists(editorReference.ResolvedPath));
+        Assert.Null(editorReference.ResolvedPath);
+        Assert.Equal(previewAttachment.Issue, editorReference.Issue);
         Assert.False(previewAttachment.IsAvailable);
         Assert.Contains("ambiguous", previewAttachment.Issue, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("explicit vault-relative or note-relative path", exception.Message);
@@ -223,8 +224,10 @@ public sealed class InfostackerPublishingServiceTests
     /// Prevents a relative traversal from previewing or publishing a PDF that
     /// lives outside the selected vault, with a correction shown to the author.
     /// </summary>
-    [Fact]
-    public async Task PublishAsync_OutsideVaultPdf_RejectsItWithAVaultBoundedCorrection()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublishAsync_OutsideVaultPdf_RejectsItWithAVaultBoundedCorrection(bool absolute)
     {
         using var vault = new TestVault();
         var outsideFileName = $"outside-{Guid.NewGuid():N}.pdf";
@@ -232,7 +235,8 @@ public sealed class InfostackerPublishingServiceTests
         File.WriteAllText(outsidePath, "external document");
         try
         {
-            var notePath = vault.Write("Report.md", $"![[../{outsideFileName}]]");
+            var target = absolute ? outsidePath : $"../{outsideFileName}";
+            var notePath = vault.Write("Report.md", $"![[{target}]]");
             var handler = new CapturingHandler();
             using var client = new HttpClient(handler);
             var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
@@ -247,7 +251,9 @@ public sealed class InfostackerPublishingServiceTests
             var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
                 () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
-            Assert.False(File.Exists(editorReference.ResolvedPath));
+            Assert.Null(editorReference.ResolvedPath);
+            Assert.Equal(target, editorReference.Target);
+            Assert.Equal(previewAttachment.Issue, editorReference.Issue);
             Assert.False(previewAttachment.IsAvailable);
             Assert.Contains("outside the current folder", previewAttachment.Issue);
             Assert.Contains("move it into the folder", exception.Message);
@@ -466,7 +472,7 @@ public sealed class InfostackerPublishingServiceTests
             new ApplicationActivityLog(vault.Path));
         await viewModel.LoadMarkdownFolderAsync(vault.Path, originalPath);
         await WaitForIndexAsync(viewModel);
-        var originalReview = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        var originalReview = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
         Assert.Equal("A.md", originalReview.NotePath);
         Assert.Equal("A.pdf", Assert.Single(viewModel.PublishAttachments).FileName);
 
@@ -477,13 +483,109 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Equal(0, handler.RequestCount);
         Assert.Contains("review the note again", viewModel.ShareStatusText);
 
-        var fallbackReview = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        var fallbackReview = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
         Assert.Equal("B.md", fallbackReview.NotePath);
         Assert.Empty(viewModel.PublishAttachments);
         Assert.NotNull(await viewModel.PublishReviewedNoteAsync(fallbackReview));
         Assert.Equal(1, handler.RequestCount);
         Assert.Contains("replacement note content", handler.RequestBody);
         await WaitForIndexAsync(viewModel);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublishReviewedNoteAsync_InFlightRefresh_CancelsOnlyForAChangedRevision(bool changeRevision)
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "Reviewed text");
+        var handler = new PausingUploadHandler();
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var selectedBeforeRefresh = viewModel.SelectedNote;
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
+
+        var pending = viewModel.PublishReviewedNoteAsync(review);
+        await handler.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        if (changeRevision)
+        {
+            File.WriteAllText(notePath, "Changed text");
+        }
+
+        // A two-way selection binding can report deselection during list replacement.
+        var changes = (System.Collections.Specialized.INotifyCollectionChanged)viewModel.NotesView;
+        void ClearSelection(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
+            => viewModel.SelectedNote = null;
+        changes.CollectionChanged += ClearSelection;
+        try
+        {
+            await viewModel.RefreshMarkdownFolderAsync();
+        }
+        finally
+        {
+            changes.CollectionChanged -= ClearSelection;
+        }
+
+        Assert.NotSame(selectedBeforeRefresh, viewModel.SelectedNote);
+        handler.Complete();
+        var publicUrl = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(changeRevision ? null : "https://example.test/sharing/public-note", publicUrl);
+        if (changeRevision)
+        {
+            Assert.Equal("Publishing cancelled.", viewModel.ShareStatusText);
+        }
+
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task PublishReviewedNoteAsync_SameLengthAttachmentReplacement_RequiresNewReview()
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "![[appendix.pdf]]");
+        var attachmentPath = vault.Write("appendix.pdf", "reviewed attachment");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
+
+        var timestamp = File.GetLastWriteTimeUtc(attachmentPath);
+        var replacementPath = vault.Write("replacement.tmp", "replaced attachment");
+        File.Move(replacementPath, attachmentPath, overwrite: true);
+        File.SetLastWriteTimeUtc(attachmentPath, timestamp);
+
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Contains("attachments changed", viewModel.ShareStatusText);
+    }
+
+    [Fact]
+    public async Task PublishReviewedNoteAsync_AttachmentChangesDuringSend_UploadsVerifiedSnapshot()
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "![[appendix.pdf]]");
+        var attachmentPath = vault.Write("appendix.pdf", "reviewed attachment");
+        var handler = new CapturingHandler(beforeRead: () => File.WriteAllText(attachmentPath, "replaced attachment"));
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
+
+        Assert.NotNull(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.Contains("reviewed attachment", handler.RequestBody);
+        Assert.DoesNotContain("replaced attachment", handler.RequestBody);
     }
 
     [Theory]
@@ -500,7 +602,7 @@ public sealed class InfostackerPublishingServiceTests
             new ApplicationActivityLog(vault.Path));
         await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
         await WaitForIndexAsync(viewModel);
-        var review = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
 
         if (changeText)
         {
@@ -528,7 +630,7 @@ public sealed class InfostackerPublishingServiceTests
             new ApplicationActivityLog(vault.Path));
         await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
         await WaitForIndexAsync(viewModel);
-        var review = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
         var publicUrl = Assert.IsType<string>(await viewModel.PublishReviewedNoteAsync(review));
 
         await viewModel.CopyPublishedPublicLinkAsync(review, copyToClipboard: null);
@@ -585,7 +687,8 @@ public sealed class InfostackerPublishingServiceTests
         Assert.False(viewModel.IsIndexing);
     }
 
-    private sealed class CapturingHandler(string responseBody = "{\"id\":\"public-note\"}") : HttpMessageHandler
+    private sealed class CapturingHandler(
+        string responseBody = "{\"id\":\"public-note\"}", Action? beforeRead = null) : HttpMessageHandler
     {
         public int RequestCount { get; private set; }
         public string? RequestBody { get; private set; }
@@ -595,6 +698,7 @@ public sealed class InfostackerPublishingServiceTests
             CancellationToken cancellationToken)
         {
             RequestCount++;
+            beforeRead?.Invoke();
             RequestBody = request.Content is null
                 ? null
                 : await request.Content.ReadAsStringAsync(cancellationToken);
@@ -602,6 +706,27 @@ public sealed class InfostackerPublishingServiceTests
             {
                 // A configurable response body makes protocol-shape regressions testable without a live service.
                 Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    private sealed class PausingUploadHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _continue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => _started.Task;
+
+        public void Complete() => _continue.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _started.TrySetResult();
+            await _continue.Task.WaitAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"id\":\"public-note\"}", Encoding.UTF8, "application/json")
             };
         }
     }

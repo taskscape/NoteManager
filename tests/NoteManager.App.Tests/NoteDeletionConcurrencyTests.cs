@@ -14,6 +14,44 @@ namespace NoteManager.App.Tests;
 public sealed class NoteDeletionConcurrencyTests
 {
     [Fact]
+    public async Task DeleteNoteAsync_WhenConfirmedPathIsReplaced_PreservesTheReplacementAndTheLocalDraft()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "original");
+        var movedPath = Path.Combine(folder.Path, "moved-note");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote!;
+        var target = viewModel.CreateSelectedNoteDeletionTarget()!;
+        note.PlainTextContent = "local draft";
+
+        File.Move(path, movedPath);
+        File.WriteAllText(path, "replaced");
+
+        Assert.False(await viewModel.DeleteNoteAsync(target));
+        Assert.Equal("replaced", File.ReadAllText(path));
+        Assert.Equal("original", File.ReadAllText(movedPath));
+        Assert.True(note.IsDirty);
+        Assert.Equal("local draft", note.PlainTextContent);
+    }
+
+    [Fact]
+    public void AtomicDelete_WhenReplacementRacesTheRevisionCheck_RestoresItWithoutDeleting()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "original");
+        var stagedByExternalEditor = folder.WriteNote("replacement.md", "replaced");
+        var hash = AtomicNoteFile.ReadDeletionRevision(path);
+
+        Assert.Throws<IOException>(() => AtomicNoteFile.DeleteIfUnchanged(
+            path, hash, File.Delete, () => File.Move(stagedByExternalEditor, path, overwrite: true)));
+
+        Assert.Equal("replaced", File.ReadAllText(path));
+        Assert.Empty(Directory.GetFiles(folder.Path, "*.recovery"));
+    }
+
+    [Fact]
     public async Task DeleteSelectedNoteAsync_WhenNavigationOccursAfterWorkerDeletes_DoesNotResurrectTheDraft()
     {
         using var folder = new TemporaryNoteFolder();
@@ -274,6 +312,7 @@ public sealed class NoteDeletionConcurrencyTests
         await WaitForIndexAsync(viewModel);
         var target = viewModel.CreateSelectedNoteOperationTarget()!;
         var note = viewModel.SelectedNote!;
+        var deletionTarget = viewModel.CreateSelectedNoteDeletionTarget()!;
         File.Delete(notePath);
         Directory.Delete(subfolder);
         CreateDirectoryLink(subfolder, outside.Path);
@@ -282,7 +321,7 @@ public sealed class NoteDeletionConcurrencyTests
             note.PlainTextContent = "local draft";
             Assert.False(viewModel.TrySaveSelectedNote());
             Assert.False(viewModel.TryRenameNoteTarget(target, "renamed"));
-            Assert.False(await viewModel.DeleteNoteAsync(target));
+            Assert.False(await viewModel.DeleteNoteAsync(deletionTarget));
             Assert.Equal("outofvaultword", File.ReadAllText(outsideNote));
             Assert.False(File.Exists(Path.Combine(outside.Path, "renamed.md")));
 
@@ -325,7 +364,7 @@ public sealed class NoteDeletionConcurrencyTests
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(folder.Path, confirmedPath);
         var target = Assert.IsType<MainViewModel.NoteOperationTarget>(
-            viewModel.CreateSelectedNoteOperationTarget());
+            viewModel.CreateSelectedNoteDeletionTarget());
         var laterSelection = Assert.Single(viewModel.NotesView, note =>
             note.SourceFilePath.Equals(laterSelectionPath, StringComparison.OrdinalIgnoreCase));
 
@@ -349,7 +388,7 @@ public sealed class NoteDeletionConcurrencyTests
         await viewModel.LoadMarkdownFolderAsync(folder.Path, confirmedPath);
         await WaitForIndexAsync(viewModel);
         var target = Assert.IsType<MainViewModel.NoteOperationTarget>(
-            viewModel.CreateSelectedNoteOperationTarget());
+            viewModel.CreateSelectedNoteDeletionTarget());
 
         // An external deletion followed by a scheduled refresh makes beta the current fallback selection.
         File.Delete(confirmedPath);
@@ -373,7 +412,7 @@ public sealed class NoteDeletionConcurrencyTests
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(originalFolder.Path, confirmedPath);
         var target = Assert.IsType<MainViewModel.NoteOperationTarget>(
-            viewModel.CreateSelectedNoteOperationTarget());
+            viewModel.CreateSelectedNoteDeletionTarget());
 
         // Opening a different vault while the dialog is open must invalidate the original authorization.
         await viewModel.LoadMarkdownFolderAsync(laterFolder.Path, laterVaultPath);

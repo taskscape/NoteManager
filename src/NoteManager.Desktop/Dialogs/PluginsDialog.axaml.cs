@@ -8,6 +8,8 @@ namespace NoteManager.Desktop.Dialogs;
 public partial class PluginsDialog : Window
 {
     private readonly PluginManager? _pluginManager;
+    private readonly string? _vaultPath;
+    private readonly long _activationGeneration;
     private bool _changingActivation;
 
     public PluginsDialog()
@@ -17,13 +19,21 @@ public partial class PluginsDialog : Window
     }
 
     public PluginsDialog(PluginManager pluginManager)
+        : this(pluginManager, pluginManager.VaultPath)
+    {
+    }
+
+    internal PluginsDialog(PluginManager pluginManager, string? vaultPath)
     {
         _pluginManager = pluginManager;
+        _vaultPath = vaultPath;
+        _activationGeneration = pluginManager.ActivationGeneration;
         InitializeComponent();
         PluginItems.ItemsSource = pluginManager.Plugins;
-        VaultPathText.Text = pluginManager.VaultPath is null
-            ? "Open a notes folder to activate plugins."
-            : $"Configuration: {Path.Combine(pluginManager.VaultPath, ".note", "plugins")}";
+        PluginItems.IsEnabled = CanChangeVaultActivation();
+        VaultPathText.Text = PluginItems.IsEnabled
+            ? $"Configuration: {Path.Combine(vaultPath!, ".note", "plugins")}"
+            : "Open the Plugins dialog after the notes folder and its plugins finish loading.";
     }
 
     private async void PluginActivation_OnClick(
@@ -50,21 +60,37 @@ public partial class PluginsDialog : Window
         {
             await _pluginManager.SetEnabledAsync(
                 plugin,
-                enabled);
+                enabled,
+                _vaultPath,
+                _activationGeneration);
         }
         catch (Exception exception) when (
             exception is InvalidOperationException
             or IOException
-            or UnauthorizedAccessException)
+            or UnauthorizedAccessException
+            or System.Text.Json.JsonException)
         {
-            plugin.Status = exception.Message;
+            if (CanChangeVaultActivation())
+            {
+                plugin.Status = exception.Message;
+            }
+            else
+            {
+                VaultPathText.Text = exception.Message;
+            }
         }
         finally
         {
             _changingActivation = false;
-            PluginItems.IsEnabled = true;
+            PluginItems.IsEnabled = CanChangeVaultActivation();
         }
     }
+
+    private bool CanChangeVaultActivation()
+        => _pluginManager is not null
+           && _vaultPath is not null
+           && string.Equals(_vaultPath, _pluginManager.VaultPath, StringComparison.Ordinal)
+           && _activationGeneration == _pluginManager.ActivationGeneration;
 
     private void Close_OnClick(object? sender, RoutedEventArgs e) => Close();
 }

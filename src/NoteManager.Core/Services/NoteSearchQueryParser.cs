@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace NoteManager.App.Services;
 
@@ -56,11 +55,12 @@ public sealed record NoteSearchParseResult(
     public bool IsValid => Query is not null && Error is null;
 }
 
-public static partial class NoteSearchQueryParser
+public static class NoteSearchQueryParser
 {
     public static NoteSearchParseResult Parse(string? searchText)
     {
-        var source = searchText?.Trim() ?? string.Empty;
+        var input = searchText ?? string.Empty;
+        var source = input.TrimStart();
         var mode = NoteSearchMode.Strict;
         var expressionOffset = 0;
 
@@ -83,13 +83,16 @@ public static partial class NoteSearchQueryParser
             expressionOffset = 1;
         }
 
-        var expressionText = source[expressionOffset..].Trim();
+        var expression = source[expressionOffset..];
+        var trimmedStart = expression.TrimStart();
+        var tokenOffset = input.Length - source.Length + expressionOffset + expression.Length - trimmedStart.Length;
+        var expressionText = trimmedStart.TrimEnd();
         const int maximumLength = 8_192;
         const int maximumTokens = 256;
         if (expressionText.Length > maximumLength)
         {
             return new NoteSearchParseResult(null,
-                $"Search expressions can contain up to {maximumLength:N0} characters.", maximumLength);
+                $"Search expressions can contain up to {maximumLength:N0} characters.", tokenOffset + maximumLength);
         }
 
         if (expressionText.Length == 0)
@@ -113,7 +116,7 @@ public static partial class NoteSearchQueryParser
             if (tokens.Count > maximumTokens + 1)
             {
                 return new NoteSearchParseResult(null,
-                    "The search expression has too many terms or operators.", tokens[maximumTokens].Position);
+                    "The search expression has too many terms or operators.", tokenOffset + tokens[maximumTokens].Position);
             }
 
             var parser = new Parser(tokens);
@@ -134,7 +137,7 @@ public static partial class NoteSearchQueryParser
             return new NoteSearchParseResult(
                 Query: null,
                 exception.Message,
-                exception.Position);
+                tokenOffset + exception.Position);
         }
     }
 
@@ -145,15 +148,15 @@ public static partial class NoteSearchQueryParser
         var decomposed = value.Normalize(NormalizationForm.FormD);
         var normalized = new StringBuilder(decomposed.Length);
         var previousWasWhitespace = false;
-        foreach (var character in decomposed)
+        Span<char> buffer = stackalloc char[2];
+        foreach (var character in decomposed.EnumerateRunes())
         {
-            if (CharUnicodeInfo.GetUnicodeCategory(character)
-                == UnicodeCategory.NonSpacingMark)
+            if (Rune.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
             {
                 continue;
             }
 
-            if (char.IsWhiteSpace(character))
+            if (Rune.IsWhiteSpace(character))
             {
                 if (!previousWasWhitespace && normalized.Length > 0)
                 {
@@ -164,7 +167,10 @@ public static partial class NoteSearchQueryParser
                 continue;
             }
 
-            normalized.Append(char.ToLowerInvariant(character));
+            // Fold case variants that have distinct lowercase forms, such as the two Greek sigmas.
+            var folded = Rune.ToLowerInvariant(Rune.ToUpperInvariant(character));
+            var length = folded.EncodeToUtf16(buffer);
+            normalized.Append(buffer[..length]);
             previousWasWhitespace = false;
         }
 
@@ -172,7 +178,21 @@ public static partial class NoteSearchQueryParser
     }
 
     public static bool IsWordTerm(string value)
-        => WordTermRegex().IsMatch(value);
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        foreach (var character in value.EnumerateRunes())
+        {
+            if (!IsWordCharacter(character))
+            {
+                return false;
+            }
+        }
+
+        return value.Length > 0;
+    }
+
+    internal static bool IsWordCharacter(Rune character)
+        => character.Value == '_' || Rune.IsLetter(character) || Rune.IsNumber(character);
 
     public static IEnumerable<NoteSearchTerm> EnumerateTerms(
         NoteSearchExpression? expression,
@@ -463,9 +483,6 @@ public static partial class NoteSearchQueryParser
             or TokenType.Required
             or TokenType.Not;
 
-    [GeneratedRegex(@"^[\p{L}\p{N}_]+$")]
-    private static partial Regex WordTermRegex();
-
     private enum TokenType
     {
         Term,
@@ -589,10 +606,15 @@ public static partial class NoteSearchQueryParser
             {
                 var token = Current;
                 _index++;
-                return new NoteSearchTerm(
-                    NormalizeLiteral(token.Text),
-                    field,
-                    token.Type == TokenType.Phrase);
+                var normalized = NormalizeLiteral(token.Text);
+                if (normalized.Length == 0)
+                {
+                    throw new SearchSyntaxException(
+                        "A search term must contain a searchable character",
+                        token.Position);
+                }
+
+                return new NoteSearchTerm(normalized, field, token.Type == TokenType.Phrase);
             }
 
             if (Current.Type == TokenType.MatchAll && field == NoteSearchField.Any)

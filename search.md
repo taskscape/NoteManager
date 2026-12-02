@@ -354,7 +354,7 @@ The parser:
 
 Errors include:
 
-- unmatched or empty quotes;
+- unmatched quotes and terms that are empty after normalization;
 - empty groups;
 - missing closing parentheses;
 - leading or trailing binary operators;
@@ -371,11 +371,11 @@ The per-vault database remains:
 <selected folder>\.notes\search.db
 ```
 
-Schema version 2 contains:
+The current schema contains:
 
 - `indexed_notes`, holding identity and file metadata;
-- `note_search`, using `unicode61 remove_diacritics 2` for word-prefix and
-  BM25 searches;
+- `note_search`, using `unicode61` over normalized fields for word-prefix
+  and BM25 searches. Letters, numbers, and underscores form words;
 - `note_literal_search`, using the FTS5 trigram tokenizer over normalized
   fields for phrases and punctuation-preserving substring searches.
 

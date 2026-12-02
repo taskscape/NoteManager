@@ -265,7 +265,7 @@ public sealed class EmbeddedMediaReferenceTests
             }
 
             string ResolveOnlyAttachment(string noteName) => Assert.Single(
-                notes.Single(note => note.FileName == noteName).EmbeddedMediaReferences).ResolvedPath;
+                notes.Single(note => note.FileName == noteName).EmbeddedMediaReferences).ResolvedPath!;
         }
         finally
         {

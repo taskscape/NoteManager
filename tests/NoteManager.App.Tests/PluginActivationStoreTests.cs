@@ -46,4 +46,30 @@ public sealed class PluginActivationStoreTests
         Assert.Throws<ArgumentException>(() =>
             store.GetPluginConfigurationDirectory(vault, ".."));
     }
+
+    [Fact]
+    public async Task SetEnabledAsync_AppliesConcurrentChangesToTheLatestActivationFile()
+    {
+        var vault = Directory.CreateDirectory(Path.Combine(
+            Path.GetTempPath(), $"NoteManager.PluginActivation.{Guid.NewGuid():N}"));
+
+        try
+        {
+            var first = new PluginActivationStore();
+            var second = new PluginActivationStore();
+            first.Save(vault.FullName, ["initial"]);
+
+            var changes = await Task.WhenAll(
+                Task.Run(() => first.SetEnabledAsync(vault.FullName, "first", true)),
+                Task.Run(() => second.SetEnabledAsync(vault.FullName, "second", true)),
+                Task.Run(() => second.SetEnabledAsync(vault.FullName, "initial", false)));
+
+            Assert.Equal(new[] { false, false, true }, changes);
+            Assert.Equal(new[] { "first", "second" }, first.Load(vault.FullName).Order());
+        }
+        finally
+        {
+            Directory.Delete(vault.FullName, recursive: true);
+        }
+    }
 }

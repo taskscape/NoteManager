@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using NoteManager.App.Models;
@@ -15,29 +16,28 @@ internal static class AtomicNoteFile
     private const int LinuxCurrentDirectory = -100;
     private const int FileNotFound = 2;
 
-    public static void Replace(
+    public static MarkdownFileRevision Replace(
         string path,
         string content,
-        Func<string, bool> matchesExpectedRevision,
+        MarkdownFileRevision expectedRevision,
         Action? beforeCommit = null)
     {
         path = Path.GetFullPath(path);
         string? stagedPath = null;
         string displacedPath;
+        MarkdownFileRevision replacement;
         var exchanged = false;
         try
         {
             // Keep Windows' write sharing closed while checking and exchanging the name.
             using (var source = OpenForRevisionRead(path))
-            using (var reader = new StreamReader(source))
             {
-                var current = reader.ReadToEnd();
-                if (!matchesExpectedRevision(current))
+                if (!expectedRevision.Matches(SHA256.HashData(source)))
                 {
-                    throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, current);
+                    throw CreateRevisionConflict(ReadContents(source));
                 }
 
-                stagedPath = Stage(path, content, source.SafeFileHandle);
+                (stagedPath, replacement) = Stage(path, content, expectedRevision.Encoding, source.SafeFileHandle);
                 displacedPath = GetDisplacedPath(path, stagedPath);
                 beforeCommit?.Invoke();
                 Exchange(stagedPath, path, displacedPath);
@@ -47,13 +47,13 @@ internal static class AtomicNoteFile
             // The precheck might have read a handle whose name another process replaced.
             // Validate the revision actually displaced by the exchange.
             var displaced = ReadRecoveryFile(displacedPath);
-            if (matchesExpectedRevision(displaced))
+            if (expectedRevision.Matches(SHA256.HashData(displaced)))
             {
                 TryDelete(displacedPath);
-                return;
+                return replacement;
             }
 
-            RestoreAfterConflict(path, content, displacedPath, displaced);
+            throw RestoreAfterConflict(path, replacement, displacedPath, displaced);
         }
         finally
         {
@@ -64,24 +64,18 @@ internal static class AtomicNoteFile
         }
     }
 
-    public static void CreateIfMissing(string path, string content)
+    public static MarkdownFileRevision CreateIfMissing(string path, string content, Encoding encoding)
     {
         path = Path.GetFullPath(path);
-        var stagedPath = Stage(path, content);
+        var (stagedPath, revision) = Stage(path, content, encoding);
         try
         {
-            if (OperatingSystem.IsWindows())
-            {
-                File.Move(stagedPath, path, overwrite: false);
-            }
-            else
-            {
-                RenameUnix(stagedPath, path, exchange: false);
-            }
+            MoveWithoutReplacement(stagedPath, path);
+            return revision;
         }
         catch (IOException) when (File.Exists(path))
         {
-            throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, File.ReadAllText(path));
+            throw CreateRevisionConflict(File.ReadAllBytes(path));
         }
         finally
         {
@@ -89,18 +83,64 @@ internal static class AtomicNoteFile
         }
     }
 
-    private static void RestoreAfterConflict(string path, string draft, string displacedPath, string external)
+    public static byte[] ReadDeletionRevision(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+        {
+            throw new IOException("The note is no longer an ordinary file.");
+        }
+
+        using var source = OpenForRevisionRead(path);
+        return SHA256.HashData(source);
+    }
+
+    public static void DeleteIfUnchanged(
+        string path, byte[] confirmedHash, Action<string> deleteFile, Action? beforeMove = null)
+    {
+        if (!confirmedHash.AsSpan().SequenceEqual(ReadDeletionRevision(path)))
+        {
+            throw new IOException("The note changed. Review it before confirming deletion again.");
+        }
+
+        // Validate the entry that was actually moved, because the path can change after the first check.
+        var heldPath = CreateSiblingPath(path);
+        beforeMove?.Invoke();
+        MoveWithoutReplacement(path, heldPath);
+        try
+        {
+            if (!confirmedHash.AsSpan().SequenceEqual(ReadDeletionRevision(heldPath)))
+            {
+                throw new IOException("The note changed. Review it before confirming deletion again.");
+            }
+
+            deleteFile(heldPath);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            try
+            {
+                MoveWithoutReplacement(heldPath, path);
+            }
+            catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                throw new IOException($"A competing revision was preserved at '{heldPath}'. {exception.Message}", restoreException);
+            }
+
+            throw;
+        }
+    }
+
+    private static NoteSaveConflictException RestoreAfterConflict(
+        string path, MarkdownFileRevision draft, string displacedPath, byte[] external)
     {
         var rollbackDisplacedPath = GetDisplacedPath(path, displacedPath);
-        string current;
         try
         {
             using var source = OpenForRevisionRead(path);
-            using var reader = new StreamReader(source);
-            current = reader.ReadToEnd();
-            if (!current.Equals(draft, StringComparison.Ordinal))
+            if (!draft.Matches(SHA256.HashData(source)))
             {
-                throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, current, displacedPath);
+                return CreateRevisionConflict(ReadContents(source), displacedPath);
             }
 
             Exchange(displacedPath, path, rollbackDisplacedPath);
@@ -113,23 +153,44 @@ internal static class AtomicNoteFile
 
         // A third writer can also race the rollback. Retain that revision if it was displaced.
         var rollbackDisplaced = ReadRecoveryFile(rollbackDisplacedPath);
-        if (rollbackDisplaced.Equals(draft, StringComparison.Ordinal))
+        if (draft.Matches(SHA256.HashData(rollbackDisplaced)))
         {
             TryDelete(rollbackDisplacedPath);
-            throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, external);
+            return CreateRevisionConflict(external);
         }
 
-        throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, external, rollbackDisplacedPath);
+        return CreateRevisionConflict(external, rollbackDisplacedPath);
+    }
+
+    private static NoteSaveConflictException CreateRevisionConflict(byte[] external, string? recoveryPath = null)
+    {
+        try
+        {
+            return new(NoteSaveConflictKind.ExternalModification, MarkdownFileRevision.Decode(external), recoveryPath);
+        }
+        catch (InvalidMarkdownEncodingException)
+        {
+            // The external bytes have been preserved. They cannot be safely presented as editable text.
+            return new(NoteSaveConflictKind.ExternalModification, null, recoveryPath);
+        }
+    }
+
+    private static byte[] ReadContents(Stream source)
+    {
+        source.Position = 0;
+        using var buffer = new MemoryStream();
+        source.CopyTo(buffer);
+        return buffer.ToArray();
     }
 
     private static FileStream OpenForRevisionRead(string path)
         => new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
 
-    private static string ReadRecoveryFile(string path)
+    private static byte[] ReadRecoveryFile(string path)
     {
         try
         {
-            return File.ReadAllText(path);
+            return File.ReadAllBytes(path);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -139,6 +200,18 @@ internal static class AtomicNoteFile
 
     private static string GetDisplacedPath(string path, string stagedPath)
         => OperatingSystem.IsWindows() ? CreateSiblingPath(path) : stagedPath;
+
+    private static void MoveWithoutReplacement(string source, string destination)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            File.Move(source, destination, overwrite: false);
+        }
+        else
+        {
+            RenameUnix(source, destination, exchange: false);
+        }
+    }
 
     private static void Exchange(string stagedPath, string path, string displacedPath)
     {
@@ -197,7 +270,8 @@ internal static class AtomicNoteFile
         }
     }
 
-    private static string Stage(string path, string content, SafeFileHandle? original = null)
+    private static (string Path, MarkdownFileRevision Revision) Stage(
+        string path, string content, Encoding encoding, SafeFileHandle? original = null)
     {
         var stagedPath = CreateSiblingPath(path);
         try
@@ -205,7 +279,7 @@ internal static class AtomicNoteFile
             var options = new FileStreamOptions
             {
                 Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
+                Access = FileAccess.ReadWrite,
                 Share = FileShare.None,
                 Options = FileOptions.WriteThrough
             };
@@ -222,16 +296,18 @@ internal static class AtomicNoteFile
                 UnixNoteFileMetadata.CopyMacAcl(original, stream.SafeFileHandle);
             }
 
-            using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
-            writer.Write(content);
-            writer.Flush();
+            using (var writer = new StreamWriter(stream, encoding, leaveOpen: true))
+            {
+                writer.Write(content);
+            }
             if (preserveUnixMetadata && !OperatingSystem.IsWindows())
             {
                 UnixNoteFileMetadata.Preserve(original!, stream.SafeFileHandle);
             }
 
             stream.Flush(flushToDisk: true);
-            return stagedPath;
+            stream.Position = 0;
+            return (stagedPath, new MarkdownFileRevision(content, encoding, SHA256.HashData(stream)));
         }
         catch
         {
@@ -275,11 +351,12 @@ internal sealed class NoteSaveRecoveryException(string message, Exception innerE
 
 internal sealed class NoteSaveConflictException(
     NoteSaveConflictKind kind,
-    string? externalContent,
+    MarkdownFileRevision? externalRevision,
     string? recoveryPath = null)
     : IOException("The note changed outside NoteManager.")
 {
     public NoteSaveConflictKind Kind { get; } = kind;
-    public string? ExternalContent { get; } = externalContent;
+    public MarkdownFileRevision? ExternalRevision { get; } = externalRevision;
+    public string? ExternalContent => ExternalRevision?.Content;
     public string? RecoveryPath { get; } = recoveryPath;
 }

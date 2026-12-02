@@ -26,10 +26,19 @@ public sealed class DocumentConversionService(
          ".txt", ".text", ".csv", ".html", ".htm", ".epub"],
         StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> LegacyExtensions = new(
-        [".doc", ".docm", ".rtf", ".odt", ".xls", ".xlsm", ".ods",
-         ".ppt", ".pptm", ".odp"],
-        StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, string> ModernizedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".doc"] = ".docx",
+        [".docm"] = ".docx",
+        [".rtf"] = ".docx",
+        [".odt"] = ".docx",
+        [".xls"] = ".xlsx",
+        [".xlsm"] = ".xlsx",
+        [".ods"] = ".xlsx",
+        [".ppt"] = ".pptx",
+        [".pptm"] = ".pptx",
+        [".odp"] = ".pptx"
+    };
 
     // Explicit byte-order marks allow text copied from Windows applications to retain its original characters.
     private static readonly byte[] Utf8ByteOrderMark = [0xEF, 0xBB, 0xBF];
@@ -281,11 +290,20 @@ public sealed class DocumentConversionService(
                 .Where(path => IsSameDirectory(folder.Key, Path.GetDirectoryName(path)!))
                 .Select(path => Path.GetFileName(path))
                 .ToHashSet(comparer);
+            // DOC2MD's legacy conversion creates or reuses the modern sibling as part of the same input.
+            foreach (var convertedName in convertedNames.ToArray())
+            {
+                if (ModernizedExtensions.TryGetValue(Path.GetExtension(convertedName), out var extension))
+                {
+                    convertedNames.Add(Path.ChangeExtension(convertedName, extension));
+                }
+            }
+
             var documentsByOutput = folder.GroupBy(file => Path.ChangeExtension(file.Name, ".md"), comparer);
             foreach (var output in documentsByOutput)
             {
                 var input = output
-                    .OrderBy(file => LegacyExtensions.Contains(file.Extension) ? 1 : 0)
+                    .OrderBy(file => ModernizedExtensions.ContainsKey(file.Extension) ? 1 : 0)
                     .ThenByDescending(file => file.LastWriteTimeUtc)
                     .ThenBy(file => file.FullName, comparer)
                     .First();
@@ -587,10 +605,10 @@ public sealed class DocumentConversionService(
         {
             using var document = JsonDocument.Parse(standardOutput);
             var root = document.RootElement;
-            // DOC2MD is a protocol boundary: only an object with both boolean outcome flags may control publication.
+            // Single-document success and error responses omit the skipped flag.
             if (root.ValueKind != JsonValueKind.Object
-                || !TryReadRequiredBoolean(root, "succeeded", out var succeeded)
-                || !TryReadRequiredBoolean(root, "skipped", out var skipped))
+                || !TryReadBoolean(root, "succeeded", required: true, out var succeeded)
+                || !TryReadBoolean(root, "skipped", required: false, out var skipped))
             {
                 return false;
             }
@@ -610,15 +628,16 @@ public sealed class DocumentConversionService(
         }
     }
 
-    private static bool TryReadRequiredBoolean(
+    private static bool TryReadBoolean(
         JsonElement item,
         string propertyName,
+        bool required,
         out bool value)
     {
         value = false;
         if (!item.TryGetProperty(propertyName, out var property))
         {
-            return false;
+            return !required;
         }
 
         if (property.ValueKind == JsonValueKind.True)

@@ -1,3 +1,5 @@
+using NoteManager.App.Services;
+
 namespace NoteManager.App.Models;
 
 /// <summary>
@@ -10,7 +12,10 @@ public sealed record NoteSaveConflict(
     string FileName,
     string LocalDraftContent,
     string? BaselineContent,
-    string? ExternalContent);
+    string? ExternalContent)
+{
+    internal MarkdownFileRevision? ExternalRevision { get; init; }
+}
 
 public enum NoteSaveConflictKind
 {

@@ -390,6 +390,65 @@ public sealed class NoteSearchIndexServiceTests
     }
 
     [Fact]
+    public void Search_WordIndexUsesTheSameNormalizationAndBoundariesAsTheQuery()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Underscore.md", "foo_bar ΑΘΉΝΑ θεός 𐐀𐐁", modifiedDaysAgo: 0);
+        folder.WriteNote("Space.md", "foo bar", modifiedDaysAgo: 1);
+        folder.WriteNote("Hyphen.md", "foo-bar", modifiedDaysAgo: 2);
+        folder.UpdateIndex();
+
+        Assert.Equal(["Underscore.md"], SearchPaths(folder.Path, "body:foo_ba"));
+        Assert.Equal(["Space.md", "Hyphen.md"], SearchPaths(folder.Path, "body:bar"));
+        Assert.Equal(["Underscore.md"], SearchPaths(folder.Path, "body:αθηνα"));
+        Assert.Equal(["Underscore.md"], SearchPaths(folder.Path, "body:ΘΕΌΣ"));
+        Assert.Equal(["Underscore.md"], SearchPaths(folder.Path, "body:𐐨"));
+        Assert.Equal(["Underscore.md"], SearchPaths(folder.Path, "body:\"Αθήνα\""));
+    }
+
+    [Fact]
+    public void UpdateIndex_RebuildsOlderWordTokenizersEvenWhenTheNotesHaveNotChanged()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Unicode.md", "Αθήνα", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        using (var connection = OpenTestIndex(NoteSearchIndexService.GetDatabasePath(folder.Path)))
+        using (var oldTokenizer = connection.CreateCommand())
+        {
+            oldTokenizer.CommandText =
+                """
+                DROP TABLE note_search;
+                CREATE VIRTUAL TABLE note_search USING fts5(
+                    path UNINDEXED, title, relative_path, tags, content,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                INSERT INTO note_search SELECT path, title, relative_path, tags, 'Αθήνα' FROM indexed_notes;
+                PRAGMA user_version = 5;
+                """;
+            oldTokenizer.ExecuteNonQuery();
+        }
+
+        folder.UpdateIndex();
+
+        Assert.Equal(["Unicode.md"], SearchPaths(folder.Path, "body:αθηνα"));
+    }
+
+    [Fact]
+    public void Search_EmptyParsedLiteral_ReturnsAnErrorEvenWhenNegated()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Unrelated.md", "vault content", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        var term = new NoteSearchTerm(string.Empty, NoteSearchField.Body, IsPhrase: true);
+        var query = new ParsedNoteSearchQuery(NoteSearchMode.Strict, new NoteSearchNot(term), [], [], "");
+
+        var result = NoteSearchIndexService.Search(folder.Path, query, maxResults: 100, CancellationToken.None);
+
+        Assert.Empty(result.Hits);
+        Assert.Contains("must contain a searchable character", result.Error);
+    }
+
+    [Fact]
     public void UpdateIndex_CaseDistinctNotesRemainIndependentOnCaseSensitiveVolumes()
     {
         using var folder = new SearchTestFolder();
@@ -500,7 +559,9 @@ public sealed class NoteSearchIndexServiceTests
         var loaded = MarkdownFolderService.LoadFolder(folder.Path);
         Assert.DoesNotContain(loaded.Notes, note => note.FileName == "Private.md");
         var visible = loaded.Notes.Single(note => note.FileName == "Visible.MD");
-        Assert.Equal("Draft.pdf", Assert.Single(visible.EmbeddedMediaReferences).ResolvedPath);
+        var unresolved = Assert.Single(visible.EmbeddedMediaReferences);
+        Assert.Null(unresolved.ResolvedPath);
+        Assert.Equal("Draft.pdf", unresolved.FileName);
 
         var discoveredFiles = VaultFileDiscovery.EnumerateFiles(
             folder.Path,
@@ -569,7 +630,7 @@ public sealed class NoteSearchIndexServiceTests
         schemaCommand.CommandText =
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
 
-        Assert.Equal(5L, (long)(versionCommand.ExecuteScalar() ?? -1L));
+        Assert.Equal(6L, (long)(versionCommand.ExecuteScalar() ?? -1L));
         Assert.Contains(
             "COLLATE BINARY",
             (string)(schemaCommand.ExecuteScalar() ?? string.Empty),

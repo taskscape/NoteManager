@@ -1,6 +1,5 @@
-using System.Security.Cryptography;
-using System.Text;
 using NoteManager.App.Infrastructure;
+using NoteManager.App.Services;
 
 namespace NoteManager.App.Models;
 
@@ -34,7 +33,7 @@ public sealed class NoteItem : ObservableObject
     private string? _contentLoadError;
     private bool _isContentLoaded;
     private bool _isDirty;
-    private FileRevision? _fileRevisionBaseline;
+    internal MarkdownFileRevision? FileRevision { get; set; }
 
     public required string Title
     {
@@ -141,8 +140,10 @@ public sealed class NoteItem : ObservableObject
     /// Loads disk content without treating it as a user edit and records the
     /// exact revision that a later save is allowed to replace.
     /// </summary>
-    public void LoadPlainTextContent(string content, bool captureFileRevision = true)
+    internal void LoadMarkdownRevision(MarkdownFileRevision revision)
     {
+        FileRevision = revision;
+        var content = revision.Content;
         if (!_plainTextContent.Equals(content, StringComparison.Ordinal))
         {
             _plainTextContent = content;
@@ -153,10 +154,6 @@ public sealed class NoteItem : ObservableObject
         ContentLoadError = null;
         IsContentLoaded = true;
         IsDirty = false;
-        if (captureFileRevision)
-        {
-            CaptureFileRevisionBaseline(content);
-        }
     }
 
     /// <summary>
@@ -173,23 +170,7 @@ public sealed class NoteItem : ObservableObject
         IsDirty = false;
     }
 
-    /// <summary>
-    /// Stores a content hash and the original text so save conflict checks do
-    /// not rely on timestamps or file sizes that can legitimately collide.
-    /// </summary>
-    public void CaptureFileRevisionBaseline(string content)
-        => _fileRevisionBaseline = FileRevision.Create(content);
-
-    public bool HasFileRevisionBaseline => _fileRevisionBaseline is not null;
-
-    public string? FileRevisionBaselineContent => _fileRevisionBaseline?.Content;
-
-    /// <summary>
-    /// Confirms that a disk read still represents the revision loaded or last
-    /// saved by this editor instance before it is eligible for replacement.
-    /// </summary>
-    public bool MatchesFileRevisionBaseline(string content)
-        => _fileRevisionBaseline?.Matches(content) == true;
+    public bool HasFileRevisionBaseline => FileRevision is not null;
 
     public void MarkSaved() => IsDirty = false;
 
@@ -278,8 +259,7 @@ public sealed class NoteItem : ObservableObject
         ArgumentNullException.ThrowIfNull(references);
 
         var updatedReferences = _embeddedMediaReferences
-            .Concat(references)
-            .Where(reference => !string.IsNullOrWhiteSpace(reference.ResolvedPath))
+            .Concat(references.Where(reference => !string.IsNullOrWhiteSpace(reference.ResolvedPath)))
             .ToArray();
         if (_embeddedMediaReferences.SequenceEqual(updatedReferences))
         {
@@ -313,16 +293,4 @@ public sealed class NoteItem : ObservableObject
         ? FileName
         : AttachmentDescription;
 
-    private sealed record FileRevision(string Content, byte[] ContentHash)
-    {
-        public static FileRevision Create(string content)
-            => new(
-                content,
-                SHA256.HashData(Encoding.UTF8.GetBytes(content)));
-
-        public bool Matches(string content)
-            => ContentHash.AsSpan().SequenceEqual(
-                   SHA256.HashData(Encoding.UTF8.GetBytes(content)))
-               && Content.Equals(content, StringComparison.Ordinal);
-    }
 }

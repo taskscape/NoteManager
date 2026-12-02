@@ -57,6 +57,7 @@ public sealed class PluginListItemViewModel : ObservableObject
     }
 
     public bool CanChangeActivation { get; internal set; }
+    internal bool StopFailed { get; set; }
 
     internal void NotifyActivationAvailabilityChanged()
         => OnPropertyChanged(nameof(CanChangeActivation));
@@ -73,8 +74,8 @@ public sealed class PluginManager
     private readonly Action<string, string> _reportStatus;
     private readonly Action<string, PluginIndicatorStatus> _reportIndicatorStatus;
     private readonly Action<string, string, bool> _reportIndicatorVisibility;
-    private HashSet<string> _enabledPluginIds = new(StringComparer.OrdinalIgnoreCase);
     private string? _vaultPath;
+    private long _activationGeneration;
 
     public PluginManager(
         string applicationDirectory,
@@ -114,38 +115,52 @@ public sealed class PluginManager
     public ObservableCollection<PluginListItemViewModel> Plugins { get; }
 
     public string? VaultPath => _vaultPath;
+    internal long ActivationGeneration => Volatile.Read(ref _activationGeneration);
 
     public async Task SetVaultAsync(
         string vaultPath,
         CancellationToken cancellationToken = default)
     {
+        var targetVault = Path.GetFullPath(vaultPath);
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
-            await StopAllCoreAsync(cancellationToken);
-            _vaultPath = Path.GetFullPath(vaultPath);
+            var previousVault = _vaultPath;
+            _vaultPath = null;
+            Interlocked.Increment(ref _activationGeneration);
+            foreach (var entry in Plugins)
+            {
+                entry.CanChangeActivation = false;
+                entry.NotifyActivationAvailabilityChanged();
+            }
+
+            await StopAllCoreAsync(previousVault, cancellationToken);
+            _vaultPath = targetVault;
+            IReadOnlySet<string> enabledPluginIds;
             try
             {
-                _enabledPluginIds = new HashSet<string>(
-                    _activationStore.Load(_vaultPath),
-                    StringComparer.OrdinalIgnoreCase);
+                enabledPluginIds = _activationStore.Load(targetVault);
             }
             catch (Exception exception) when (
                 exception is IOException
                 or UnauthorizedAccessException
                 or System.Text.Json.JsonException)
             {
-                _enabledPluginIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                // The activation error belongs to the vault being initialized, not a later vault.
-                _reportStatus(_vaultPath, $"Plugin activation configuration could not be read: {exception.Message}");
+                enabledPluginIds = new HashSet<string>();
+                _reportStatus(targetVault, $"Plugin activation configuration could not be read: {exception.Message}");
             }
 
             foreach (var entry in Plugins)
             {
-                _reportIndicatorVisibility(_vaultPath, entry.Id, false);
-                entry.CanChangeActivation = entry.IsAvailable;
+                _reportIndicatorVisibility(targetVault, entry.Id, false);
+                entry.IsEnabled = enabledPluginIds.Contains(entry.Id);
+                entry.CanChangeActivation = entry.IsAvailable && !entry.StopFailed;
                 entry.NotifyActivationAvailabilityChanged();
-                entry.IsEnabled = _enabledPluginIds.Contains(entry.Id);
+                if (!entry.CanChangeActivation)
+                {
+                    continue;
+                }
+
                 entry.Status = entry.IsEnabled ? "Starting…" : "Available";
                 if (entry.IsEnabled)
                 {
@@ -159,19 +174,29 @@ public sealed class PluginManager
         }
     }
 
-    public async Task SetEnabledAsync(
+    public Task SetEnabledAsync(
         PluginListItemViewModel entry,
         bool enabled,
+        CancellationToken cancellationToken = default)
+        => SetEnabledAsync(entry, enabled, _vaultPath, ActivationGeneration, cancellationToken);
+
+    internal async Task SetEnabledAsync(
+        PluginListItemViewModel entry,
+        bool enabled,
+        string? expectedVaultPath,
+        long expectedGeneration,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entry);
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
-            if (_vaultPath is null)
+            if (_vaultPath is not { } vaultPath
+                || !string.Equals(vaultPath, expectedVaultPath, StringComparison.Ordinal)
+                || expectedGeneration != ActivationGeneration)
             {
                 throw new InvalidOperationException(
-                    "Open a notes folder before changing plugin activation.");
+                    "Open the Plugins dialog for the current notes folder before changing activation.");
             }
 
             if (!entry.IsAvailable)
@@ -179,23 +204,13 @@ public sealed class PluginManager
                 throw new InvalidOperationException("This plugin could not be loaded.");
             }
 
-            var previousActivation = _enabledPluginIds;
-            if (enabled != previousActivation.Contains(entry.Id))
+            if (entry.StopFailed)
             {
-                var activation = new HashSet<string>(previousActivation, previousActivation.Comparer);
-                if (enabled)
-                {
-                    activation.Add(entry.Id);
-                }
-                else
-                {
-                    activation.Remove(entry.Id);
-                }
-
-                _activationStore.Save(_vaultPath, activation);
-                _enabledPluginIds = activation;
-                entry.IsEnabled = enabled;
+                throw new InvalidOperationException("The plugin could not stop in the previous notes folder.");
             }
+
+            var wasEnabled = await _activationStore.SetEnabledAsync(vaultPath, entry.Id, enabled, cancellationToken);
+            entry.IsEnabled = enabled;
 
             // A failed start keeps the saved intent so reopening the vault can retry it.
             if (enabled)
@@ -217,16 +232,15 @@ public sealed class PluginManager
             {
                 entry.Status = $"Could not stop: {exception.Message}";
                 _activityLog.TryWriteOperationFailure($"Stopping plugin {entry.Id}", exception);
-                if (previousActivation.Contains(entry.Id))
+                if (wasEnabled)
                 {
                     try
                     {
-                        _activationStore.Save(_vaultPath, previousActivation);
-                        _enabledPluginIds = previousActivation;
+                        await _activationStore.SetEnabledAsync(vaultPath, entry.Id, enabled: true);
                         entry.IsEnabled = true;
                     }
                     catch (Exception restoreException) when (
-                        restoreException is IOException or UnauthorizedAccessException)
+                        restoreException is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                     {
                         entry.Status += $". Could not restore the previous activation: {restoreException.Message}";
                         _activityLog.TryWriteOperationFailure($"Restoring activation for {entry.Id}", restoreException);
@@ -241,7 +255,7 @@ public sealed class PluginManager
                 return;
             }
 
-            _reportIndicatorVisibility(_vaultPath, entry.Id, false);
+            _reportIndicatorVisibility(vaultPath, entry.Id, false);
             entry.Status = "Available";
         }
         finally
@@ -255,7 +269,8 @@ public sealed class PluginManager
         await _lifecycleLock.WaitAsync(cancellationToken);
         try
         {
-            await StopAllCoreAsync(cancellationToken, continueOnFailure: true);
+            Interlocked.Increment(ref _activationGeneration);
+            await StopAllCoreAsync(_vaultPath, cancellationToken);
         }
         finally
         {
@@ -314,22 +329,41 @@ public sealed class PluginManager
         {
             // Capture this run's vault because plugin callbacks can outlive a subsequent folder switch.
             var contextVaultPath = _vaultPath;
+            var contextGeneration = ActivationGeneration;
             var configurationDirectory = _activationStore
                 .GetPluginConfigurationDirectory(contextVaultPath, entry.Id);
             var context = new PluginHostContext(
                 contextVaultPath,
                 configurationDirectory,
-                cancellation => _saveActiveNoteAsync(contextVaultPath, cancellation),
-                message => _reportStatus(contextVaultPath, message),
-                status => _reportIndicatorStatus(contextVaultPath, status),
+                cancellation => IsCurrentRun()
+                    ? _saveActiveNoteAsync(contextVaultPath, cancellation)
+                    : Task.FromResult(false),
+                message =>
+                {
+                    if (IsCurrentRun())
+                    {
+                        _reportStatus(contextVaultPath, message);
+                    }
+                },
+                status =>
+                {
+                    if (IsCurrentRun())
+                    {
+                        _reportIndicatorStatus(contextVaultPath, status);
+                    }
+                },
                 _refreshDocumentsAsync is null
                     ? null
-                    : cancellation => _refreshDocumentsAsync(contextVaultPath, cancellation));
+                    : cancellation => IsCurrentRun()
+                        ? _refreshDocumentsAsync(contextVaultPath, cancellation)
+                        : Task.CompletedTask);
             await entry.DiscoveredPlugin.Instance.StartAsync(context, cancellationToken);
             var inactiveReason = (entry.DiscoveredPlugin.Instance as INoteManagerPluginState)?.InactiveReason;
             entry.IsRunning = inactiveReason is null;
             entry.Status = inactiveReason ?? "Active";
             _reportIndicatorVisibility(contextVaultPath, entry.Id, entry.IsRunning);
+
+            bool IsCurrentRun() => contextGeneration == ActivationGeneration;
         }
         catch (Exception exception) when (
             exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -345,29 +379,36 @@ public sealed class PluginManager
         PluginListItemViewModel entry,
         CancellationToken cancellationToken)
     {
-        if (!entry.IsRunning || entry.DiscoveredPlugin.Instance is null)
+        if ((!entry.IsRunning && !entry.StopFailed) || entry.DiscoveredPlugin.Instance is null)
         {
             return;
         }
 
         await entry.DiscoveredPlugin.Instance.StopAsync(cancellationToken);
         entry.IsRunning = false;
+        entry.StopFailed = false;
     }
 
-    private async Task StopAllCoreAsync(CancellationToken cancellationToken, bool continueOnFailure = false)
+    private async Task StopAllCoreAsync(string? previousVault, CancellationToken cancellationToken)
     {
-        foreach (var entry in Plugins.Where(plugin => plugin.IsRunning))
+        foreach (var entry in Plugins.Where(plugin => plugin.IsRunning || plugin.StopFailed))
         {
             try
             {
                 await StopEntryAsync(entry, cancellationToken);
-                _reportIndicatorVisibility(_vaultPath ?? string.Empty, entry.Id, false);
+                _reportIndicatorVisibility(previousVault ?? string.Empty, entry.Id, false);
                 entry.Status = entry.IsEnabled ? "Inactive" : "Available";
             }
-            catch (Exception exception) when (continueOnFailure
-                && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+            catch (Exception exception) when (
+                exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
+                // A failed old session cannot be reused or manually triggered in a new vault.
+                entry.IsRunning = false;
+                entry.StopFailed = true;
+                entry.CanChangeActivation = false;
+                entry.NotifyActivationAvailabilityChanged();
                 entry.Status = $"Could not stop: {exception.Message}";
+                _reportIndicatorVisibility(previousVault ?? string.Empty, entry.Id, false);
                 _activityLog.TryWriteOperationFailure($"Stopping plugin {entry.Id}", exception);
             }
         }

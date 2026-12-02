@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Reflection;
 using System.Runtime.Loader;
 
@@ -14,6 +15,16 @@ public sealed record DiscoveredPlugin(
 public sealed class PluginCatalog
 {
     public const string BinaryFolderName = "Plugins";
+    private readonly Func<DirectoryInfo, FileSystemInfo[]> _enumerateDirectory;
+
+    public PluginCatalog() : this(directory => directory.GetFileSystemInfos())
+    {
+    }
+
+    internal PluginCatalog(Func<DirectoryInfo, FileSystemInfo[]> enumerateDirectory)
+    {
+        _enumerateDirectory = enumerateDirectory;
+    }
 
     public IReadOnlyList<DiscoveredPlugin> Discover(string applicationDirectory)
     {
@@ -28,12 +39,37 @@ public sealed class PluginCatalog
         }
 
         var plugins = new List<DiscoveredPlugin>();
-        foreach (var assemblyPath in Directory
-                     .EnumerateFiles(
-                         pluginDirectory,
-                         "NoteManager.Plugin.*.dll",
-                         SearchOption.AllDirectories)
-                     .OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+        var candidates = new List<string>();
+        var pendingDirectories = new Stack<DirectoryInfo>();
+        pendingDirectories.Push(new DirectoryInfo(pluginDirectory));
+        while (pendingDirectories.TryPop(out var directory))
+        {
+            try
+            {
+                foreach (var entry in _enumerateDirectory(directory))
+                {
+                    if (entry is DirectoryInfo child)
+                    {
+                        if ((child.Attributes & FileAttributes.ReparsePoint) == 0)
+                        {
+                            pendingDirectories.Push(child);
+                        }
+                    }
+                    else if (FileSystemName.MatchesSimpleExpression("NoteManager.Plugin.*.dll", entry.Name,
+                                 ignoreCase: OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()))
+                    {
+                        candidates.Add(entry.FullName);
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                plugins.Add(new DiscoveredPlugin(directory.FullName, null,
+                    $"Could not inspect plugin directory: {exception.Message}"));
+            }
+        }
+
+        foreach (var assemblyPath in candidates.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
         {
             DiscoverAssembly(assemblyPath, plugins);
         }

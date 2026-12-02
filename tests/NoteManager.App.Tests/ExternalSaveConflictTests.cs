@@ -9,6 +9,75 @@ namespace NoteManager.App.Tests;
 
 public sealed class ExternalSaveConflictTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AcceptExternalDeletion_RechecksDiskBeforeDiscardingTheDraft(bool reappears)
+    {
+        using var folder = new TemporaryNoteFolder();
+        using var destination = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "original");
+        folder.WriteNote("other.md", "another note");
+        destination.WriteNote("elsewhere.md", "another vault");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote!;
+        note.PlainTextContent = "local draft";
+        File.Delete(path);
+        Assert.False(viewModel.TrySaveVaultDrafts());
+        var confirmation = Assert.IsType<NoteSaveConflict>(viewModel.PendingSaveConflict);
+        Assert.True(viewModel.CanAcceptExternalDeletion);
+
+        if (reappears)
+        {
+            File.WriteAllText(path, "reappeared");
+            Assert.False(viewModel.TryAcceptExternalDeletion(confirmation));
+            Assert.Equal("reappeared", File.ReadAllText(path));
+            Assert.True(note.IsDirty);
+            Assert.Equal("local draft", note.PlainTextContent);
+            Assert.Equal("reappeared", viewModel.PendingSaveConflict?.ExternalContent);
+            Assert.False(viewModel.TryOverwriteSelectedNoteAfterSaveConflict(confirmation));
+            return;
+        }
+
+        Assert.True(viewModel.TryAcceptExternalDeletion(confirmation));
+        Assert.False(File.Exists(path));
+        Assert.Null(viewModel.PendingSaveConflict);
+        Assert.Equal("other.md", viewModel.SelectedNote?.FileName);
+        Assert.True(viewModel.TrySaveVaultDrafts());
+        Assert.True(await viewModel.TryLoadMarkdownFolderAsync(destination.Path));
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task SaveConflicts_AreScopedToTheConflictedNoteAndRemovedWithThatNote()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var firstPath = folder.WriteNote("a.md", "first");
+        var secondPath = folder.WriteNote("b.md", "second");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, firstPath);
+        await WaitForIndexAsync(viewModel);
+        var first = viewModel.SelectedNote!;
+        var tagTarget = viewModel.CreateSelectedNoteOperationTarget()!;
+        viewModel.SelectedNote = viewModel.NotesView.Single(note => note.SourceFilePath == secondPath);
+        File.WriteAllText(firstPath, "external replacement");
+
+        Assert.False(viewModel.ApplyTagsToNote(tagTarget, ["tag"]));
+        Assert.True(first.IsDirty);
+        Assert.Null(viewModel.PendingSaveConflict);
+        viewModel.SelectedNote!.PlainTextContent = "second edited";
+        Assert.True(viewModel.TrySaveSelectedNote(updateSearchIndex: false));
+        viewModel.SelectedNote = first;
+        Assert.Equal("external replacement", viewModel.PendingSaveConflict?.ExternalContent);
+        Assert.True(await viewModel.DeleteSelectedNoteAsync());
+        await WaitForIndexAsync(viewModel);
+
+        Assert.Equal(secondPath, viewModel.SelectedNote?.SourceFilePath);
+        Assert.Null(viewModel.PendingSaveConflict);
+    }
+
     [Fact]
     public async Task TrySaveSelectedNote_WhenExternalContentChangesWithMatchingMetadata_PreservesBothRevisions()
     {
@@ -192,7 +261,7 @@ public sealed class ExternalSaveConflictTests
         }
 
         var conflict = Assert.Throws<NoteSaveConflictException>(() => AtomicNoteFile.Replace(
-            notePath, "Local draft", contents => contents == "Original", ReplaceFromOutside));
+            notePath, "Local draft", MarkdownFileRevision.Read(notePath), ReplaceFromOutside));
 
         Assert.Equal(NoteSaveConflictKind.ExternalModification, conflict.Kind);
         Assert.Equal("External update", conflict.ExternalContent);
@@ -261,7 +330,7 @@ public sealed class ExternalSaveConflictTests
         ];
         Assert.Equal(0, SetExtendedAttribute(notePath, attributeName, accessAcl, (nuint)accessAcl.Length, 0));
 
-        AtomicNoteFile.Replace(notePath, "After editing", content => content == "Before editing");
+        AtomicNoteFile.Replace(notePath, "After editing", MarkdownFileRevision.Read(notePath));
 
         var savedAcl = new byte[accessAcl.Length];
         Assert.Equal((nint)accessAcl.Length, GetExtendedAttribute(notePath, attributeName, savedAcl, (nuint)savedAcl.Length));

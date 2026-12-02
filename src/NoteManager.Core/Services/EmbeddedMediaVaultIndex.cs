@@ -64,11 +64,15 @@ public sealed class EmbeddedMediaVaultIndex
         var resolvedPaths = new HashSet<string>(StringComparer.Ordinal);
         var embeddedReferences = MarkdownMetadataParser
             .ParseInlineEmbeddedMediaEmbeds(markdown)
-            .Select(target => new EmbeddedMediaReference(
-                target,
-                Resolve(target, markdownFilePath),
-                GetKind(target)))
-            .Where(reference => resolvedPaths.Add(GetPathIdentity(reference.ResolvedPath)))
+            .Select(target =>
+            {
+                var resolution = ResolveAttachment(target, markdownFilePath);
+                return new EmbeddedMediaReference(target, resolution.ResolvedPath, GetKind(target))
+                {
+                    Issue = resolution.Issue
+                };
+            })
+            .Where(IncludeReference)
             .ToArray();
 
         // Conversion metadata survives a Markdown rename, unlike implicit basename matching, and exposes non-media sources as attachments.
@@ -81,9 +85,12 @@ public sealed class EmbeddedMediaVaultIndex
         // keeps its original order, while automatic attachments remain below it.
         var relatedDocuments = conversionSourceReferences
             .Concat(ResolveRelatedDocuments(markdownFilePath))
-            .Where(reference => resolvedPaths.Add(GetPathIdentity(reference.ResolvedPath)));
+            .Where(IncludeReference);
 
         return [.. embeddedReferences, .. relatedDocuments];
+
+        bool IncludeReference(EmbeddedMediaReference reference)
+            => reference.ResolvedPath is not { } path || resolvedPaths.Add(GetPathIdentity(path));
     }
 
     private string GetPathIdentity(string resolvedPath)
@@ -206,11 +213,19 @@ public sealed class EmbeddedMediaVaultIndex
             ? kind
             : EmbeddedMediaKind.Document;
 
-    public string Resolve(string rawTarget, string markdownFilePath)
+    public string? Resolve(string rawTarget, string markdownFilePath)
+        => ResolveAttachment(rawTarget, markdownFilePath).ResolvedPath;
+
+    private VaultAttachmentResolution ResolveAttachment(string rawTarget, string markdownFilePath)
     {
         try
         {
-            return ResolveCore(rawTarget, markdownFilePath);
+            return VaultAttachmentResolutionPolicy.Resolve(
+                ObsidianEmbedTarget.GetLiteralPath(rawTarget),
+                markdownFilePath,
+                _rootFolder,
+                _vaultFilePaths,
+                _pathComparer);
         }
         catch (Exception exception) when (
             exception is ArgumentException
@@ -218,20 +233,7 @@ public sealed class EmbeddedMediaVaultIndex
             or PathTooLongException
             or UriFormatException)
         {
-            return rawTarget.Trim();
+            return new VaultAttachmentResolution(null, "attachment path is invalid");
         }
-    }
-
-    private string ResolveCore(string rawTarget, string markdownFilePath)
-    {
-        var target = ObsidianEmbedTarget.GetLiteralPath(rawTarget);
-        var resolution = VaultAttachmentResolutionPolicy.Resolve(
-            target,
-            markdownFilePath,
-            _rootFolder,
-            _vaultFilePaths,
-            _pathComparer);
-        // Preserve unresolved text for the viewer while the shared policy prevents external or ambiguous files loading.
-        return resolution.ResolvedPath ?? target;
     }
 }

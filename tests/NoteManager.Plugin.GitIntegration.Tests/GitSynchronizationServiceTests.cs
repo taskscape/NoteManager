@@ -327,6 +327,62 @@ public sealed class GitSynchronizationServiceTests
             ".draft.md")));
     }
 
+    [Theory]
+    [InlineData("delete", true)]
+    [InlineData("rename-to-visible", true)]
+    [InlineData("add", false)]
+    [InlineData("rename-to-hidden", false)]
+    public async Task SynchronizeAsync_ClassifiesPreStagedDotPathsAgainstTheCommittedTree(
+        string change, bool allowed)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        var before = RunGit(workingCopy, "rev-parse", "HEAD");
+        switch (change)
+        {
+            case "delete":
+                RunGit(workingCopy, "rm", ".obsidian/workspace.json");
+                break;
+            case "rename-to-visible":
+                RunGit(workingCopy, "mv", ".obsidian/workspace.json", "workspace.json");
+                break;
+            case "add":
+                var hiddenAddition = Path.Combine(workingCopy, ".obsidian", "new.json");
+                File.WriteAllText(hiddenAddition, "staged revision");
+                RunGit(workingCopy, "add", ".obsidian/new.json");
+                File.WriteAllText(hiddenAddition, "unstaged revision");
+                break;
+            case "rename-to-hidden":
+                RunGit(workingCopy, "mv", "note.md", ".obsidian/note.md");
+                break;
+        }
+
+        var beforeIndex = RunGit(workingCopy, "write-tree");
+        var config = Path.Combine(workingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(new GitProcessRunner("git", TimeSpan.FromSeconds(30)),
+            new GitSynchronizationLog(config));
+        var context = new PluginHostContext(workingCopy, config, _ => Task.FromResult(true), _ => { });
+
+        var result = await service.SynchronizeAsync(context);
+
+        var remoteHead = RunGit(repository.BareRemote, "rev-parse", "HEAD");
+        if (allowed)
+        {
+            Assert.True(result.Succeeded, result.Message);
+            Assert.NotEqual(before, remoteHead);
+            Assert.DoesNotContain(".obsidian/workspace.json",
+                RunGit(repository.BareRemote, "ls-tree", "-r", "--name-only", "HEAD"));
+        }
+        else
+        {
+            Assert.False(result.Succeeded);
+            Assert.Contains("untracked dot-prefixed path", result.Message);
+            Assert.Equal(before, remoteHead);
+            Assert.Equal(beforeIndex, RunGit(workingCopy, "write-tree"));
+        }
+    }
+
     [Fact]
     public async Task SynchronizeAsync_CompletesWhenItsLogDirectoryIsUnavailable()
     {

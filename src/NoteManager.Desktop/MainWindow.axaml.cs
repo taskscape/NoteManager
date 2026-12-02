@@ -33,7 +33,6 @@ public partial class MainWindow : Window
     private readonly LastOpenedFolderService _lastOpenedFolderService = new();
     private readonly ApplicationActivityLog _activityLog = new();
     private readonly PluginManager _pluginManager;
-    private ShareDialog? _shareDialog;
     private UiAutomationServer? _automationServer;
     private bool _started;
     private bool _storagePickerOpen;
@@ -364,7 +363,7 @@ public partial class MainWindow : Window
         try
         {
             var importedPdfs = await ViewModel.ImportPdfDocumentsAsync(paths);
-            if (importedPdfs.Length == 0 || !ViewModel.IsOpenVault(vaultPath))
+            if (importedPdfs.Length == 0 || _shutdownInProgress || _shutdownCompleted || !ViewModel.IsOpenVault(vaultPath))
             {
                 return;
             }
@@ -494,23 +493,21 @@ public partial class MainWindow : Window
 
     private async void Plugins_OnClick(object? sender, RoutedEventArgs e)
     {
-        var dialog = new PluginsDialog(_pluginManager);
+        var dialog = new PluginsDialog(_pluginManager, ViewModel.CurrentFolderPath);
         await dialog.ShowDialog(this);
     }
 
     private async void Delete_OnClick(object? sender, RoutedEventArgs e)
     {
-        var note = ViewModel.SelectedNote;
-        var target = ViewModel.CreateSelectedNoteOperationTarget();
-        if (note is null || target is null || !ViewModel.CanDeleteSelectedNote)
+        var target = ViewModel.CreateSelectedNoteDeletionTarget();
+        if (target is null)
         {
-            ViewModel.StatusText = "Select a Markdown note before deleting";
             return;
         }
 
         var dialog = new ConfirmDialog(
             "Delete note",
-            $"Permanently delete “{note.FileName}”?\n\n"
+            $"Permanently delete “{Path.GetFileName(target.SourceFilePath)}”?\n\n"
             + "This removes the Markdown file from disk and cannot be undone.");
         if (await dialog.ShowDialog<bool>(this))
         {
@@ -529,20 +526,39 @@ public partial class MainWindow : Window
 
     private async void OverwriteConflictNote_OnClick(object? sender, RoutedEventArgs e)
     {
-        var note = ViewModel.SelectedNote;
-        if (note is null || !ViewModel.HasPendingSaveConflict)
+        var conflict = ViewModel.PendingSaveConflict;
+        if (conflict is null || !ViewModel.CanResolveSaveConflictByWriting)
+        {
+            return;
+        }
+
+        var dialog = conflict.Kind == NoteSaveConflictKind.ExternalDeletion
+            ? new ConfirmDialog("Recreate note", $"Recreate “{conflict.FileName}” from your local draft?")
+            : new ConfirmDialog(
+            "Overwrite external revision",
+            $"Replace the current disk revision of “{conflict.FileName}” with your draft?\n\n"
+            + "The disk revision will be replaced only if it has not changed again.");
+        if (await dialog.ShowDialog<bool>(this))
+        {
+            // Confirmation makes recreation after deletion and replacement after modification intentional.
+            ViewModel.TryOverwriteSelectedNoteAfterSaveConflict(conflict);
+        }
+    }
+
+    private async void AcceptExternalDeletion_OnClick(object? sender, RoutedEventArgs e)
+    {
+        var conflict = ViewModel.PendingSaveConflict;
+        if (conflict?.Kind != NoteSaveConflictKind.ExternalDeletion)
         {
             return;
         }
 
         var dialog = new ConfirmDialog(
-            "Overwrite external revision",
-            $"Replace the current disk revision of “{note.FileName}” with your draft?\n\n"
-            + "The disk revision will be replaced only if it has not changed again.");
+            "Discard local draft",
+            $"Accept the deletion of “{conflict.FileName}” and discard your unsaved draft?");
         if (await dialog.ShowDialog<bool>(this))
         {
-            // Confirmation makes recreation after deletion and replacement after modification intentional.
-            ViewModel.TryOverwriteSelectedNoteAfterSaveConflict();
+            ViewModel.TryAcceptExternalDeletion(conflict);
         }
     }
 
@@ -553,26 +569,24 @@ public partial class MainWindow : Window
 
     private async Task ShowShareDialogAsync()
     {
-        if (_shareDialog is not null || !ViewModel.CanPublishSelectedNote)
+        if (ViewModel.IsSharePanelOpen || !ViewModel.CanPublishSelectedNote || _shutdownInProgress)
         {
             return;
         }
 
-        if (ViewModel.CreatePublicationReview() is not { } review)
-        {
-            return;
-        }
-
-        var dialog = new ShareDialog(ViewModel, review);
-        _shareDialog = dialog;
         ViewModel.IsSharePanelOpen = true;
         try
         {
+            if (await ViewModel.CreatePublicationReviewAsync() is not { } review || _shutdownInProgress)
+            {
+                return;
+            }
+
+            var dialog = new ShareDialog(ViewModel, review);
             await dialog.ShowDialog(this);
         }
         finally
         {
-            _shareDialog = null;
             ViewModel.IsSharePanelOpen = false;
         }
     }
@@ -673,15 +687,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!ViewModel.TrySaveVaultDrafts())
-        {
-            return;
-        }
-
         _shutdownInProgress = true;
         IsEnabled = false;
         try
         {
+            await ViewModel.PauseAndWaitForPdfImportsAsync();
+            if (!ViewModel.TrySaveVaultDrafts())
+            {
+                return;
+            }
+
             using var stopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try
             {
@@ -712,6 +727,7 @@ public partial class MainWindow : Window
             _shutdownInProgress = false;
             if (!_shutdownCompleted)
             {
+                ViewModel.ResumePdfImports();
                 IsEnabled = true;
             }
         }

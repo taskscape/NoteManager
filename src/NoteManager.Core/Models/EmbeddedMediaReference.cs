@@ -14,14 +14,16 @@ public enum EmbeddedMediaKind
 
 public sealed record EmbeddedMediaReference(
     string Target,
-    string ResolvedPath,
+    string? ResolvedPath,
     EmbeddedMediaKind Kind)
 {
+    public string? Issue { get; init; }
+
     /// <summary>
     /// Provides the sibling file name for both inline media and automatically
     /// discovered related-document attachment cards.
     /// </summary>
-    public string FileName => Path.GetFileName(ResolvedPath);
+    public string FileName => Path.GetFileName(ResolvedPath ?? Target);
 
     public static bool TryGetKind(string path, out EmbeddedMediaKind kind)
     {

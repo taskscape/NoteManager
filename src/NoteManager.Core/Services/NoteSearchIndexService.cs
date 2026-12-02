@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Data.Sqlite;
 
 namespace NoteManager.App.Services;
@@ -38,7 +39,7 @@ public static class NoteSearchIndexService
     private const int BatchSize = 200;
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
-    private const int SchemaVersion = 5;
+    private const int SchemaVersion = 6;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
     private static readonly SemaphoreSlim IndexWriter = new(1, 1);
@@ -463,6 +464,13 @@ public static class NoteSearchIndexService
                     return CanceledSearchResult(query.Mode);
                 }
 
+                if (!term.IsMatchAll && term.Text.Length == 0)
+                {
+                    return new NoteSearchQueryResult(
+                        [], query.Mode, IsAvailable: true,
+                        Error: "A search term must contain a searchable character");
+                }
+
                 var matches = term.IsMatchAll
                     ? documents.Values.ToDictionary(
                         document => document.Path,
@@ -675,7 +683,7 @@ public static class NoteSearchIndexService
                 relative_path,
                 tags,
                 content,
-                tokenize = 'unicode61 remove_diacritics 2'
+                tokenize = "unicode61 remove_diacritics 0 categories 'L* N*' tokenchars '_'"
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS note_literal_search USING fts5(
@@ -878,22 +886,23 @@ public static class NoteSearchIndexService
         string tags,
         string markdown)
     {
+        var title = NoteSearchQueryParser.NormalizeLiteral(file.Title);
+        var relativePath = NoteSearchQueryParser.NormalizeLiteral(file.RelativePath);
+        var normalizedTags = NoteSearchQueryParser.NormalizeLiteral(tags);
+        var content = NoteSearchQueryParser.NormalizeLiteral(markdown);
+
         command.Parameters["$path"].Value = file.FullPath;
-        command.Parameters["$title"].Value = file.Title;
-        command.Parameters["$relativePath"].Value = file.RelativePath;
-        command.Parameters["$tags"].Value = tags;
-        command.Parameters["$content"].Value = markdown;
+        command.Parameters["$title"].Value = title;
+        command.Parameters["$relativePath"].Value = relativePath;
+        command.Parameters["$tags"].Value = normalizedTags;
+        command.Parameters["$content"].Value = content;
         command.ExecuteNonQuery();
 
         literalCommand.Parameters["$path"].Value = file.FullPath;
-        literalCommand.Parameters["$title"].Value =
-            NoteSearchQueryParser.NormalizeLiteral(file.Title);
-        literalCommand.Parameters["$relativePath"].Value =
-            NoteSearchQueryParser.NormalizeLiteral(file.RelativePath);
-        literalCommand.Parameters["$tags"].Value =
-            NoteSearchQueryParser.NormalizeLiteral(tags);
-        literalCommand.Parameters["$content"].Value =
-            NoteSearchQueryParser.NormalizeLiteral(markdown);
+        literalCommand.Parameters["$title"].Value = title;
+        literalCommand.Parameters["$relativePath"].Value = relativePath;
+        literalCommand.Parameters["$tags"].Value = normalizedTags;
+        literalCommand.Parameters["$content"].Value = content;
         literalCommand.ExecuteNonQuery();
     }
 
@@ -975,8 +984,11 @@ public static class NoteSearchIndexService
             }
 
             var score = ScoreWordMatch(reader, term);
-            score += Math.Max(0, -reader.GetDouble(5));
-            matches[reader.GetString(0)] = new TermMatch(score);
+            if (score > 0)
+            {
+                score += Math.Max(0, -reader.GetDouble(5));
+                matches[reader.GetString(0)] = new TermMatch(score);
+            }
         }
 
         return matches;
@@ -1051,10 +1063,7 @@ public static class NoteSearchIndexService
         var score = 0d;
         foreach (var field in GetFieldValues(reader, term.Field))
         {
-            var occurrences = CountWordPrefixOccurrences(
-                NoteSearchQueryParser.NormalizeLiteral(field.Text),
-                term.Text,
-                out var hasExactMatch);
+            var occurrences = CountWordPrefixOccurrences(field.Text, term.Text, out var hasExactMatch);
             if (occurrences == 0)
             {
                 continue;
@@ -1100,30 +1109,29 @@ public static class NoteSearchIndexService
         var index = 0;
         while (index < text.Length)
         {
-            while (index < text.Length && !IsWordCharacter(text[index]))
-            {
-                index++;
-            }
-
             var start = index;
-            while (index < text.Length && IsWordCharacter(text[index]))
+            while (index < text.Length)
             {
-                index++;
+                var character = Rune.GetRuneAt(text, index);
+                if (!NoteSearchQueryParser.IsWordCharacter(character))
+                {
+                    break;
+                }
+
+                index += character.Utf16SequenceLength;
             }
 
-            if (start == index)
+            var word = text.AsSpan(start, index - start);
+            if (word.StartsWith(term, StringComparison.Ordinal))
             {
-                continue;
+                count++;
+                hasExactMatch |= word.Length == term.Length;
             }
 
-            var word = text[start..index];
-            if (!word.StartsWith(term, StringComparison.Ordinal))
+            if (index < text.Length)
             {
-                continue;
+                index += Rune.GetRuneAt(text, index).Utf16SequenceLength;
             }
-
-            count++;
-            hasExactMatch |= word.Length == term.Length;
         }
 
         return count;
@@ -1142,14 +1150,11 @@ public static class NoteSearchIndexService
             }
 
             count++;
-            start = index + Math.Max(1, term.Length);
+            start = index + term.Length;
         }
 
         return count;
     }
-
-    private static bool IsWordCharacter(char character)
-        => char.IsLetterOrDigit(character) || character == '_';
 
     private static IReadOnlyList<string> GetColumnNames(NoteSearchField field)
         => field switch

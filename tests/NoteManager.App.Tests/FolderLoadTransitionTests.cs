@@ -14,6 +14,50 @@ namespace NoteManager.App.Tests;
 public sealed class FolderLoadTransitionTests
 {
     [Fact]
+    public async Task ReopeningSameVault_RescansTagsSavedAfterItsFirstSnapshot()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var edited = folder.WriteNote("Edited.md", "tags:\n  - previous\n");
+        var other = folder.WriteNote("Other.md", "other note");
+        using var snapshotRead = new ManualResetEventSlim();
+        using var releaseSnapshot = new ManualResetEventSlim();
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                snapshotRead.Set();
+                if (!releaseSnapshot.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release folder reopening.");
+                }
+            }
+
+            return snapshot;
+        });
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, edited);
+        await WaitForIndexAsync(viewModel);
+        var reopening = viewModel.TryLoadMarkdownFolderAsync(folder.Path, other);
+        try
+        {
+            await WaitForSetAsync(snapshotRead);
+            viewModel.SelectedNote!.PlainTextContent = "tags:\n  - saved-after-scan\n";
+        }
+        finally
+        {
+            releaseSnapshot.Set();
+        }
+
+        Assert.True(await reopening);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(other, viewModel.SelectedNote?.SourceFilePath);
+        Assert.Equal(["saved-after-scan"], viewModel.NotesView.Single(note => note.SourceFilePath == edited).Tags);
+        Assert.Contains(viewModel.NavigationItems, item => item.FilterKey == "saved-after-scan");
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "previous");
+    }
+
+    [Fact]
     public async Task TryLoadMarkdownFolderAsync_WhenOpenFails_IndexesDraftSavedInTheRetainedVault()
     {
         using var folder = new TemporaryNoteFolder();

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -31,6 +32,7 @@ public sealed record PublicationAttachment(
 public sealed partial class InfostackerPublishingService
 {
     private const long MaximumUploadBytes = 100L * 1024 * 1024;
+    private const int AttachmentBufferSize = 81920;
     // Publishing only needs a small JSON identifier, so reject oversized bodies before parsing untrusted data.
     private const int MaximumResponseBodyBytes = 1024 * 1024;
     // The deadline covers the upload, headers, response body, and parsing rather than relying on HttpClient headers behavior.
@@ -44,6 +46,8 @@ public sealed partial class InfostackerPublishingService
     private readonly HttpClient _httpClient;
     private readonly Uri _baseUri;
     private readonly TimeSpan _publishingTimeout;
+
+    internal sealed record ReviewedAttachment(PublicationAttachment Attachment, string? ContentHash);
 
     public InfostackerPublishingService(
         HttpClient? httpClient = null,
@@ -81,7 +85,7 @@ public sealed partial class InfostackerPublishingService
         string notePath,
         string vaultRoot,
         string reviewedMarkdown,
-        IReadOnlyList<PublicationAttachment> reviewedAttachments,
+        IReadOnlyList<ReviewedAttachment> reviewedAttachments,
         CancellationToken cancellationToken)
         => PublishCoreAsync(notePath, vaultRoot, reviewedMarkdown, reviewedAttachments, cancellationToken);
 
@@ -89,7 +93,7 @@ public sealed partial class InfostackerPublishingService
         string sourcePath,
         string vaultRoot,
         string? reviewedMarkdown,
-        IReadOnlyList<PublicationAttachment>? reviewedAttachments,
+        IReadOnlyList<ReviewedAttachment>? reviewedAttachments,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
@@ -110,9 +114,8 @@ public sealed partial class InfostackerPublishingService
 
         try
         {
-            var source = await File
-                .ReadAllTextAsync(notePath, operationToken)
-                .ConfigureAwait(false);
+            var source = MarkdownFileRevision.Decode(
+                await File.ReadAllBytesAsync(notePath, operationToken).ConfigureAwait(false)).Content;
             if (reviewedMarkdown is not null && !string.Equals(source, reviewedMarkdown, StringComparison.Ordinal))
             {
                 throw new InfostackerPublishingException(
@@ -120,53 +123,66 @@ public sealed partial class InfostackerPublishingService
             }
 
             var publication = PreparePublication(notePath, rootPath, source);
-            if (reviewedAttachments is not null && !publication.Attachments.SequenceEqual(reviewedAttachments))
+            if (reviewedAttachments is not null && !publication.Attachments.SequenceEqual(
+                    reviewedAttachments.Select(review => review.Attachment)))
             {
-                throw new InfostackerPublishingException(
-                    "The attachments changed. Close Share and review the note again before publishing.");
+                throw AttachmentReviewChanged();
             }
 
             EnsureReferencedPdfsAreAvailable(publication.Attachments);
             var title = Path.GetFileNameWithoutExtension(notePath);
             var publishedMarkdown = $"{title}\n\n{publication.Markdown}";
-            var markdownBytes = Encoding.UTF8.GetByteCount(publishedMarkdown);
-            var attachments = publication.Attachments
-                .Where(attachment => attachment.IsAvailable)
-                .ToArray();
-            var totalBytes = attachments.Aggregate(
-                (long)markdownBytes,
-                (sum, attachment) => checked(sum + new FileInfo(attachment.ResolvedPath!).Length));
-            if (totalBytes > MaximumUploadBytes)
-            {
-                throw new InfostackerPublishingException(
-                    "The note and its embedded attachments exceed Infostacker's 100 MB upload limit.");
-            }
+            var remainingBytes = MaximumUploadBytes - Encoding.UTF8.GetByteCount(publishedMarkdown);
+            CheckUploadSize(remainingBytes);
 
             using var form = new MultipartFormDataContent();
             form.Add(
                 new StringContent(publishedMarkdown, Encoding.UTF8),
                 "markdown");
 
-            foreach (var attachment in attachments)
+            for (var index = 0; index < publication.Attachments.Count; index++)
             {
                 operationToken.ThrowIfCancellationRequested();
+                var attachment = publication.Attachments[index];
+                if (!attachment.IsAvailable)
+                {
+                    continue;
+                }
+
+                FileStream? snapshot = null;
                 try
                 {
-                    var stream = new FileStream(
-                        attachment.ResolvedPath!,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete,
-                        bufferSize: 81920,
-                        useAsync: true);
-                    var content = new StreamContent(stream);
+                    using var input = OpenAttachment(rootPath, attachment.ResolvedPath!);
+                    snapshot = new FileStream(
+                        Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                        FileMode.CreateNew,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        AttachmentBufferSize,
+                        FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                    var (hash, length) = await ReadAttachmentAsync(
+                        input, remainingBytes, snapshot, operationToken).ConfigureAwait(false);
+                    if (reviewedAttachments is not null && hash != reviewedAttachments[index].ContentHash)
+                    {
+                        throw AttachmentReviewChanged();
+                    }
+
+                    remainingBytes -= length;
+                    snapshot.Position = 0;
+                    var content = new StreamContent(snapshot);
                     content.Headers.ContentType =
                         new MediaTypeHeaderValue("application/octet-stream");
                     form.Add(content, "files", attachment.FileName);
+                    snapshot = null; // The multipart content owns the verified snapshot from here.
                 }
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException)
                 {
+                    if (reviewedAttachments is not null)
+                    {
+                        throw AttachmentReviewChanged(exception);
+                    }
+
                     if (attachment.IsPdf)
                     {
                         throw new InfostackerPublishingException(
@@ -176,6 +192,10 @@ public sealed partial class InfostackerPublishingService
 
                     // Preserve the existing best-effort behavior for non-PDF
                     // attachments. Explicit PDFs are mandatory instead.
+                }
+                finally
+                {
+                    snapshot?.Dispose();
                 }
             }
 
@@ -257,6 +277,92 @@ public sealed partial class InfostackerPublishingService
                 exception);
         }
     }
+
+    internal async Task<IReadOnlyList<ReviewedAttachment>> ReviewAttachmentsAsync(
+        string notePath,
+        string rootPath,
+        string markdown,
+        CancellationToken cancellationToken)
+    {
+        var publication = PreparePublication(notePath, rootPath, markdown);
+        var remainingBytes = MaximumUploadBytes - Encoding.UTF8.GetByteCount(
+            $"{Path.GetFileNameWithoutExtension(notePath)}\n\n{publication.Markdown}");
+        CheckUploadSize(remainingBytes);
+        var reviewed = new List<ReviewedAttachment>(publication.Attachments.Count);
+        foreach (var attachment in publication.Attachments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!attachment.IsAvailable)
+            {
+                reviewed.Add(new ReviewedAttachment(attachment, null));
+                continue;
+            }
+
+            using var input = OpenAttachment(rootPath, attachment.ResolvedPath!);
+            var (hash, length) = await ReadAttachmentAsync(
+                input, remainingBytes, snapshot: null, cancellationToken).ConfigureAwait(false);
+            remainingBytes -= length;
+            reviewed.Add(new ReviewedAttachment(attachment, hash));
+        }
+
+        return reviewed;
+    }
+
+    private static FileStream OpenAttachment(string vaultRoot, string path)
+    {
+        if (!VaultFilePath.IsUnlinkedDescendant(vaultRoot, path))
+        {
+            throw new IOException($"Cannot read attachment '{Path.GetFileName(path)}' inside the current folder.");
+        }
+
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            AttachmentBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    }
+
+    private static async Task<(string Hash, long Length)> ReadAttachmentAsync(
+        FileStream input,
+        long remainingBytes,
+        Stream? snapshot,
+        CancellationToken cancellationToken)
+    {
+        CheckUploadSize(remainingBytes - input.Length);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(AttachmentBufferSize);
+        long length = 0;
+        try
+        {
+            int count;
+            while ((count = await input.ReadAsync(buffer.AsMemory(0, AttachmentBufferSize), cancellationToken)
+                       .ConfigureAwait(false)) != 0)
+            {
+                length += count;
+                CheckUploadSize(remainingBytes - length);
+                hash.AppendData(buffer, 0, count);
+                if (snapshot is not null)
+                {
+                    await snapshot.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            return (Convert.ToHexString(hash.GetHashAndReset()), length);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static void CheckUploadSize(long remainingBytes)
+    {
+        if (remainingBytes < 0)
+        {
+            throw new InfostackerPublishingException(
+                "The note and its embedded attachments exceed Infostacker's 100 MB upload limit.");
+        }
+    }
+
+    private static InfostackerPublishingException AttachmentReviewChanged(Exception? cause = null)
+        => new("The attachments changed or could not be read. Close Share and review the note again before publishing.", cause);
 
     private static async Task<byte[]> ReadResponseBodyAsync(
         HttpResponseMessage response,

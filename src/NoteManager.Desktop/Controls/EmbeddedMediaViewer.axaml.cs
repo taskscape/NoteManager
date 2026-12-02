@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Media;
 using NoteManager.App.Models;
 
 namespace NoteManager.Desktop.Controls;
@@ -34,6 +35,11 @@ public partial class EmbeddedMediaViewer : UserControl
     {
         ViewerHost.Content = media switch
         {
+            { ResolvedPath: null } => new TextBlock
+            {
+                Text = $"{media.Target} — {media.Issue ?? "attachment unavailable"}",
+                TextWrapping = TextWrapping.Wrap
+            },
             { Kind: EmbeddedMediaKind.Pdf } => new PdfViewer
             {
                 Height = 560,

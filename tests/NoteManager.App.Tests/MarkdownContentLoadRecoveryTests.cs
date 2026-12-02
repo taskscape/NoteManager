@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using Xunit;
 
@@ -6,6 +7,55 @@ namespace NoteManager.App.Tests;
 
 public sealed class MarkdownContentLoadRecoveryTests
 {
+    [Fact]
+    public async Task InvalidEncoding_KeepsTheNoteVisibleAndProtectsTheOriginalBytes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("legacy.md", string.Empty);
+        byte[] legacy = [0x23, 0x20, 0x63, 0x61, 0x66, 0xe9];
+        File.WriteAllBytes(path, legacy);
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+
+        var note = Assert.Single(viewModel.NotesView);
+        Assert.Same(note, viewModel.SelectedNote);
+        Assert.Contains("Convert it to a supported encoding", note.ContentLoadError);
+        Assert.False(viewModel.CanEditSelectedNote);
+        note.PlainTextContent = "an unrelated edit";
+        Assert.False(viewModel.TrySaveSelectedNote());
+        Assert.Equal(legacy, File.ReadAllBytes(path));
+    }
+
+    [Theory]
+    [InlineData("utf-8", true)]
+    [InlineData("utf-16", true)]
+    [InlineData("utf-16BE", true)]
+    [InlineData("utf-32", true)]
+    [InlineData("utf-8", false)]
+    public async Task Save_PreservesTheLoadedEncodingAndDetectsEncodingOnlyChanges(string name, bool emitBom)
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", string.Empty);
+        var encoding = emitBom ? System.Text.Encoding.GetEncoding(name) : new System.Text.UTF8Encoding(false);
+        File.WriteAllText(path, "original café", encoding);
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote!;
+        note.PlainTextContent = "changed café";
+        Assert.True(viewModel.TrySaveSelectedNote(updateSearchIndex: false));
+        byte[] expected = [.. encoding.GetPreamble(), .. encoding.GetBytes("changed café")];
+        Assert.Equal(expected, File.ReadAllBytes(path));
+
+        var externalEncoding = emitBom ? new System.Text.UTF8Encoding(false) : new System.Text.UTF8Encoding(true);
+        File.WriteAllText(path, "changed café", externalEncoding);
+        note.PlainTextContent = "local draft";
+        Assert.False(viewModel.TrySaveSelectedNote(updateSearchIndex: false));
+        Assert.Equal("changed café", viewModel.PendingSaveConflict?.ExternalContent);
+        Assert.Equal(externalEncoding.GetPreamble().Concat(externalEncoding.GetBytes("changed café")), File.ReadAllBytes(path));
+    }
+
     [Theory]
     [InlineData("sharing violation", true)]
     [InlineData("access denied", false)]
@@ -29,7 +79,7 @@ public sealed class MarkdownContentLoadRecoveryTests
                     : new UnauthorizedAccessException(failureMessage);
             }
 
-            return File.ReadAllText(path);
+            return MarkdownFileRevision.Read(path);
         });
         await viewModel.LoadMarkdownFolderAsync(folder.Path, readablePath);
         await WaitForIndexAsync(viewModel);

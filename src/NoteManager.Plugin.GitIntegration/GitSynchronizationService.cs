@@ -126,9 +126,21 @@ public sealed class GitSynchronizationService(
         }
 
         context.ReportStatus("Staging local Git changes…");
+        var stagingBaseResult = await RunLoggedAsync(
+            context.VaultPath,
+            ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
+            cancellationToken);
+        if (!stagingBaseResult.Succeeded)
+        {
+            return await FailureAsync(context, "Git could not determine the staging base", stagingBaseResult,
+                cancellationToken);
+        }
+
+        var stagingBase = stagingBaseResult.StandardOutput.TrimEnd('\r', '\n');
+        // The committed tree classifies pre-staged additions and deletions using the same baseline.
         var trackedPathsResult = await RunLoggedAsync(
             context.VaultPath,
-            ["ls-files", "-z"],
+            ["ls-tree", "-r", "--name-only", "-z", stagingBase],
             cancellationToken);
         if (!trackedPathsResult.Succeeded)
         {
@@ -146,6 +158,13 @@ public sealed class GitSynchronizationService(
         if (interruption is not null)
         {
             return interruption;
+        }
+
+        // Check the existing index before staging anything so a rejected user change stays intact.
+        var existingStagedPaths = await CheckStagedPathsAsync();
+        if (existingStagedPaths.Failure is not null)
+        {
+            return existingStagedPaths.Failure;
         }
 
         var updateTracked = await RunLoggedAsync(
@@ -186,34 +205,15 @@ public sealed class GitSynchronizationService(
                 cancellationToken);
         }
 
-        var stagedPathsResult = await RunLoggedAsync(
-            context.VaultPath,
-            ["diff", "--cached", "--name-only", "-z"],
-            cancellationToken);
-        if (!stagedPathsResult.Succeeded)
+        var (stagedPaths, stagingFailure) = await CheckStagedPathsAsync();
+        if (stagingFailure is not null)
         {
-            return await FailureAsync(
-                context,
-                "Git could not validate staged paths",
-                stagedPathsResult,
-                cancellationToken);
-        }
-
-        var stagedPaths = SplitNullDelimited(stagedPathsResult.StandardOutput);
-        var prohibitedPath = stagedPaths.FirstOrDefault(path =>
-            ContainsDotPrefixedSegment(path) && !trackedPaths.Contains(path));
-        if (prohibitedPath is not null)
-        {
-            var message =
-                $"Git staging was stopped because untracked dot-prefixed path '{prohibitedPath}' was staged.";
-            GitSynchronizationIndicators.ReportError(context);
-            await LogAndReportAsync(context, message, cancellationToken);
-            return new GitSynchronizationResult(false, false, message);
+            return stagingFailure;
         }
 
         var hasChanges = await RunLoggedAsync(
             context.VaultPath,
-            ["diff", "--cached", "--quiet"],
+            ["diff", "--cached", "--quiet", stagingBase, "--"],
             cancellationToken);
         if (hasChanges.ExitCode is not (0 or 1)
             || hasChanges.WasCancelled
@@ -233,6 +233,21 @@ public sealed class GitSynchronizationService(
             if (interruption is not null)
             {
                 return interruption;
+            }
+
+            var commitParentResult = await RunLoggedAsync(
+                context.VaultPath,
+                ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
+                cancellationToken);
+            if (!commitParentResult.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not verify the staging base", commitParentResult,
+                    cancellationToken);
+            }
+
+            if (commitParentResult.StandardOutput.TrimEnd('\r', '\n') != stagingBase)
+            {
+                return await InterruptAsync("the current commit changed while local paths were being staged");
             }
 
             var message = $"{commitMessagePrefix} {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}";
@@ -280,6 +295,33 @@ public sealed class GitSynchronizationService(
         GitSynchronizationIndicators.ReportSynced(context);
         await LogAndReportAsync(context, success, cancellationToken);
         return new GitSynchronizationResult(true, false, success, stagedPaths.Count);
+
+        async Task<(IReadOnlyList<string> Paths, GitSynchronizationResult? Failure)> CheckStagedPathsAsync()
+        {
+            var result = await RunLoggedAsync(
+                context.VaultPath,
+                ["diff", "--cached", "--no-renames", "--name-only", "-z", stagingBase, "--"],
+                cancellationToken);
+            if (!result.Succeeded)
+            {
+                return ([], await FailureAsync(context, "Git could not validate staged paths", result,
+                    cancellationToken));
+            }
+
+            var paths = SplitNullDelimited(result.StandardOutput);
+            var prohibitedPath = paths.FirstOrDefault(path =>
+                ContainsDotPrefixedSegment(path) && !trackedPaths.Contains(path));
+            if (prohibitedPath is null)
+            {
+                return (paths, null);
+            }
+
+            var message =
+                $"Git staging was stopped because untracked dot-prefixed path '{prohibitedPath}' was staged.";
+            GitSynchronizationIndicators.ReportError(context);
+            await LogAndReportAsync(context, message, cancellationToken);
+            return ([], new GitSynchronizationResult(false, false, message));
+        }
 
         async Task<GitSynchronizationResult?> CheckBranchAsync()
         {

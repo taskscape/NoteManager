@@ -9,6 +9,39 @@ namespace NoteManager.App.Tests;
 public sealed class NoteSearchViewModelTests
 {
     [Fact]
+    public async Task FailedRename_IndexesTheDraftSavedBeforeTheMove()
+    {
+        var folderPath = Directory.CreateTempSubdirectory("NoteManager.FailedRename.").FullName;
+        var notePath = Path.Combine(folderPath, "Original.md");
+        File.WriteAllText(notePath, "oldneedle");
+        Directory.CreateDirectory(Path.Combine(folderPath, "blocked.md"));
+
+        using var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(folderPath, notePath);
+            await WaitForIndexAsync(viewModel);
+            var note = viewModel.SelectedNote!;
+            note.PlainTextContent = "newneedle";
+
+            Assert.False(viewModel.TryRenameNote(note, "blocked.md"));
+            Assert.Equal("newneedle", File.ReadAllText(notePath));
+            await WaitForIndexAsync(viewModel);
+
+            Assert.Contains("Could not rename", viewModel.StatusText);
+            Assert.Empty(NoteSearchIndexService.Search(folderPath, "oldneedle", 10, default).Hits);
+            var hit = Assert.Single(NoteSearchIndexService.Search(folderPath, "newneedle", 10, default).Hits);
+            Assert.Equal(notePath, hit.Path);
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(folderPath, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task SearchAvailability_RequiresACompletedFolderIndex()
     {
         var folderPath = Directory.CreateDirectory(
