@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using NoteManager.Plugins;
 using Xunit;
 
@@ -384,6 +385,201 @@ public sealed class GitSynchronizationServiceTests
     }
 
     [Fact]
+    public async Task SynchronizeAsync_UpdatesTrackedFilesThatNowMatchAnIgnoreRule()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        File.AppendAllText(Path.Combine(workingCopy, ".git", "info", "exclude"), "\nnote.md\n");
+        File.WriteAllText(Path.Combine(workingCopy, "note.md"), "updated tracked note");
+        RunGit(workingCopy, "add", "-u", "--", "note.md");
+
+        var (service, context) = CreateSynchronization(workingCopy);
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal("updated tracked note", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SynchronizeAsync_RefusesPreStagedIgnoredFilesBeforeIntegrating(bool ignoreBeforeStaging)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        const string relativePath = "private draft.tmp";
+        var localPath = Path.Combine(workingCopy, relativePath);
+        var excludes = Path.Combine(workingCopy, ".git", "info", "exclude");
+        if (ignoreBeforeStaging)
+        {
+            File.AppendAllText(excludes, $"\n/{relativePath}\n");
+        }
+
+        File.WriteAllText(localPath, "staged private revision");
+        RunGit(workingCopy, "add", "-f", "--", relativePath);
+        if (!ignoreBeforeStaging)
+        {
+            File.AppendAllText(excludes, $"\n/{relativePath}\n");
+        }
+
+        File.WriteAllText(localPath, "unstaged private revision");
+        var localTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        var indexBeforeSync = RunGit(workingCopy, "write-tree");
+        var remoteTip = AddUpstreamFile(repository, "incoming.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains($"ignored path '{relativePath}'", result.Message);
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(indexBeforeSync, RunGit(workingCopy, "write-tree"));
+        Assert.Equal("unstaged private revision", File.ReadAllText(localPath));
+        Assert.Equal(remoteTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.DoesNotContain(relativePath, RunGit(repository.BareRemote, "ls-tree", "-r", "--name-only", "HEAD"));
+        Assert.False(File.Exists(Path.Combine(workingCopy, "incoming.md")));
+    }
+
+    [Theory]
+    [InlineData("scratch.md", "scratch.md", false)]
+    [InlineData("scratch-dir/local.md", "scratch-dir", false)]
+    [InlineData("scratch-dir", "scratch-dir/incoming.md", false)]
+    [InlineData("moja notatka żółć.md", "moja notatka żółć.md", true)]
+    public async Task SynchronizeAsync_PreservesAnIgnoredPathThatCollidesWithTheUpstream(
+        string localRelativePath, string upstreamRelativePath, bool divergent)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        if (divergent)
+        {
+            File.WriteAllText(Path.Combine(workingCopy, "local-only.md"), "local commit");
+            RunGit(workingCopy, "add", "local-only.md");
+            RunGit(workingCopy, "commit", "-m", "Divergent local commit");
+        }
+
+        var localPath = Path.Combine(workingCopy, localRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        File.WriteAllText(localPath, "ignored local contents");
+        File.AppendAllText(Path.Combine(workingCopy, ".git", "info", "exclude"), $"\n/{localRelativePath}\n");
+        var localTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        var remoteTip = AddUpstreamFile(repository, upstreamRelativePath);
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains($"overwrite local untracked path '{localRelativePath}'", result.Message);
+        Assert.Equal("ignored local contents", File.ReadAllText(localPath));
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(remoteTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.Empty(RunGit(workingCopy, "stash", "list"));
+        Assert.Empty(RunGit(workingCopy, "for-each-ref", "refs/notemanager/fetch"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_PreservesAnIgnoredReplacementForAStagedRemoval()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        const string relativePath = "note.md";
+        var localPath = Path.Combine(workingCopy, relativePath);
+        RunGit(workingCopy, "rm", "--cached", "--", relativePath);
+        File.AppendAllText(Path.Combine(workingCopy, ".git", "info", "exclude"), $"\n/{relativePath}\n");
+        File.WriteAllText(localPath, "local-only replacement");
+        var localTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        var indexBeforeSync = RunGit(workingCopy, "write-tree");
+        var remoteTip = AddUpstreamFile(repository, "unrelated.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains($"overwrite local untracked path '{relativePath}'", result.Message);
+        Assert.Equal("local-only replacement", File.ReadAllText(localPath));
+        Assert.Equal(indexBeforeSync, RunGit(workingCopy, "write-tree"));
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(remoteTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.Equal("initial note", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_PreservesAnIgnoredFileAtAnIntermediateRebasePath()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        const string relativePath = "previous.md";
+        var path = Path.Combine(workingCopy, relativePath);
+        File.WriteAllText(path, "old version that would reappear during rebase");
+        RunGit(workingCopy, "add", relativePath);
+        RunGit(workingCopy, "commit", "-m", "Add temporary tracked file");
+        RunGit(workingCopy, "rm", relativePath);
+        RunGit(workingCopy, "commit", "-m", "Remove temporary tracked file");
+        File.AppendAllText(Path.Combine(workingCopy, ".git", "info", "exclude"), $"\n/{relativePath}\n");
+        File.WriteAllText(path, "new ignored local bytes");
+        var localTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        AddUpstreamFile(repository, "far-away.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains($"overwrite local untracked path '{relativePath}'", result.Message);
+        Assert.Equal("new ignored local bytes", File.ReadAllText(path));
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+    }
+
+    [Fact]
+    public async Task Plugin_PresentsPendingStateAndRetainsAMissingExecutableDiagnostic()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        var configuration = Path.Combine(workingCopy, ".note", "plugins", "git-integration");
+        Directory.CreateDirectory(configuration);
+        var missingExecutable = Path.Combine(repository.Root, "git-missing.exe");
+        File.WriteAllText(Path.Combine(configuration, "settings.json"), JsonSerializer.Serialize(
+            new GitSynchronizationOptions { GitExecutablePath = missingExecutable }));
+        var indicators = new List<string>();
+        var (service, context) = CreateSynchronization(workingCopy, missingExecutable);
+        context = context with { ReportIndicatorStatus = status => indicators.Add(status.Text) };
+        await using var plugin = new GitIntegrationPlugin();
+
+        await plugin.StartAsync(context);
+
+        Assert.Equal(["GIT pending"], indicators);
+        var result = await service.SynchronizeAsync(context);
+        Assert.True(result.Skipped);
+        Assert.Contains("could not start the Git executable", result.Message);
+        Assert.Contains("git-missing.exe", result.Message);
+        Assert.Equal(["GIT pending", "GIT error"], indicators);
+        var log = Assert.Single(Directory.GetFiles(Path.Combine(configuration, "logs")));
+        Assert.Contains(result.Message, File.ReadAllText(log));
+    }
+
+    [Fact]
+    public async Task InspectAsync_DistinguishesANonRepositoryFromAnInterruptedCheck()
+    {
+        using var repository = new DisposableGitRepository();
+        var inspector = new GitRepositoryInspector(new GitProcessRunner("git", TimeSpan.FromSeconds(30)));
+
+        var result = await inspector.InspectAsync(repository.Root);
+
+        Assert.False(result.CanSynchronize);
+        Assert.Equal("The selected folder is not a Git work tree.", result.Message);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => inspector.InspectAsync(repository.Root, new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
     public async Task SynchronizeAsync_CompletesWhenItsLogDirectoryIsUnavailable()
     {
         using var repository = new DisposableGitRepository();
@@ -565,6 +761,26 @@ public sealed class GitSynchronizationServiceTests
         {
             return false;
         }
+    }
+
+    private static (GitSynchronizationService Service, PluginHostContext Context) CreateSynchronization(
+        string workingCopy, string executable = "git")
+    {
+        var configuration = Path.Combine(workingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(
+            new GitProcessRunner(executable, TimeSpan.FromSeconds(30)), new GitSynchronizationLog(configuration));
+        return (service, new PluginHostContext(workingCopy, configuration, _ => Task.FromResult(true), _ => { }));
+    }
+
+    private static string AddUpstreamFile(DisposableGitRepository repository, string relativePath)
+    {
+        var path = Path.Combine(repository.RemoteWorkingCopy, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "new upstream contents");
+        RunGit(repository.RemoteWorkingCopy, "add", "--", relativePath);
+        RunGit(repository.RemoteWorkingCopy, "commit", "-m", "Upstream addition");
+        RunGit(repository.RemoteWorkingCopy, "push");
+        return RunGit(repository.RemoteWorkingCopy, "rev-parse", "HEAD");
     }
 
     private static string RunGit(string workingDirectory, params string[] arguments)

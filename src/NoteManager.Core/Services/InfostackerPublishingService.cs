@@ -1,7 +1,9 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -11,7 +13,11 @@ namespace NoteManager.App.Services;
 
 public sealed class InfostackerPublishingException(
     string message,
-    Exception? innerException = null) : Exception(message, innerException);
+    Exception? innerException = null,
+    bool outcomeUnknown = false) : Exception(message, innerException)
+{
+    public bool OutcomeUnknown { get; } = outcomeUnknown;
+}
 
 public sealed record PublicationAttachment(
     string FileName,
@@ -38,6 +44,8 @@ public sealed partial class InfostackerPublishingService
     // The deadline covers the upload, headers, response body, and parsing rather than relying on HttpClient headers behavior.
     private static readonly TimeSpan DefaultPublishingTimeout = TimeSpan.FromMinutes(2);
     private static readonly Uri ProductionBaseUri = new("https://shr.infostacker.com/");
+    private const string UnknownOutcomeMessage =
+        "Infostacker may already have published this version. Check Infostacker before sharing it again.";
     private static readonly HttpClient SharedHttpClient = new()
     {
         Timeout = TimeSpan.FromMinutes(2)
@@ -46,6 +54,8 @@ public sealed partial class InfostackerPublishingService
     private readonly HttpClient _httpClient;
     private readonly Uri _baseUri;
     private readonly TimeSpan _publishingTimeout;
+    private readonly string? _attemptDirectory;
+    private readonly HashSet<string> _attempts = new(StringComparer.Ordinal);
 
     internal sealed record ReviewedAttachment(PublicationAttachment Attachment, string? ContentHash);
 
@@ -53,10 +63,20 @@ public sealed partial class InfostackerPublishingService
         HttpClient? httpClient = null,
         Uri? baseUri = null,
         TimeSpan? publishingTimeout = null)
+        : this(httpClient, baseUri, publishingTimeout, httpClient is null ? ProductionAttemptDirectory : null)
+    {
+    }
+
+    internal InfostackerPublishingService(
+        HttpClient? httpClient,
+        Uri? baseUri,
+        TimeSpan? publishingTimeout,
+        string? attemptDirectory)
     {
         _httpClient = httpClient ?? SharedHttpClient;
         _baseUri = EnsureTrailingSlash(baseUri ?? ProductionBaseUri);
         _publishingTimeout = publishingTimeout ?? DefaultPublishingTimeout;
+        _attemptDirectory = attemptDirectory;
         if (_publishingTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(
@@ -64,6 +84,10 @@ public sealed partial class InfostackerPublishingService
                 "The publishing timeout must be greater than zero.");
         }
     }
+
+    private static string ProductionAttemptDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "NoteManager", "publications", "pending");
 
     public async Task<string> PublishAsync(
         NoteItem note,
@@ -111,11 +135,17 @@ public sealed partial class InfostackerPublishingService
             cancellationToken,
             deadlineCancellation.Token);
         var operationToken = operationCancellation.Token;
+        var outcomeCanBeUnknown = false;
 
         try
         {
-            var source = MarkdownFileRevision.Decode(
-                await File.ReadAllBytesAsync(notePath, operationToken).ConfigureAwait(false)).Content;
+            string source;
+            await using (var input = VaultRegularFile.OpenRead(notePath, asynchronous: true))
+            using (var noteBytes = new MemoryStream())
+            {
+                await input.CopyToAsync(noteBytes, operationToken).ConfigureAwait(false);
+                source = MarkdownFileRevision.Decode(noteBytes.ToArray()).Content;
+            }
             if (reviewedMarkdown is not null && !string.Equals(source, reviewedMarkdown, StringComparison.Ordinal))
             {
                 throw new InfostackerPublishingException(
@@ -139,6 +169,7 @@ public sealed partial class InfostackerPublishingService
             form.Add(
                 new StringContent(publishedMarkdown, Encoding.UTF8),
                 "markdown");
+            var attemptParts = new List<string> { _baseUri.AbsoluteUri, publishedMarkdown };
 
             for (var index = 0; index < publication.Attachments.Count; index++)
             {
@@ -174,6 +205,8 @@ public sealed partial class InfostackerPublishingService
                         new MediaTypeHeaderValue("application/octet-stream");
                     form.Add(content, "files", attachment.FileName);
                     snapshot = null; // The multipart content owns the verified snapshot from here.
+                    attemptParts.Add(attachment.FileName);
+                    attemptParts.Add(hash);
                 }
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException)
@@ -209,10 +242,20 @@ public sealed partial class InfostackerPublishingService
                 new MediaTypeWithQualityHeaderValue("application/json"));
 
             operationToken.ThrowIfCancellationRequested();
+            var attemptKey = GetAttemptKey(attemptParts);
+            operationToken.ThrowIfCancellationRequested();
+            BeginAttempt(attemptKey);
+            outcomeCanBeUnknown = true;
             using var response = await _httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
                 operationToken).ConfigureAwait(false);
+            if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
+            {
+                EndAttempt(attemptKey);
+                outcomeCanBeUnknown = false;
+            }
+
             if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
             {
                 throw new InfostackerPublishingException(
@@ -247,7 +290,13 @@ public sealed partial class InfostackerPublishingService
             }
 
             var id = idElement.GetString()!;
-            return new Uri(_baseUri, $"sharing/{Uri.EscapeDataString(id)}").AbsoluteUri;
+            var publicUrl = new Uri(_baseUri, $"sharing/{Uri.EscapeDataString(id)}").AbsoluteUri;
+            EndAttempt(attemptKey);
+            return publicUrl;
+        }
+        catch (InfostackerPublishingException exception) when (outcomeCanBeUnknown)
+        {
+            throw UnknownOutcome(exception.Message, exception);
         }
         catch (InfostackerPublishingException)
         {
@@ -257,9 +306,12 @@ public sealed partial class InfostackerPublishingService
             !cancellationToken.IsCancellationRequested)
         {
             // A deadline or HttpClient timeout is a recoverable network failure, unlike an explicit user cancellation.
-            throw new InfostackerPublishingException(
-                "Publishing timed out before Infostacker returned a complete response.",
-                exception);
+            const string message = "Publishing timed out before Infostacker returned a complete response.";
+            throw outcomeCanBeUnknown ? UnknownOutcome(message, exception) : new InfostackerPublishingException(message, exception);
+        }
+        catch (OperationCanceledException exception) when (outcomeCanBeUnknown)
+        {
+            throw UnknownOutcome("Publishing was cancelled after the upload started.", exception);
         }
         catch (OperationCanceledException)
         {
@@ -270,11 +322,77 @@ public sealed partial class InfostackerPublishingService
             or UnauthorizedAccessException
             or HttpRequestException
             or JsonException
+            or UriFormatException
             or OverflowException)
         {
-            throw new InfostackerPublishingException(
-                "Failed to publish the note to Infostacker.",
-                exception);
+            const string message = "Failed to publish the note to Infostacker.";
+            throw outcomeCanBeUnknown ? UnknownOutcome(message, exception) : new InfostackerPublishingException(message, exception);
+        }
+    }
+
+    private static InfostackerPublishingException UnknownOutcome(string? detail = null, Exception? cause = null)
+        => new(detail is null ? UnknownOutcomeMessage : $"{detail} {UnknownOutcomeMessage}", cause, outcomeUnknown: true);
+
+    private static string GetAttemptKey(IEnumerable<string> parts)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> length = stackalloc byte[sizeof(int)];
+        foreach (var part in parts)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(length, part.Length);
+            hash.AppendData(length);
+            hash.AppendData(MemoryMarshal.AsBytes(part.AsSpan()));
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private void BeginAttempt(string key)
+    {
+        if (_attemptDirectory is null)
+        {
+            lock (_attempts)
+            {
+                if (!_attempts.Add(key))
+                {
+                    throw UnknownOutcome();
+                }
+            }
+
+            return;
+        }
+
+        Directory.CreateDirectory(_attemptDirectory);
+        var path = Path.Combine(_attemptDirectory, key);
+        try
+        {
+            using var marker = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+        }
+        catch (IOException exception) when (File.Exists(path))
+        {
+            throw UnknownOutcome(cause: exception);
+        }
+    }
+
+    private void EndAttempt(string key)
+    {
+        if (_attemptDirectory is null)
+        {
+            lock (_attempts)
+            {
+                _attempts.Remove(key);
+            }
+
+            return;
+        }
+
+        try
+        {
+            File.Delete(Path.Combine(_attemptDirectory, key));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // If cleanup fails, the pending marker conservatively continues to block a retry.
         }
     }
 
@@ -315,8 +433,7 @@ public sealed partial class InfostackerPublishingService
             throw new IOException($"Cannot read attachment '{Path.GetFileName(path)}' inside the current folder.");
         }
 
-        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            AttachmentBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        return VaultRegularFile.OpenRead(path, asynchronous: true);
     }
 
     private static async Task<(string Hash, long Length)> ReadAttachmentAsync(

@@ -93,7 +93,7 @@ public static partial class MarkdownTagEditorService
             var replacement = string.Empty;
             if (blockIndex == 0 && tags.Length > 0)
             {
-                replacement = FormatTagBlock(tags, newLine);
+                replacement = FormatTagBlock(tags, newLine, block.Indent, block.IsYaml);
                 if (markdown[block.End - 1] is '\r' or '\n')
                 {
                     replacement += newLine;
@@ -101,7 +101,7 @@ public static partial class MarkdownTagEditorService
             }
 
             builder.Remove(block.Start, block.End - block.Start);
-            builder.Insert(block.Start, replacement);
+            builder.Insert(block.Start, replacement + block.Comments);
         }
 
         return builder.ToString();
@@ -109,11 +109,17 @@ public static partial class MarkdownTagEditorService
 
     private static string FormatTagBlock(
         IEnumerable<string> tags,
-        string newLine)
-        => $"tags:{newLine}"
+        string newLine,
+        string indent = "",
+        bool isYaml = false)
+        => $"{indent}tags:{newLine}"
            + string.Join(
                newLine,
-               tags.Select(tag => $"  - {tag}"));
+               tags.Select(tag => $"{indent}  - {(isYaml && NeedsYamlQuotes(tag) ? $"\"{tag}\"" : tag)}"));
+
+    private static bool NeedsYamlQuotes(string tag)
+        => char.IsAsciiDigit(tag[0]) || tag[0] is '-' or '.'
+           || tag is "null" or "true" or "false" or "yes" or "no" or "y" or "n" or "on" or "off";
 
     private static string DetectNewLine(string markdown)
         => markdown.Contains("\r\n", StringComparison.Ordinal)

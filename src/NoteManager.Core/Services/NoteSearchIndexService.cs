@@ -216,7 +216,8 @@ public static class NoteSearchIndexService
                         info.Name,
                         info.LastWriteTimeUtc.Ticks,
                         info.Length);
-                    markdown = File.ReadAllText(path);
+                    using var reader = new StreamReader(VaultRegularFile.OpenRead(path));
+                    markdown = reader.ReadToEnd();
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {

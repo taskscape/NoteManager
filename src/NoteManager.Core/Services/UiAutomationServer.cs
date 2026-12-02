@@ -8,11 +8,13 @@ public sealed class UiAutomationServer : IDisposable
     private const string FolderCommandPrefix = "folder|";
     private const string ImportPdfCommandPrefix = "import-pdf|";
     private const string OpenShareCommand = "open-share";
+    private const string ShowPluginsCommand = "show-plugins";
 
     private readonly string _pipeName;
     private readonly Func<string, CancellationToken, Task> _changeFolder;
     private readonly Func<string, CancellationToken, Task>? _importPdf;
     private readonly Func<CancellationToken, Task>? _openShare;
+    private readonly Func<CancellationToken, Task>? _showPlugins;
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _listenerTask;
 
@@ -21,11 +23,22 @@ public sealed class UiAutomationServer : IDisposable
         Func<string, CancellationToken, Task> changeFolder,
         Func<string, CancellationToken, Task>? importPdf = null,
         Func<CancellationToken, Task>? openShare = null)
+        : this(pipeName, changeFolder, importPdf, openShare, showPlugins: null)
+    {
+    }
+
+    public UiAutomationServer(
+        string pipeName,
+        Func<string, CancellationToken, Task> changeFolder,
+        Func<string, CancellationToken, Task>? importPdf,
+        Func<CancellationToken, Task>? openShare,
+        Func<CancellationToken, Task>? showPlugins)
     {
         _pipeName = pipeName;
         _changeFolder = changeFolder;
         _importPdf = importPdf;
         _openShare = openShare;
+        _showPlugins = showPlugins;
     }
 
     public void Start()
@@ -116,6 +129,12 @@ public sealed class UiAutomationServer : IDisposable
                 await _openShare(cancellationToken);
             }
 
+            return;
+        }
+
+        if (command.Equals(ShowPluginsCommand, StringComparison.Ordinal) && _showPlugins is not null)
+        {
+            await _showPlugins(cancellationToken);
             return;
         }
 

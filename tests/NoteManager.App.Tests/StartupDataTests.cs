@@ -263,4 +263,24 @@ public sealed class StartupDataTests
             }
         }
     }
+
+    [Fact]
+    public void LastOpenedFolder_PreservesTrailingWhitespaceEvenWhenASiblingExists()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"NoteManager.FolderState.{Guid.NewGuid():N}"));
+        try
+        {
+            var sibling = Directory.CreateDirectory(Path.Combine(root.FullName, "vault"));
+            var intended = Directory.CreateDirectory(Path.Combine(root.FullName, "vault\u00a0"));
+            var state = new LastOpenedFolderService(Path.Combine(root.FullName, "state", "last-folder.txt"));
+            Assert.True(state.TrySave(intended.FullName));
+            Assert.Equal(intended.FullName, state.ReadExistingFolder());
+            Directory.Delete(sibling.FullName);
+            Assert.Equal(intended.FullName, state.ReadExistingFolder());
+        }
+        finally
+        {
+            Directory.Delete(root.FullName, recursive: true);
+        }
+    }
 }

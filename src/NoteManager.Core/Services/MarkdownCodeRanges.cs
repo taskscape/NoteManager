@@ -26,7 +26,7 @@ public static partial class MarkdownCodeRanges
         return ranges;
     }
 
-    internal static List<MarkdownCodeRange> FindBlocks(string markdown, out int? unclosedFenceStart)
+    internal static List<MarkdownCodeRange> FindBlocks(string markdown, out int? unclosedFenceStart, int startOffset = 0)
     {
         ArgumentNullException.ThrowIfNull(markdown);
         var blocks = new List<MarkdownCodeRange>();
@@ -37,7 +37,7 @@ public static partial class MarkdownCodeRanges
         var fenceQuoteDepth = 0;
         var previousQuoteDepth = 0;
         var canStartIndentedCode = true;
-        var position = 0;
+        var position = startOffset;
         while (position < markdown.Length)
         {
             var start = position;

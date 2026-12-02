@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -39,6 +40,7 @@ public partial class MainWindow : Window
     private bool _isCommittingTitleEdit;
     private bool _shutdownInProgress;
     private bool _shutdownCompleted;
+    private NoteItem? _editorNote;
     private MainViewModel.NoteOperationTarget? _titleEditTarget;
 
     public MainWindow()
@@ -52,6 +54,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = new MainViewModel(
             new InfostackerPublishingService(baseUri: options.InfostackerBaseUri));
+        ViewModel.PropertyChanged += ViewModel_OnPropertyChanged;
+        NotesList.SelectionChanged += NotesList_OnSelectionChanged;
         _pluginManager = new PluginManager(
             AppContext.BaseDirectory,
             SaveActiveNoteForPluginAsync,
@@ -75,6 +79,44 @@ public partial class MainWindow : Window
     }
 
     private MainViewModel ViewModel => (MainViewModel)DataContext!;
+
+    private void ViewModel_OnPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(MainViewModel.SelectedNote) || ViewModel.SelectedNote is not { } note)
+        {
+            return;
+        }
+
+        if (_editorNote is { } previous && !ReferenceEquals(previous, note)
+            && !string.Equals(previous.SourceFilePath, note.SourceFilePath, StringComparison.Ordinal)
+            && MarkdownEditor.IsUndoEnabled)
+        {
+            // A different note can have identical text, so Avalonia may keep the previous undo stack.
+            MarkdownEditor.IsUndoEnabled = false;
+            MarkdownEditor.IsUndoEnabled = true;
+        }
+
+        _editorNote = note;
+    }
+
+    private void NotesList_OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        // Wait until the binding has submitted the new row and the view model has accepted or rejected it.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_shutdownCompleted)
+            {
+                return;
+            }
+
+            var note = ViewModel.SelectedNote;
+            var visibleSelection = note is not null && ViewModel.NotesView.Contains(note) ? note : null;
+            if (!ReferenceEquals(NotesList.SelectedItem, visibleSelection))
+            {
+                NotesList.SetCurrentValue(ListBox.SelectedItemProperty, visibleSelection);
+            }
+        }, DispatcherPriority.Send);
+    }
 
     private void NoteScrollViewer_OnPointerWheelChanged(
         object? sender,
@@ -254,7 +296,7 @@ public partial class MainWindow : Window
                     _activityLog.TryWriteFolderRestoredFromPreviousSession(
                         ViewModel.CurrentFolderPath);
                 }
-                ViewModel.GitStatusText = "GIT synced";
+                ViewModel.GitStatusText = "GIT pending";
                 await _pluginManager.SetVaultAsync(ViewModel.CurrentFolderPath);
             }
         }
@@ -287,7 +329,8 @@ public partial class MainWindow : Window
     private async void ImportPdf_OnClick(object? sender, RoutedEventArgs e)
     {
         var note = ViewModel.SelectedNote;
-        if (note is null || !ViewModel.CanImportPdfIntoNote(note))
+        var target = ViewModel.CreateSelectedNoteOperationTarget();
+        if (note is null || target is null || !ViewModel.CanImportPdfIntoNote(note))
         {
             ViewModel.StatusText = "Select a Markdown note before importing a PDF";
             return;
@@ -300,9 +343,10 @@ public partial class MainWindow : Window
         if (paths.Length > 0)
         {
             await ViewModel.ImportPdfFilesAsync(
-                note,
+                target,
                 paths,
-                note.PlainTextContent.Equals(contentAtPickerOpen, StringComparison.Ordinal) ? caret : null);
+                caret,
+                contentAtPickerOpen);
         }
     }
 
@@ -486,15 +530,17 @@ public partial class MainWindow : Window
         var dialog = new AssignTagsDialog(context);
         if (await dialog.ShowDialog<bool>(this))
         {
-            // Use the target shown in the dialog so a background refresh cannot tag a new selection.
-            ViewModel.ApplyTagsToNote(target, dialog.SelectedTags);
+            ViewModel.ApplyTagsToNote(target, dialog.SelectedTags, context.SelectedTags);
         }
     }
 
     private async void Plugins_OnClick(object? sender, RoutedEventArgs e)
+        => await ShowPluginsDialogAsync();
+
+    private Task ShowPluginsDialogAsync()
     {
         var dialog = new PluginsDialog(_pluginManager, ViewModel.CurrentFolderPath);
-        await dialog.ShowDialog(this);
+        return dialog.ShowDialog(this);
     }
 
     private async void Delete_OnClick(object? sender, RoutedEventArgs e)
@@ -761,6 +807,14 @@ public partial class MainWindow : Window
                 () =>
                 {
                     _ = ShowShareDialogAsync();
+                    return Task.CompletedTask;
+                },
+                cancellationToken),
+            showPlugins: cancellationToken => RunOnUiThreadAsync(
+                () =>
+                {
+                    // The client drives the modal dialog after receiving the pipe response.
+                    _ = ShowPluginsDialogAsync();
                     return Task.CompletedTask;
                 },
                 cancellationToken));

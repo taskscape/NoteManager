@@ -450,10 +450,11 @@ and credentials must work without an interactive terminal prompt. NoteManager
 does not initialize repositories, configure remotes or credentials, change
 `safe.directory`, or resolve conflicts.
 
-Each non-overlapping cycle saves the active note, runs
-`git pull --rebase --autostash`, stages eligible changes, commits when required,
-and pushes the configured upstream. Pull or conflict failures stop the cycle
-before further mutations. A folder that is not a repository remains idle.
+Each non-overlapping cycle saves the active note and fetches the configured
+upstream. It checks for local file collisions before integrating the fetched
+commit, then stages eligible changes, commits when required, and pushes to the
+configured upstream. Pull or conflict failures stop the cycle before further
+mutations. A folder that is not a repository remains idle.
 
 New, untracked files or folders whose names begin with a dot are excluded at
 every depth, including `.note`, `.env`, `.obsidian`, and `.github`. If a dot-

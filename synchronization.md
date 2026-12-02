@@ -276,21 +276,21 @@ commit, push, reset, checkout, or resolve files.
 
 ### 2. Pull before committing local changes
 
-The repository can contain unstaged or staged changes. The recommended initial
-policy is:
-
-```text
-git pull --rebase --autostash
-```
-
-This downloads and integrates upstream commits, rebases any local commits which
-may remain after an earlier failed push, and temporarily protects tracked
-working-tree changes.
+The repository can contain unstaged or staged changes. Check for prohibited
+staged additions before starting integration, then fetch the configured upstream
+into a temporary ref and pin its commit. Compare paths that Git will write with
+local untracked paths, including ignored files and file/directory collisions.
+Include staged removals in the check because autostash temporarily restores
+those paths from the current commit.
+For a fast-forward, integrate with `git merge --ff-only --no-overwrite-ignore --autostash`.
+When histories diverge, check files that could reappear during replay and use
+`git rebase --autostash` against the pinned commit. Autostash temporarily
+protects tracked working-tree changes.
 
 Important limitations:
 
-- untracked files are not protected by autostash and can cause pull to fail if
-  an upstream commit introduces the same path;
+- a local untracked path that collides with an incoming change stops integration
+  and is reported to the user;
 - a rebase or autostash reapply can produce conflicts;
 - repository configuration and hooks can still reject the operation.
 
@@ -536,7 +536,7 @@ replace fixing the required application-directory log permissions.
   UI thread during Git work.
 - [ ] Implement preflight and an explicit state machine for pull, exclusion,
   stage, commit, and push.
-- [ ] Use `git pull --rebase --autostash` for the documented initial policy.
+- [ ] Pin the fetched upstream and check untracked paths before integrating it.
 - [ ] Detect and log pull/rebase/autostash conflicts.
 - [ ] Stop immediately after any failed prerequisite or command.
 - [ ] Stage all eligible additions, changes, renames, and deletions.

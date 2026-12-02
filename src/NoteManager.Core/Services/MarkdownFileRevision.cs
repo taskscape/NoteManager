@@ -15,7 +15,7 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
     private static readonly Encoding[] BomEncodings =
         [Utf32LittleEndian, Utf32BigEndian, Utf8Bom, Utf16LittleEndian, Utf16BigEndian];
 
-    public static MarkdownFileRevision Read(string path) => Decode(File.ReadAllBytes(path));
+    public static MarkdownFileRevision Read(string path) => Decode(ReadBytes(path));
 
     public static MarkdownFileRevision Decode(byte[] bytes)
     {
@@ -23,7 +23,21 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
         return new(content, encoding, SHA256.HashData(bytes));
     }
 
-    public static string ReadContent(string path) => DecodeContent(File.ReadAllBytes(path)).Content;
+    public static string ReadContent(string path) => DecodeContent(ReadBytes(path)).Content;
+
+    internal static byte[] ReadBytes(string path)
+    {
+        using var stream = VaultRegularFile.OpenRead(path);
+        var length = stream.Length;
+        if (length > Array.MaxLength)
+        {
+            throw new IOException("The Markdown file is too large to read.");
+        }
+
+        var bytes = GC.AllocateUninitializedArray<byte>((int)length);
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
 
     private static (string Content, Encoding Encoding) DecodeContent(byte[] bytes)
     {

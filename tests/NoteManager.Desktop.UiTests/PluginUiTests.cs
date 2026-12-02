@@ -205,19 +205,19 @@ internal sealed class PluginUiTests : UiTestBase
     }
 
     [Test]
-    public void PluginsDialog_ShowsConfiguredDisabledConverterAsInactive()
+    public async Task PluginsDialog_ShowsConfiguredDisabledConverterAsInactive()
     {
         var config = Directory.CreateDirectory(Path.Combine(Vault.RootPath, ".note", "plugins"));
         var converter = Directory.CreateDirectory(Path.Combine(config.FullName, "document-conversion"));
         File.WriteAllText(Path.Combine(config.FullName, "activated.json"), """{"EnabledPluginIds":["document-conversion"]}""");
         File.WriteAllText(Path.Combine(converter.FullName, "settings.json"), """{"Enabled":false}""");
 
-        var app = Launch();
-        var toggle = app.OpenPluginsDialog("Document Conversion");
+        var app = Launch(enableAutomation: true);
+        var toggle = await app.OpenPluginsDialogAsync("Document Conversion");
 
         Assert.That(toggle.IsChecked, Is.True);
-        Assert.That(app.WaitForDesktopByName("Disabled in its settings file"), Is.Not.Null);
-        app.WaitForDesktopByAutomationId("ClosePluginsButton").AsButton().Invoke();
+        Assert.That(app.WaitForPluginsByName("Disabled in its settings file"), Is.Not.Null);
+        app.WaitForPluginsByAutomationId("ClosePluginsButton").AsButton().Invoke();
     }
 
     [Test]
@@ -226,27 +226,27 @@ internal sealed class PluginUiTests : UiTestBase
         var config = Directory.CreateDirectory(Path.Combine(Vault.RootPath, ".note", "plugins"));
         File.WriteAllText(Path.Combine(config.FullName, "activated.json"), """{"EnabledPluginIds":["git-integration"]}""");
         var app = Launch(enableAutomation: true);
-        app.WaitForGitStatus("GIT synced");
+        app.WaitForGitStatus("GIT pending");
 
         var response = await app.ChangeFolderAsync(Path.Combine(Vault.WorkspacePath, "missing"));
 
         Assert.That(response, Is.EqualTo("OK"));
         app.WaitForStatusContaining("Could not open folder");
-        app.WaitForGitStatus("GIT synced");
+        app.WaitForGitStatus("GIT pending");
         app.WaitForDisplayedNoteItems(7);
     }
 
     [Test]
-    public void PluginsDialog_ListsGitIntegrationAndPersistsActivationInTheVault()
+    public async Task PluginsDialog_ListsGitIntegrationAndPersistsActivationInTheVault()
     {
-        var app = Launch();
+        var app = Launch(enableAutomation: true);
 
-        var toggle = app.OpenPluginsDialog("Git Integration");
+        var toggle = await app.OpenPluginsDialogAsync("Git Integration");
         Assert.That(
-            app.WaitForDesktopByName("Git Integration"),
+            app.WaitForPluginsByName("Git Integration"),
             Is.Not.Null);
         Assert.That(
-            app.WaitForDesktopByName("Document Conversion"),
+            app.WaitForPluginsByName("Document Conversion"),
             Is.Not.Null);
         Assert.That(toggle.IsChecked, Is.False);
         Assert.That(
@@ -256,7 +256,7 @@ internal sealed class PluginUiTests : UiTestBase
             "The Git status must be hidden while the plugin is inactive.");
 
         toggle.Toggle();
-        app.WaitForGitStatus("GIT synced");
+        app.WaitForGitStatus("GIT pending");
 
         var activationPath = Path.Combine(
             Vault.RootPath,
@@ -276,6 +276,6 @@ internal sealed class PluginUiTests : UiTestBase
                 "plugins",
                 "git-integration")),
             Is.True);
-        app.WaitForDesktopByAutomationId("ClosePluginsButton").AsButton().Invoke();
+        app.WaitForPluginsByAutomationId("ClosePluginsButton").AsButton().Invoke();
     }
 }

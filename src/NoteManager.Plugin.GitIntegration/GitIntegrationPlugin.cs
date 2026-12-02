@@ -40,7 +40,7 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin, INoteManagerPlugi
             var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 _cancellation.Token);
             _scheduler = RunSchedulerAsync(context, options, linkedCancellation);
-            GitSynchronizationIndicators.ReportSynced(context);
+            GitSynchronizationIndicators.ReportPending(context);
             context.ReportStatus(
                 $"Git synchronization scheduled every {options.IntervalMinutes:N0} minute(s).");
         }

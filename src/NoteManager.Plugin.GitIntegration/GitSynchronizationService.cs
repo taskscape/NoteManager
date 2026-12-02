@@ -10,10 +10,14 @@ public sealed record GitSynchronizationResult(
 
 internal static class GitSynchronizationIndicators
 {
+    public const string Pending = "GIT pending";
     public const string Synced = "GIT synced";
     public const string Error = "GIT error";
     public const string Pushing = "GIT pushing";
     public const string Pulling = "GIT pulling";
+
+    public static void ReportPending(PluginHostContext context)
+        => Report(context, Pending);
 
     public static void ReportSynced(PluginHostContext context)
         => Report(context, Synced);
@@ -83,28 +87,32 @@ public sealed class GitSynchronizationService(
             return new GitSynchronizationResult(false, false, message);
         }
 
-        GitSynchronizationIndicators.ReportPulling(context);
-        context.ReportStatus("Pulling remote Git changes…");
         var interruption = await CheckBranchAsync();
         if (interruption is not null)
         {
             return interruption;
         }
 
-        var pull = await RunLoggedAsync(
-            context.VaultPath,
-            ["pull", "--rebase", "--autostash"],
-            cancellationToken);
-        if (context.RefreshDocumentsAsync is not null && !cancellationToken.IsCancellationRequested)
+        var pullBaseResult = await GetBranchTipAsync();
+        if (!pullBaseResult.Succeeded)
         {
-            // A failed rebase can leave conflict markers and remote files in the working tree.
-            context.ReportStatus("Refreshing notes after Git pull…");
-            await context.RefreshDocumentsAsync(cancellationToken);
+            return await FailureAsync(context, "Git could not determine the pull base", pullBaseResult, cancellationToken);
         }
 
-        if (!pull.Succeeded)
+        var pullBase = ReadRevision(pullBaseResult);
+        // Check before integration so autostash cannot touch a prohibited pre-staged change.
+        var (_, prePullFailure) = await CheckStagedPathsAsync(pullBase);
+        if (prePullFailure is not null)
         {
-            return await FailureAsync(context, "Git pull failed", pull, cancellationToken);
+            return prePullFailure;
+        }
+
+        GitSynchronizationIndicators.ReportPulling(context);
+        context.ReportStatus("Pulling remote Git changes…");
+        var pullFailure = await PullSafelyAsync(pullBase);
+        if (pullFailure is not null)
+        {
+            return pullFailure;
         }
 
         var refreshedState = await _inspector.InspectAsync(context.VaultPath, cancellationToken);
@@ -126,34 +134,14 @@ public sealed class GitSynchronizationService(
         }
 
         context.ReportStatus("Staging local Git changes…");
-        var stagingBaseResult = await RunLoggedAsync(
-            context.VaultPath,
-            ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
-            cancellationToken);
+        var stagingBaseResult = await GetBranchTipAsync();
         if (!stagingBaseResult.Succeeded)
         {
             return await FailureAsync(context, "Git could not determine the staging base", stagingBaseResult,
                 cancellationToken);
         }
 
-        var stagingBase = stagingBaseResult.StandardOutput.TrimEnd('\r', '\n');
-        // The committed tree classifies pre-staged additions and deletions using the same baseline.
-        var trackedPathsResult = await RunLoggedAsync(
-            context.VaultPath,
-            ["ls-tree", "-r", "--name-only", "-z", stagingBase],
-            cancellationToken);
-        if (!trackedPathsResult.Succeeded)
-        {
-            return await FailureAsync(
-                context,
-                "Git could not inspect tracked paths",
-                trackedPathsResult,
-                cancellationToken);
-        }
-
-        var trackedPaths = new HashSet<string>(
-            SplitNullDelimited(trackedPathsResult.StandardOutput),
-            StringComparer.Ordinal);
+        var stagingBase = ReadRevision(stagingBaseResult);
         interruption = await CheckBranchAsync();
         if (interruption is not null)
         {
@@ -161,7 +149,7 @@ public sealed class GitSynchronizationService(
         }
 
         // Check the existing index before staging anything so a rejected user change stays intact.
-        var existingStagedPaths = await CheckStagedPathsAsync();
+        var existingStagedPaths = await CheckStagedPathsAsync(stagingBase);
         if (existingStagedPaths.Failure is not null)
         {
             return existingStagedPaths.Failure;
@@ -205,28 +193,13 @@ public sealed class GitSynchronizationService(
                 cancellationToken);
         }
 
-        var (stagedPaths, stagingFailure) = await CheckStagedPathsAsync();
+        var (stagedPaths, stagingFailure) = await CheckStagedPathsAsync(stagingBase);
         if (stagingFailure is not null)
         {
             return stagingFailure;
         }
 
-        var hasChanges = await RunLoggedAsync(
-            context.VaultPath,
-            ["diff", "--cached", "--quiet", stagingBase, "--"],
-            cancellationToken);
-        if (hasChanges.ExitCode is not (0 or 1)
-            || hasChanges.WasCancelled
-            || hasChanges.TimedOut)
-        {
-            return await FailureAsync(
-                context,
-                "Git could not inspect the staged index",
-                hasChanges,
-                cancellationToken);
-        }
-
-        if (hasChanges.ExitCode == 1)
+        if (stagedPaths.Count > 0)
         {
             context.ReportStatus($"Committing {stagedPaths.Count:N0} Git change(s)…");
             interruption = await CheckBranchAsync();
@@ -235,36 +208,40 @@ public sealed class GitSynchronizationService(
                 return interruption;
             }
 
-            var commitParentResult = await RunLoggedAsync(
-                context.VaultPath,
-                ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
-                cancellationToken);
+            var commitParentResult = await GetBranchTipAsync();
             if (!commitParentResult.Succeeded)
             {
                 return await FailureAsync(context, "Git could not verify the staging base", commitParentResult,
                     cancellationToken);
             }
 
-            if (commitParentResult.StandardOutput.TrimEnd('\r', '\n') != stagingBase)
+            if (ReadRevision(commitParentResult) != stagingBase)
             {
                 return await InterruptAsync("the current commit changed while local paths were being staged");
             }
 
-            var message = $"{commitMessagePrefix} {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}";
-            var commit = await RunLoggedAsync(
-                context.VaultPath,
-                ["commit", "-m", message],
-                cancellationToken);
-            if (!commit.Succeeded)
+            // Revalidate after reporting progress so an external staging change does not bypass the policy.
+            (stagedPaths, stagingFailure) = await CheckStagedPathsAsync(stagingBase);
+            if (stagingFailure is not null)
             {
-                return await FailureAsync(context, "Git commit failed", commit, cancellationToken);
+                return stagingFailure;
+            }
+
+            if (stagedPaths.Count > 0)
+            {
+                var message = $"{commitMessagePrefix} {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}";
+                var commit = await RunLoggedAsync(
+                    context.VaultPath,
+                    ["commit", "-m", message],
+                    cancellationToken);
+                if (!commit.Succeeded)
+                {
+                    return await FailureAsync(context, "Git commit failed", commit, cancellationToken);
+                }
             }
         }
 
-        var pushSource = await RunLoggedAsync(
-            context.VaultPath,
-            ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
-            cancellationToken);
+        var pushSource = await GetBranchTipAsync();
         if (!pushSource.Succeeded)
         {
             return await FailureAsync(context, "Git could not determine the commit to push", pushSource, cancellationToken);
@@ -279,7 +256,7 @@ public sealed class GitSynchronizationService(
         }
 
         // A checkout after verification must still be unable to redirect the source of the push.
-        var commitId = pushSource.StandardOutput.TrimEnd('\r', '\n');
+        var commitId = ReadRevision(pushSource);
         var push = await RunLoggedAsync(
             context.VaultPath,
             ["push", "--", state.UpstreamRemote, $"{commitId}:{state.UpstreamRef}"],
@@ -296,11 +273,156 @@ public sealed class GitSynchronizationService(
         await LogAndReportAsync(context, success, cancellationToken);
         return new GitSynchronizationResult(true, false, success, stagedPaths.Count);
 
-        async Task<(IReadOnlyList<string> Paths, GitSynchronizationResult? Failure)> CheckStagedPathsAsync()
+        Task<GitCommandResult> GetBranchTipAsync()
+            => RunLoggedAsync(context.VaultPath, ["rev-parse", "--verify", $"{branchRef}^{{commit}}"], cancellationToken);
+
+        async Task<GitSynchronizationResult?> PullSafelyAsync(string localRevision)
+        {
+            // An ordinary concurrent fetch can rewrite FETCH_HEAD and tracking refs. Own a unique ref for this pull.
+            var fetchedRef = $"refs/notemanager/fetch/{Guid.NewGuid():N}";
+            try
+            {
+                var fetch = await RunLoggedAsync(context.VaultPath,
+                    ["fetch", "--no-write-fetch-head", "--", state.UpstreamRemote, $"{state.UpstreamRef}:{fetchedRef}"],
+                    cancellationToken);
+                if (!fetch.Succeeded)
+                {
+                    return await FailureAsync(context, "Git fetch failed", fetch, cancellationToken);
+                }
+
+                var upstream = await RunLoggedAsync(context.VaultPath,
+                    ["rev-parse", "--verify", $"{fetchedRef}^{{commit}}"], cancellationToken);
+                if (!upstream.Succeeded)
+                {
+                    return await FailureAsync(context, "Git could not pin the fetched upstream", upstream, cancellationToken);
+                }
+
+                var upstreamRevision = ReadRevision(upstream);
+                var mergeBase = await RunLoggedAsync(context.VaultPath,
+                    ["merge-base", "--all", localRevision, upstreamRevision], cancellationToken);
+                if (!mergeBase.Succeeded)
+                {
+                    return await FailureAsync(context, "Git could not determine the shared history", mergeBase, cancellationToken);
+                }
+
+                var commonRevisions = mergeBase.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                var alreadyIntegrated = commonRevisions.Contains(upstreamRevision, StringComparer.Ordinal);
+                var fastForward = commonRevisions.Contains(localRevision, StringComparer.Ordinal);
+                context.ReportStatus("Integrating remote Git changes…");
+                var branchFailure = await CheckBranchAsync();
+                if (branchFailure is not null)
+                {
+                    return branchFailure;
+                }
+
+                var latest = await GetBranchTipAsync();
+                if (!latest.Succeeded)
+                {
+                    return await FailureAsync(context, "Git could not verify the pull base", latest, cancellationToken);
+                }
+
+                if (ReadRevision(latest) != localRevision)
+                {
+                    return await InterruptAsync("the current commit changed during fetch");
+                }
+
+                if (!alreadyIntegrated)
+                {
+                    var collisionFailure = await CheckIncomingPathsAsync(localRevision, upstreamRevision, fastForward);
+                    if (collisionFailure is not null)
+                    {
+                        return collisionFailure;
+                    }
+                }
+
+                IReadOnlyList<string> integration = alreadyIntegrated || fastForward
+                    ? ["merge", "--ff-only", "--no-overwrite-ignore", "--autostash", upstreamRevision]
+                    : ["rebase", "--autostash", upstreamRevision];
+                var pull = await RunLoggedAsync(context.VaultPath, integration, cancellationToken);
+                if (context.RefreshDocumentsAsync is not null && !cancellationToken.IsCancellationRequested)
+                {
+                    // A failed integration can leave conflict markers and remote files in the working tree.
+                    context.ReportStatus("Refreshing notes after Git pull…");
+                    await context.RefreshDocumentsAsync(cancellationToken);
+                }
+
+                return pull.Succeeded
+                    ? null
+                    : await FailureAsync(context, "Git pull failed", pull, cancellationToken);
+            }
+            finally
+            {
+                await RunLoggedAsync(context.VaultPath, ["update-ref", "-d", fetchedRef], CancellationToken.None);
+            }
+        }
+
+        async Task<GitSynchronizationResult?> CheckIncomingPathsAsync(
+            string localRevision, string upstreamRevision, bool fastForward)
+        {
+            var incoming = await RunLoggedAsync(context.VaultPath,
+                ["diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", localRevision, upstreamRevision, "--"],
+                cancellationToken);
+            if (!incoming.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not inspect incoming paths", incoming, cancellationToken);
+            }
+
+            var paths = SplitNullDelimited(incoming.StandardOutput).ToList();
+            // Autostash resets the index to HEAD before checkout. It can turn an untracked
+            // replacement for a staged removal back into a tracked change after it reapplies.
+            var stagedRemovals = await RunLoggedAsync(context.VaultPath,
+                ["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=D", "-z", localRevision, "--"],
+                cancellationToken);
+            if (!stagedRemovals.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not inspect staged removals", stagedRemovals, cancellationToken);
+            }
+
+            paths.AddRange(SplitNullDelimited(stagedRemovals.StandardOutput));
+            if (!fastForward)
+            {
+                // A rebase can temporarily materialize a path absent from both tips.
+                var replayed = await RunLoggedAsync(context.VaultPath,
+                    ["log", "--format=", "--name-only", "--no-renames", "--diff-filter=AMT", "-m", "-z",
+                        $"{upstreamRevision}..{localRevision}", "--"], cancellationToken);
+                if (!replayed.Succeeded)
+                {
+                    return await FailureAsync(context, "Git could not inspect paths in commits to rebase", replayed, cancellationToken);
+                }
+
+                paths.AddRange(SplitNullDelimited(replayed.StandardOutput));
+            }
+
+            var ignoreCase = await RunLoggedAsync(context.VaultPath,
+                ["config", "--type=bool", "--default=false", "--get", "core.ignoreCase"], cancellationToken);
+            if (!ignoreCase.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not determine work-tree path casing", ignoreCase, cancellationToken);
+            }
+
+            var comparison = ignoreCase.StandardOutput.Trim().Equals("true", StringComparison.Ordinal)
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal;
+
+            // Inspect the work tree last to reduce the time between the collision check and checkout.
+            var otherFiles = await RunLoggedAsync(context.VaultPath,
+                ["ls-files", "--others", "-z"], cancellationToken);
+            if (!otherFiles.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not inspect untracked work-tree paths", otherFiles, cancellationToken);
+            }
+
+            var collision = FindCollision(SplitNullDelimited(otherFiles.StandardOutput), paths, comparison);
+            return collision is null
+                ? null
+                : await InterruptAsync($"incoming changes would overwrite local untracked path '{collision}'");
+        }
+
+        async Task<(IReadOnlyList<string> Paths, GitSynchronizationResult? Failure)> CheckStagedPathsAsync(string baseline)
         {
             var result = await RunLoggedAsync(
                 context.VaultPath,
-                ["diff", "--cached", "--no-renames", "--name-only", "-z", stagingBase, "--"],
+                ["diff", "--cached", "--no-renames", "--name-status", "-z", baseline, "--"],
                 cancellationToken);
             if (!result.Succeeded)
             {
@@ -308,19 +430,46 @@ public sealed class GitSynchronizationService(
                     cancellationToken));
             }
 
-            var paths = SplitNullDelimited(result.StandardOutput);
-            var prohibitedPath = paths.FirstOrDefault(path =>
-                ContainsDotPrefixedSegment(path) && !trackedPaths.Contains(path));
-            if (prohibitedPath is null)
+            var fields = SplitNullDelimited(result.StandardOutput);
+            if (fields.Count % 2 != 0)
+            {
+                return ([], await InterruptAsync("Git returned an incomplete staged-path listing"));
+            }
+
+            var paths = new List<string>(fields.Count / 2);
+            var additions = new HashSet<string>(StringComparer.Ordinal);
+            for (var index = 0; index < fields.Count; index += 2)
+            {
+                var path = fields[index + 1];
+                paths.Add(path);
+                if (fields[index] == "A")
+                {
+                    additions.Add(path);
+                }
+            }
+
+            var dotPath = additions.FirstOrDefault(ContainsDotPrefixedSegment);
+            if (dotPath is not null)
+            {
+                return ([], await InterruptAsync($"untracked dot-prefixed path '{dotPath}' was staged"));
+            }
+
+            if (additions.Count == 0)
             {
                 return (paths, null);
             }
 
-            var message =
-                $"Git staging was stopped because untracked dot-prefixed path '{prohibitedPath}' was staged.";
-            GitSynchronizationIndicators.ReportError(context);
-            await LogAndReportAsync(context, message, cancellationToken);
-            return ([], new GitSynchronizationResult(false, false, message));
+            var ignored = await RunLoggedAsync(context.VaultPath,
+                ["ls-files", "--cached", "--ignored", "--exclude-standard", "-z"], cancellationToken);
+            if (!ignored.Succeeded)
+            {
+                return ([], await FailureAsync(context, "Git could not inspect ignored staged paths", ignored, cancellationToken));
+            }
+
+            var ignoredPath = SplitNullDelimited(ignored.StandardOutput).FirstOrDefault(additions.Contains);
+            return ignoredPath is null
+                ? (paths, null)
+                : ([], await InterruptAsync($"new ignored path '{ignoredPath}' was staged"));
         }
 
         async Task<GitSynchronizationResult?> CheckBranchAsync()
@@ -361,7 +510,7 @@ public sealed class GitSynchronizationService(
                 ? "timeout"
                 : result.WasCancelled
                     ? "cancelled"
-                    : $"exit {result.ExitCode}: {Bound(result.StandardError)}";
+                    : result.DescribeFailure();
         await log.TryWriteAsync(
             $"git {command} -> {detail} ({result.Duration.TotalMilliseconds:N0} ms)",
             CancellationToken.None);
@@ -374,12 +523,7 @@ public sealed class GitSynchronizationService(
         GitCommandResult result,
         CancellationToken cancellationToken)
     {
-        var detail = result.TimedOut
-            ? "command timed out"
-            : result.WasCancelled
-                ? "command was cancelled"
-                : Bound(result.StandardError);
-        var message = $"{operation}: {detail}";
+        var message = $"{operation}: {result.DescribeFailure()}";
         GitSynchronizationIndicators.ReportError(context);
         await LogAndReportAsync(context, message, CancellationToken.None);
         return new GitSynchronizationResult(false, false, message);
@@ -397,6 +541,30 @@ public sealed class GitSynchronizationService(
     private static IReadOnlyList<string> SplitNullDelimited(string value)
         => value.Split('\0', StringSplitOptions.RemoveEmptyEntries);
 
+    private static string ReadRevision(GitCommandResult result)
+        => result.StandardOutput.TrimEnd('\r', '\n');
+
+    private static string? FindCollision(
+        IReadOnlyList<string> localPaths,
+        IEnumerable<string> incomingPaths,
+        StringComparer comparer)
+    {
+        var incomingFiles = new HashSet<string>(incomingPaths, comparer);
+        var incomingParents = new HashSet<string>(incomingFiles.SelectMany(ParentPaths), comparer);
+        return localPaths.FirstOrDefault(path =>
+            incomingFiles.Contains(path)
+            || incomingParents.Contains(path)
+            || ParentPaths(path).Any(incomingFiles.Contains));
+    }
+
+    private static IEnumerable<string> ParentPaths(string path)
+    {
+        for (var index = path.LastIndexOf('/'); index > 0; index = path.LastIndexOf('/', index - 1))
+        {
+            yield return path[..index];
+        }
+    }
+
     private static bool ContainsDotPrefixedSegment(string path)
     {
         var segments = path.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
@@ -407,14 +575,4 @@ public sealed class GitSynchronizationService(
     private static string SanitizeArgument(string argument)
         => argument.Contains(' ') ? "<argument>" : argument;
 
-    private static string Bound(string value)
-    {
-        var normalized = value.Trim();
-        return normalized.Length switch
-        {
-            0 => "no diagnostic output",
-            > 1000 => normalized[..1000] + "…",
-            _ => normalized
-        };
-    }
 }

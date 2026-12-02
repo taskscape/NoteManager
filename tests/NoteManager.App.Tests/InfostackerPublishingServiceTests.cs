@@ -455,7 +455,11 @@ public sealed class InfostackerPublishingServiceTests
 
         Assert.Null(publicUrl);
         Assert.False(viewModel.IsPublishing);
-        Assert.Equal("Publishing cancelled.", viewModel.ShareStatusText);
+        Assert.Contains("cancelled after the upload started", viewModel.ShareStatusText);
+        Assert.Contains("may already have published", viewModel.ShareStatusText);
+        Assert.False(viewModel.CanSubmitPublication);
+        Assert.Null(await viewModel.PublishSelectedNoteAsync());
+        Assert.Equal(1, handler.RequestCount);
     }
 
     [Fact]
@@ -537,10 +541,51 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Equal(changeRevision ? null : "https://example.test/sharing/public-note", publicUrl);
         if (changeRevision)
         {
-            Assert.Equal("Publishing cancelled.", viewModel.ShareStatusText);
+            Assert.Contains("cancelled after the upload started", viewModel.ShareStatusText);
         }
 
         await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task PublishReviewedNoteAsync_ResponseLostAfterAcceptance_BlocksRetryAcrossReviewsAndRestarts()
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "# Reviewed");
+        var attemptDirectory = Path.Combine(vault.Path, "pending-attempts");
+        var handler = new SimulatedPublishingHandler(loseResponse: true);
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, attemptDirectory);
+        using var viewModel = new MainViewModel(service, new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await viewModel.CreatePublicationReviewAsync());
+
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.False(viewModel.CanSubmitPublication);
+        Assert.Contains("may already have published", viewModel.ShareStatusText);
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.Null(await viewModel.PublishSelectedNoteAsync());
+
+        var restarted = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, attemptDirectory);
+        var held = await Assert.ThrowsAsync<InfostackerPublishingException>(() => restarted.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.True(held.OutcomeUnknown);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task PublishAsync_DefinitiveRejection_AllowsAnotherAttempt()
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "# Reviewed");
+        var handler = new SimulatedPublishingHandler(loseResponse: false);
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, Path.Combine(vault.Path, "pending"));
+
+        var rejected = await Assert.ThrowsAsync<InfostackerPublishingException>(() => service.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.False(rejected.OutcomeUnknown);
+        Assert.Equal("https://example.test/sharing/retry", await service.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.Equal(2, handler.RequestCount);
     }
 
     [Fact]
@@ -728,6 +773,27 @@ public sealed class InfostackerPublishingServiceTests
             {
                 Content = new StringContent("{\"id\":\"public-note\"}", Encoding.UTF8, "application/json")
             };
+        }
+    }
+
+    private sealed class SimulatedPublishingHandler(bool loseResponse) : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await request.Content!.CopyToAsync(Stream.Null, cancellationToken);
+            if (++RequestCount == 1)
+            {
+                if (loseResponse)
+                {
+                    throw new HttpRequestException("Simulated lost response after publication.");
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.BadRequest);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"retry\"}") };
         }
     }
 

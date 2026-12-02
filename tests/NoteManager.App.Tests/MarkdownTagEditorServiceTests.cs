@@ -113,6 +113,78 @@ public sealed class MarkdownTagEditorServiceTests
     }
 
     [Fact]
+    public void RewriteTagBlocks_PreservesYamlScalarsNestedMappingsAndComments()
+    {
+        const string prefix =
+            "---\n"
+            + "description: |\n"
+            + "  tags:\n"
+            + "    - literal\n"
+            + "  Keep this text.\n"
+            + "summary: >-\n"
+            + "  tags:\n"
+            + "    - folded\n"
+            + "settings:\n"
+            + "  tags:\n"
+            + "    - nested\n";
+        const string comment = "  # Keep the note's tag documentation.\n";
+        const string suffix = "title: Test\n---\n\n# Body\n";
+        var source = prefix + "tags:\n  - active\n" + comment + "  - work\n" + suffix;
+
+        Assert.Equal(["active", "work"], MarkdownMetadataParser.ParseTags(source));
+        var rewritten = MarkdownTagEditorService.RewriteTagBlocks(source, ["reviewed"]);
+
+        Assert.Equal(prefix + "tags:\n  - reviewed\n" + comment + suffix, rewritten);
+        Assert.Equal(["reviewed"], MarkdownMetadataParser.ParseTags(rewritten));
+    }
+
+    [Fact]
+    public void RewriteTagBlocks_LeavesYamlWithoutRootTagsIntact()
+    {
+        const string source = "---\r\ndescription: |\r\n  tags:\r\n    - literal\r\n---\r\n\r\n# Body";
+
+        Assert.Empty(MarkdownMetadataParser.ParseTags(source));
+        Assert.Equal(source, MarkdownTagEditorService.RewriteTagBlocks(source, []));
+        Assert.Equal(source + "\r\n\r\ntags:\r\n  - real", MarkdownTagEditorService.RewriteTagBlocks(source, ["real"]));
+    }
+
+    [Theory]
+    [InlineData("description: &example \"Some\n  tags:\n  - example\n  end\"\n")]
+    [InlineData("description: 'Some\ntags:\n- example\nend'\n")]
+    [InlineData("description: {\n  tags:\n    example\n  }\n")]
+    public void RewriteTagBlocks_OnlyEditsRootPropertiesAroundMultilineYaml(string unrelatedYaml)
+    {
+        var prefix = "---\n" + unrelatedYaml;
+        const string suffix = "---\n\n# Body\n";
+        var source = prefix + "tags:\n  - active\n" + suffix;
+
+        Assert.Equal(["active"], MarkdownMetadataParser.ParseTags(source));
+        Assert.Equal(prefix + "tags:\n  - reviewed\n" + suffix,
+            MarkdownTagEditorService.RewriteTagBlocks(source, ["reviewed"]));
+    }
+
+    [Fact]
+    public void RewriteTagBlocks_DecodesYamlStringsAndKeepsScalarLikeTagsQuoted()
+    {
+        const string source = "---\ntags:\n  - \"foo\\u0062ar\" # Keep this comment\n  - \"false\"\n---";
+
+        Assert.Equal(["foobar", "false"], MarkdownMetadataParser.ParseTags(source));
+        Assert.Equal("---\ntags:\n  - foobar\n  - \"false\"\n  # Keep this comment\n---",
+            MarkdownTagEditorService.RewriteTagBlocks(source, ["foobar", "false"]));
+    }
+
+    [Theory]
+    [InlineData("description: &example \"Some\ntags:\n- example\nend\"\n")]
+    [InlineData("description: {\ntags:\nexample\n}\n")]
+    public void RewriteTagBlocks_LeavesUnparseableFrontMatterUntouched(string yaml)
+    {
+        var source = "---\n" + yaml + "tags:\n  - active\n---";
+        Assert.Empty(MarkdownMetadataParser.ParseTags(source));
+        Assert.Equal(source + "\n\ntags:\n  - reviewed",
+            MarkdownTagEditorService.RewriteTagBlocks(source, ["reviewed"]));
+    }
+
+    [Fact]
     public void ParseTagInput_AcceptsMultipleNamesAndRejectsSpecialCharacters()
     {
         var result = MarkdownTagEditorService.ParseTagInput(

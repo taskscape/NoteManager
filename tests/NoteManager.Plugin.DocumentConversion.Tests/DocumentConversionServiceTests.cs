@@ -10,6 +10,44 @@ namespace NoteManager.Plugin.DocumentConversion.Tests;
 public sealed class DocumentConversionServiceTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConvertPendingAsync_EmptyScanHonorsCancellation(bool cancelBeforeStart)
+    {
+        using var folder = new TemporaryFolder();
+        File.WriteAllText(Path.Combine(folder.Path, "existing.md"), "# Existing note");
+        using var cancellation = new CancellationTokenSource();
+        if (cancelBeforeStart)
+        {
+            cancellation.Cancel();
+        }
+
+        var statuses = new List<string>();
+        var context = CreateContext(folder.Path, status =>
+        {
+            statuses.Add(status);
+            if (status.StartsWith("Checking for documents", StringComparison.Ordinal))
+            {
+                cancellation.Cancel();
+            }
+        });
+        var runner = new StubRunner((_, _) => throw new InvalidOperationException("Nothing should be converted."));
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ConvertPendingAsync(context, cancellation.Token));
+
+        Assert.DoesNotContain(statuses, status => status.StartsWith("Document conversion complete", StringComparison.Ordinal));
+        if (cancelBeforeStart)
+        {
+            Assert.Empty(statuses);
+            Assert.False(Directory.Exists(context.ConfigurationDirectory));
+        }
+
+        // The lock is also released if a scan is cancelled during discovery.
+        Assert.True((await service.ConvertPendingAsync(context with { ReportStatus = _ => { } })).Succeeded);
+    }
+
+    [Theory]
     [InlineData("EFBBBFFF")]
     [InlineData("FFFE00D8")]
     [InlineData("FFFE000000001100")]
@@ -76,7 +114,7 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Fact]
-    public void FindPendingDocuments_PreservesCaseDistinctInputsAndConversionMarkers()
+    public async Task FindPendingDocuments_PreservesCaseDistinctInputsAndConversionMarkers()
     {
         using var folder = new TemporaryFolder();
         var nested = Directory.CreateDirectory(Path.Combine(folder.Path, "nested")).FullName;
@@ -105,16 +143,16 @@ public sealed class DocumentConversionServiceTests
         var lower = Path.Combine(nested, "report.txt");
         File.WriteAllText(upper, "upper");
         File.WriteAllText(lower, "lower");
-        Assert.Equal(2, DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true).Count);
+        Assert.Equal(2, (await DocumentConversionService.FindPendingDocumentsAsync(folder.Path, recursive: true)).Count);
         var marker = Path.Combine(folder.Path, "Renamed.md");
         File.WriteAllText(marker, "<!-- notemanager-conversion-source: NESTED/report.txt -->");
         if (!File.Exists(Path.Combine(folder.Path, "NESTED", "report.txt")))
         {
-            Assert.Equal(2, DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true).Count);
+            Assert.Equal(2, (await DocumentConversionService.FindPendingDocumentsAsync(folder.Path, recursive: true)).Count);
             File.WriteAllText(marker, "<!-- notemanager-conversion-source: nested/report.txt -->");
         }
 
-        var pending = Assert.Single(DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true));
+        var pending = Assert.Single(await DocumentConversionService.FindPendingDocumentsAsync(folder.Path, recursive: true));
 
         Assert.Equal(upper, pending.InputPath);
         Assert.Equal(Path.ChangeExtension(upper, ".md"), pending.OutputPath);
@@ -240,7 +278,8 @@ public sealed class DocumentConversionServiceTests
         });
         var runner = new StubRunner((input, output) =>
         {
-            Assert.Equal(unaffected, input);
+            Assert.Equal(Path.GetFileName(unaffected), Path.GetFileName(input));
+            Assert.Equal("Other PDF fixture", File.ReadAllText(input));
             File.WriteAllText(output, "converted content");
             return SuccessResult();
         });
@@ -481,8 +520,42 @@ public sealed class DocumentConversionServiceTests
         Assert.StartsWith(updatedContents, File.ReadAllText(destination), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(".pdf")]
+    [InlineData(".docx")]
+    public async Task ConvertPendingAsync_UsesStableSnapshotWhenLiveSourceChangesAndReverts(string extension)
+    {
+        using var folder = new TemporaryFolder();
+        var source = Path.Combine(folder.Path, "source" + extension);
+        const string originalContents = "original revision";
+        File.WriteAllText(source, originalContents);
+        var runner = new StubRunner((inputPath, stagedOutputPath) =>
+        {
+            File.WriteAllText(source, "transient revision");
+            try
+            {
+                File.WriteAllText(stagedOutputPath, File.ReadAllText(inputPath));
+            }
+            finally
+            {
+                File.WriteAllText(source, originalContents);
+            }
+
+            return SuccessResult();
+        });
+        var context = CreateContext(folder.Path);
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+
+        var result = await service.ConvertPendingAsync(context);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(1, result.Converted);
+        Assert.StartsWith(originalContents, File.ReadAllText(Path.ChangeExtension(source, ".md")));
+        Assert.Empty(Directory.EnumerateDirectories(folder.Path, ".notemanager-doc2md-*"));
+    }
+
     [Fact]
-    public void FindPendingDocuments_OrdersNewestFirstAndPrefersModernSource()
+    public async Task FindPendingDocuments_OrdersNewestFirstAndPrefersModernSource()
     {
         using var folder = new TemporaryFolder();
         var oldText = Path.Combine(folder.Path, "old.txt");
@@ -495,7 +568,7 @@ public sealed class DocumentConversionServiceTests
         File.SetLastWriteTimeUtc(sharedLegacy, DateTime.UtcNow);
         File.SetLastWriteTimeUtc(sharedModern, DateTime.UtcNow.AddMinutes(-1));
 
-        var pending = DocumentConversionService.FindPendingDocuments(
+        var pending = await DocumentConversionService.FindPendingDocumentsAsync(
             folder.Path,
             recursive: true);
 
@@ -505,7 +578,7 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Fact]
-    public void FindPendingDocuments_ExcludesTildePrefixedWordTemporaryFiles()
+    public async Task FindPendingDocuments_ExcludesTildePrefixedWordTemporaryFiles()
     {
         using var folder = new TemporaryFolder();
         var temporaryWordFile = Path.Combine(folder.Path, "~$meeting.docx");
@@ -514,7 +587,7 @@ public sealed class DocumentConversionServiceTests
         File.WriteAllText(document, "meeting notes");
 
         // The scan must pass only a real document to the converter, never Word's transient owner file.
-        var pending = DocumentConversionService.FindPendingDocuments(
+        var pending = await DocumentConversionService.FindPendingDocumentsAsync(
             folder.Path,
             recursive: true);
 
@@ -567,6 +640,50 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Theory]
+    [InlineData("report.pdf", "```markdown\n", true)]
+    [InlineData("report.docx", "~~~text\n", false)]
+    public async Task ConvertPendingAsync_TrailingUnclosedFenceRetainsSourceReferenceAfterRename(
+        string sourceName,
+        string fence,
+        bool hasPdfEmbed)
+    {
+        using var folder = new TemporaryFolder();
+        var source = Path.Combine(folder.Path, sourceName);
+        var output = Path.ChangeExtension(source, ".md");
+        var renamed = Path.Combine(folder.Path, "renamed.md");
+        var extractedFence = fence + "original code example";
+        File.WriteAllText(source, "document");
+        var conversions = 0;
+        var runner = new StubRunner((_, stagedOutput) =>
+        {
+            conversions++;
+            File.WriteAllText(stagedOutput, "# Extracted\n\n" + extractedFence, Encoding.Unicode);
+            return SuccessResult();
+        });
+        var context = CreateContext(folder.Path);
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+
+        var result = await service.ConvertPendingAsync(context);
+        var converted = File.ReadAllText(output);
+        File.Move(output, renamed);
+        var rescan = await service.ConvertPendingAsync(context);
+
+        Assert.Equal(1, result.Converted);
+        Assert.StartsWith("# Extracted\n\n", converted);
+        Assert.EndsWith(extractedFence, converted);
+        Assert.Equal(sourceName, Assert.Single(MarkdownMetadataParser.ParseDocumentConversionSourceReferences(converted)));
+        Assert.Equal(new byte[] { 0xFF, 0xFE }, File.ReadAllBytes(renamed)[..2]);
+        if (hasPdfEmbed)
+        {
+            Assert.Contains("![[report.pdf]]", converted[..converted.IndexOf(fence, StringComparison.Ordinal)]);
+        }
+
+        Assert.Equal(0, rescan.Total);
+        Assert.Equal(1, conversions);
+        Assert.False(File.Exists(output));
+    }
+
+    [Theory]
     [InlineData(".rtf", ".docx", false)]
     [InlineData(".xls", ".xlsx", true)]
     [InlineData(".pptm", ".pptx", false)]
@@ -581,8 +698,9 @@ public sealed class DocumentConversionServiceTests
         var context = CreateContext(folder.Path);
         var runner = new StubRunner((inputPath, outputPath) =>
         {
-            Assert.Equal(source, inputPath);
-            File.WriteAllText(modern, "modernized sibling");
+            Assert.NotEqual(source, inputPath);
+            Assert.Equal("legacy source", File.ReadAllText(inputPath));
+            File.WriteAllText(Path.ChangeExtension(inputPath, modernExtension), "modernized sibling");
             File.WriteAllText(outputPath, "converted Markdown");
             return SuccessResult();
         });
@@ -591,14 +709,53 @@ public sealed class DocumentConversionServiceTests
 
         var result = await service.ConvertPendingAsync(context);
         Assert.True(result.Succeeded);
+        Assert.Equal("modernized sibling", File.ReadAllText(modern));
         File.Move(output, Path.Combine(folder.Path, "renamed.md"));
         if (removeLegacySource)
         {
             File.Delete(source);
         }
 
-        Assert.Empty(DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true));
+        Assert.Empty(await DocumentConversionService.FindPendingDocumentsAsync(folder.Path, recursive: true));
         Assert.False(File.Exists(output));
+    }
+
+    [Fact]
+    public async Task ConvertPendingAsync_UsesConcurrentModernSiblingOnNextScanWithoutOverwritingIt()
+    {
+        using var folder = new TemporaryFolder();
+        var legacySource = Path.Combine(folder.Path, "report.rtf");
+        var modernSource = Path.ChangeExtension(legacySource, ".docx");
+        var output = Path.ChangeExtension(legacySource, ".md");
+        File.WriteAllText(legacySource, "legacy document");
+        var runner = new StubRunner((input, stagedOutput) =>
+        {
+            if (Path.GetExtension(input) == ".rtf")
+            {
+                File.WriteAllText(Path.ChangeExtension(input, ".docx"), "generated sibling");
+                File.WriteAllText(modernSource, "concurrent sibling");
+                File.WriteAllText(stagedOutput, "generated conversion");
+            }
+            else
+            {
+                File.WriteAllText(stagedOutput, File.ReadAllText(input));
+            }
+
+            return SuccessResult();
+        });
+        var context = CreateContext(folder.Path);
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+
+        var firstScan = await service.ConvertPendingAsync(context);
+
+        Assert.Equal(1, firstScan.Failures);
+        Assert.Equal("concurrent sibling", File.ReadAllText(modernSource));
+        Assert.False(File.Exists(output));
+
+        var secondScan = await service.ConvertPendingAsync(context);
+
+        Assert.Equal(1, secondScan.Converted);
+        Assert.StartsWith("concurrent sibling", File.ReadAllText(output));
     }
 
     [Theory]
@@ -606,7 +763,7 @@ public sealed class DocumentConversionServiceTests
     [InlineData("~~~markdown\n", "\n~~~")]
     [InlineData("    ", "")]
     [InlineData("\u0060", "\u0060")]
-    public void FindPendingDocuments_IgnoresSourceMarkersInCodeExamples(string before, string after)
+    public async Task FindPendingDocuments_IgnoresSourceMarkersInCodeExamples(string before, string after)
     {
         using var folder = new TemporaryFolder();
         var exampleSource = Path.Combine(folder.Path, "example.txt");
@@ -617,7 +774,7 @@ public sealed class DocumentConversionServiceTests
             Path.Combine(folder.Path, "example-notes.md"),
             before + "<!-- notemanager-conversion-source: example.txt -->" + after);
 
-        var pending = DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true);
+        var pending = await DocumentConversionService.FindPendingDocumentsAsync(folder.Path, recursive: true);
 
         Assert.Equal(exampleSource, Assert.Single(pending).InputPath);
     }
@@ -678,16 +835,26 @@ public sealed class DocumentConversionServiceTests
         Assert.Equal(sourceText, StrictUtf8Text(capturedInput[3..]));
     }
 
-    [Fact]
-    public async Task ConvertPendingAsync_SkipsPasswordProtectedPdfAndPreservesDiagnostics()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConvertPendingAsync_SkipsPasswordProtectedPdfAndPreservesDiagnostics(bool existingDiagnostic)
     {
         using var folder = new TemporaryFolder();
         var sourcePath = Path.Combine(folder.Path, "protected.pdf");
         var diagnosticPath = sourcePath + ".ex";
         File.WriteAllText(sourcePath, "encrypted PDF");
-        File.WriteAllText(diagnosticPath, "DOC2MD encrypted PDF diagnostic");
+        if (existingDiagnostic)
+        {
+            File.WriteAllText(diagnosticPath, "existing diagnostic");
+        }
+
         var statuses = new List<string>();
-        var runner = new StubRunner((_, _) => PasswordProtectedPdfResult());
+        var runner = new StubRunner((input, _) =>
+        {
+            File.WriteAllText(input + ".ex", "DOC2MD encrypted PDF diagnostic");
+            return PasswordProtectedPdfResult();
+        });
         var context = CreateContext(folder.Path, statuses.Add);
 
         var result = await new DocumentConversionService(
@@ -699,7 +866,8 @@ public sealed class DocumentConversionServiceTests
         Assert.True(result.Succeeded);
         Assert.Equal(0, result.Failures);
         Assert.Equal(1, result.ExistingOrSkipped);
-        Assert.True(File.Exists(diagnosticPath));
+        Assert.Equal(existingDiagnostic ? "existing diagnostic" : "DOC2MD encrypted PDF diagnostic",
+            File.ReadAllText(diagnosticPath));
         Assert.DoesNotContain(statuses, status => status.Contains(
             "failure(s)",
             StringComparison.OrdinalIgnoreCase));

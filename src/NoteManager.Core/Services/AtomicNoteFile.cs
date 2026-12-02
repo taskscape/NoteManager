@@ -75,7 +75,7 @@ internal static class AtomicNoteFile
         }
         catch (IOException) when (File.Exists(path))
         {
-            throw CreateRevisionConflict(File.ReadAllBytes(path));
+            throw CreateRevisionConflict(MarkdownFileRevision.ReadBytes(path));
         }
         finally
         {
@@ -184,13 +184,13 @@ internal static class AtomicNoteFile
     }
 
     private static FileStream OpenForRevisionRead(string path)
-        => new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        => VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
 
     private static byte[] ReadRecoveryFile(string path)
     {
         try
         {
-            return File.ReadAllBytes(path);
+            return MarkdownFileRevision.ReadBytes(path);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -201,7 +201,7 @@ internal static class AtomicNoteFile
     private static string GetDisplacedPath(string path, string stagedPath)
         => OperatingSystem.IsWindows() ? CreateSiblingPath(path) : stagedPath;
 
-    private static void MoveWithoutReplacement(string source, string destination)
+    public static void MoveWithoutReplacement(string source, string destination)
     {
         if (OperatingSystem.IsWindows())
         {

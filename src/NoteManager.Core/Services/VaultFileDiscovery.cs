@@ -9,7 +9,8 @@ internal static class VaultFileDiscovery
     public static IEnumerable<string> EnumerateFiles(
         string folderPath,
         string pattern,
-        EnumerationOptions options)
+        EnumerationOptions options,
+        CancellationToken cancellationToken = default)
     {
         var ignoreCase = options.MatchCasing switch
         {
@@ -24,11 +25,18 @@ internal static class VaultFileDiscovery
             (ref FileSystemEntry entry) => entry.ToSpecifiedFullPath(),
             options)
         {
-            ShouldRecursePredicate = (ref FileSystemEntry entry) => !IsConversionStage(entry.FileName),
-            ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory
-                && (useWin32Pattern
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return !IsConversionStage(entry.FileName);
+            },
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return !entry.IsDirectory && (useWin32Pattern
                     ? FileSystemName.MatchesWin32Expression(expression, entry.FileName, ignoreCase)
-                    : FileSystemName.MatchesSimpleExpression(expression, entry.FileName, ignoreCase))
+                    : FileSystemName.MatchesSimpleExpression(expression, entry.FileName, ignoreCase));
+            }
         };
     }
 

@@ -21,10 +21,16 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
             repositoryPath,
             ["rev-parse", "--is-inside-work-tree"],
             cancellationToken);
-        if (!inside.Succeeded
-            || !inside.StandardOutput.Trim().Equals(
-                "true",
-                StringComparison.OrdinalIgnoreCase))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!inside.Succeeded)
+        {
+            return inside.ExitCode == 128 && !inside.TimedOut && !inside.WasCancelled
+                   && inside.StandardError.StartsWith("fatal: not a git repository", StringComparison.Ordinal)
+                ? new GitRepositoryState(false, "The selected folder is not a Git work tree.")
+                : new GitRepositoryState(false, $"Git could not inspect the selected folder: {inside.DescribeFailure()}");
+        }
+
+        if (!inside.StandardOutput.Trim().Equals("true", StringComparison.OrdinalIgnoreCase))
         {
             return new GitRepositoryState(false, "The selected folder is not a Git work tree.");
         }
@@ -133,13 +139,14 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
             repositoryPath,
             ["diff", "--name-only", "--diff-filter=U", "-z"],
             cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!conflicts.Succeeded || conflicts.StandardOutput.Length > 0)
         {
             return new GitRepositoryState(
                 false,
                 conflicts.StandardOutput.Length > 0
                     ? "The repository contains unresolved conflicts."
-                    : "Git could not inspect the repository conflict state.");
+                    : $"Git could not inspect the repository conflict state: {conflicts.DescribeFailure()}");
         }
 
         foreach (var key in new[] { "user.name", "user.email" })
@@ -148,11 +155,14 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
                 repositoryPath,
                 ["config", "--get", key],
                 cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!identity.Succeeded || string.IsNullOrWhiteSpace(identity.StandardOutput))
             {
                 return new GitRepositoryState(
                     false,
-                    $"Git {key} is not configured for this repository.");
+                    identity.Succeeded || IsAbsentResult(identity)
+                        ? $"Git {key} is not configured for this repository."
+                        : $"Git could not read {key}: {identity.DescribeFailure()}");
             }
         }
 
@@ -185,12 +195,19 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
             repositoryPath,
             arguments,
             cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         return (
             result,
             result.Succeeded
                 ? new GitRepositoryState(true, string.Empty)
-                : new GitRepositoryState(false, failureMessage));
+                : new GitRepositoryState(false, IsAbsentResult(result)
+                    ? failureMessage
+                    : $"{failureMessage} {result.DescribeFailure()}"));
     }
+
+    private static bool IsAbsentResult(GitCommandResult result)
+        => !result.TimedOut && !result.WasCancelled && result.ExitCode == 1
+           && string.IsNullOrWhiteSpace(result.StandardError);
 
     private static string NormalizePath(string path)
         => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));

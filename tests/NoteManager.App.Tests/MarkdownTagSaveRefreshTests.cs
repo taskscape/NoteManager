@@ -8,6 +8,39 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Database")]
 public sealed class MarkdownTagSaveRefreshTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AssignTags_AfterVaultRefreshChecksTheTagsReviewedInTheDialog(bool tagsChanged)
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("Plan.md", "Original body\n\ntags:\n  - original\n");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var target = viewModel.CreateSelectedNoteOperationTarget()!;
+        var context = viewModel.CreateTagAssignmentContext()!;
+        Assert.Equal(["original"], context.SelectedTags);
+
+        var external = "Updated body\n\ntags:\n  - original\n" + (tagsChanged ? "  - external\n" : string.Empty);
+        File.WriteAllText(path, external);
+        await viewModel.RefreshMarkdownFolderAsync();
+        await WaitForIndexAsync(viewModel);
+
+        Assert.Equal(!tagsChanged, viewModel.ApplyTagsToNote(target, ["original", "local"], context.SelectedTags));
+        if (tagsChanged)
+        {
+            Assert.Equal(external, File.ReadAllText(path));
+            Assert.Contains("Open Tags again", viewModel.StatusText);
+            Assert.False(viewModel.SelectedNote!.IsDirty);
+        }
+        else
+        {
+            await WaitForIndexAsync(viewModel);
+            Assert.Equal(external + "  - local\n", File.ReadAllText(path));
+        }
+    }
+
     [Fact]
     public async Task AcceptingUnchangedTagsAfterLazyLoad_UsesTheReadRevisionAndPreservesTheBytes()
     {

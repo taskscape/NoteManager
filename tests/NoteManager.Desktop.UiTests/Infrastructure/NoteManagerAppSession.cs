@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
@@ -11,6 +13,8 @@ namespace NoteManager.Desktop.UiTests.Infrastructure;
 
 internal sealed class NoteManagerAppSession : IDisposable
 {
+    private const string PluginsDialogTitle = "Plugins";
+
     private readonly UIA3Automation _automation;
     private readonly Application _application;
     private readonly string? _automationPipeName;
@@ -51,6 +55,8 @@ internal sealed class NoteManagerAppSession : IDisposable
         var automation = new UIA3Automation();
         try
         {
+            // Let the polling deadline govern the test even when an individual provider stops responding.
+            automation.TransactionTimeout = TimeSpan.FromSeconds(5);
             application.WaitWhileMainHandleIsMissing(TimeSpan.FromSeconds(15));
             var mainWindow = application.GetMainWindow(
                 automation,
@@ -93,28 +99,17 @@ internal sealed class NoteManagerAppSession : IDisposable
             $"window '{title}'",
             timeout);
 
-    public CheckBox OpenPluginsDialog(string pluginName)
+    public async Task<CheckBox> OpenPluginsDialogAsync(string pluginName)
     {
-        var tools = UiWait.UntilNotNull(
-            () => MainWindow
-                .FindFirstDescendant(conditionFactory =>
-                    conditionFactory.ByName("Tools"))
-                ?.AsMenuItem(),
-            "Tools menu");
-        tools.Click();
-        var plugins = UiWait.UntilNotNull(
-            () => _automation
-                .GetDesktop()
-                .FindFirstDescendant(conditionFactory =>
-                    conditionFactory
-                        .ByControlType(ControlType.MenuItem)
-                        .And(conditionFactory.ByName("Plugins…")))
-                ?.AsMenuItem(),
-            "Plugins menu item");
-        plugins.Click();
+        var response = await SendAutomationCommandAsync("show-plugins");
+        if (!string.Equals(response, "OK", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Could not open the Plugins dialog: {response}");
+        }
+
+        var dialog = WaitForWindow(PluginsDialogTitle);
         return UiWait.UntilNotNull(
-            () => _automation
-                .GetDesktop()
+            () => dialog
                 .FindFirstDescendant(conditionFactory =>
                     conditionFactory
                         .ByAutomationId("PluginActivationToggle")
@@ -123,26 +118,24 @@ internal sealed class NoteManagerAppSession : IDisposable
             $"plugin activation toggle '{pluginName}'");
     }
 
-    public AutomationElement WaitForDesktopByAutomationId(
+    public AutomationElement WaitForPluginsByAutomationId(
         string automationId,
         TimeSpan? timeout = null)
         => UiWait.UntilNotNull(
-            () => _automation
-                .GetDesktop()
-                .FindFirstDescendant(conditionFactory =>
+            () => FindTopLevelWindow(PluginsDialogTitle)
+                ?.FindFirstDescendant(conditionFactory =>
                     conditionFactory.ByAutomationId(automationId)),
-            $"desktop automation id '{automationId}'",
+            $"Plugins dialog automation id '{automationId}'",
             timeout);
 
-    public AutomationElement WaitForDesktopByName(
+    public AutomationElement WaitForPluginsByName(
         string name,
         TimeSpan? timeout = null)
         => UiWait.UntilNotNull(
-            () => _automation
-                .GetDesktop()
-                .FindFirstDescendant(conditionFactory =>
+            () => FindTopLevelWindow(PluginsDialogTitle)
+                ?.FindFirstDescendant(conditionFactory =>
                     conditionFactory.ByName(name)),
-            $"desktop element named '{name}'",
+            $"Plugins dialog element named '{name}'",
             timeout);
 
     public void SetSearchText(string value)
@@ -250,7 +243,9 @@ internal sealed class NoteManagerAppSession : IDisposable
             () => WaitForByAutomationId("SortNotesButton").IsEnabled == expected,
             $"sort button enabled state to be {expected}");
 
-    public async Task<string?> ChangeFolderAsync(string path)
+    public Task<string?> ChangeFolderAsync(string path) => SendAutomationCommandAsync($"folder|{path}");
+
+    private async Task<string?> SendAutomationCommandAsync(string command)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var client = new NamedPipeClientStream(".", _automationPipeName
@@ -259,7 +254,7 @@ internal sealed class NoteManagerAppSession : IDisposable
         await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
         using var writer = new StreamWriter(client, leaveOpen: true);
         using var reader = new StreamReader(client, leaveOpen: true);
-        await writer.WriteLineAsync($"folder|{path}".AsMemory(), timeout.Token).ConfigureAwait(false);
+        await writer.WriteLineAsync(command.AsMemory(), timeout.Token).ConfigureAwait(false);
         await writer.FlushAsync(timeout.Token).ConfigureAwait(false);
         return await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
     }
@@ -267,23 +262,33 @@ internal sealed class NoteManagerAppSession : IDisposable
     public void SelectNote(string fileName)
         => SelectListItem("NotesList", fileName);
 
+    public ListBoxItem WaitForNoteItem(string fileName)
+        => WaitForListItem(WaitForByAutomationId("NotesList").AsListBox(), fileName, "NotesList");
+
     public void SelectNavigationItem(string itemName)
         => SelectListItem("NavigationList", itemName);
 
     private void SelectListItem(string listId, string itemName)
     {
         var list = WaitForByAutomationId(listId).AsListBox();
-        var item = UiWait.UntilNotNull(
-            () => FindContainingListBoxItem(
-                list.FindFirstDescendant(conditionFactory =>
-                    conditionFactory.ByName(itemName))),
-            $"item '{itemName}' in '{listId}'");
+        var item = WaitForListItem(list, itemName, listId);
         item.ScrollIntoView();
         item.Select();
+        // Saving the previous note can rebuild and resort the list during selection.
         UiWait.Until(
-            () => item.IsSelected,
+            () => FindNamedListItem(list, itemName)?.IsSelected == true,
             $"item '{itemName}' to be selected");
     }
+
+    private static ListBoxItem WaitForListItem(ListBox list, string itemName, string listId)
+        => UiWait.UntilNotNull(
+            () => FindNamedListItem(list, itemName),
+            $"item '{itemName}' in '{listId}'");
+
+    private static ListBoxItem? FindNamedListItem(ListBox list, string itemName)
+        => FindContainingListBoxItem(
+            list.FindFirstDescendant(conditionFactory =>
+                conditionFactory.ByName(itemName)));
 
     public string DumpAutomationTree()
     {
@@ -378,18 +383,49 @@ internal sealed class NoteManagerAppSession : IDisposable
     }
 
     private Window? FindTopLevelWindow(string title)
-        => _application
-               .GetAllTopLevelWindows(_automation)
-               .FirstOrDefault(window => window.Name.Equals(
-                   title,
-                   StringComparison.Ordinal))
-           ?? _automation
-               .GetDesktop()
-               .FindFirstChild(conditionFactory =>
-                   conditionFactory
-                       .ByControlType(ControlType.Window)
-                       .And(conditionFactory.ByName(title)))
-               ?.AsWindow();
+    {
+        // Check the native caption and owner process before asking UI Automation for the dialog.
+        var match = nint.Zero;
+        var caption = new StringBuilder(title.Length + 2);
+        EnumWindows((handle, _) =>
+        {
+            if (!OwnsWindow(handle) || !IsWindowVisible(handle))
+            {
+                return true;
+            }
+
+            caption.Clear();
+            GetWindowText(handle, caption, caption.Capacity);
+            if (!caption.ToString().Equals(title, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            match = handle;
+            return false;
+        }, nint.Zero);
+
+        return match == nint.Zero ? null : _automation.FromHandle(match).AsWindow();
+    }
+
+    private bool OwnsWindow(nint handle)
+        => User32.GetWindowThreadProcessId(handle, out var processId) != 0
+           && processId == _application.ProcessId;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool EnumWindowsCallback(nint handle, nint parameter);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, nint parameter);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint handle);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetWindowText(nint handle, StringBuilder caption, int capacity);
 
     private static string ReadAutomationProperty(
         Func<string> read,

@@ -49,11 +49,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly Dictionary<NoteItem, NoteSaveConflict> _saveConflicts = [];
     private string _centerHeading = "All notes";
     private string _currentFolderPath = string.Empty;
-    private string _gitStatusText = "GIT synced";
+    private string _gitStatusText = "GIT pending";
     private string _searchIndexStatus = string.Empty;
     private string _shareStatusText = string.Empty;
     private string? _publishedPublicUrl;
     private PublicationReview? _publicationReview;
+    private bool _publicationOutcomeUnknown;
     private bool _restoringPublicationSelection;
     private NoteSortType _selectedSortType = NoteSortType.Updated;
     private EmbeddedMediaVaultIndex? _mediaIndex;
@@ -355,6 +356,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(CanDeleteSelectedNote));
                 OnPropertyChanged(nameof(CanEditSelectedNote));
                 OnPropertyChanged(nameof(CanPublishSelectedNote));
+                OnPropertyChanged(nameof(CanSubmitPublication));
                 OnPropertyChanged(nameof(CanAssignTags));
                 OnPropertyChanged(nameof(CanRetryLoadSelectedNote));
                 RetryLoadSelectedNoteCommand.RaiseCanExecuteChanged();
@@ -405,6 +407,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 OnPropertyChanged(nameof(ShareActionText));
                 OnPropertyChanged(nameof(CanPublishSelectedNote));
+                OnPropertyChanged(nameof(CanSubmitPublication));
             }
         }
     }
@@ -428,6 +431,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public bool HasPublishedPublicUrl => PublishedPublicUrl is not null;
+
+    public bool CanSubmitPublication => CanPublishSelectedNote && !_publicationOutcomeUnknown;
 
     public string ShareActionText
         => IsPublishing
@@ -681,6 +686,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool ApplyTagsToNote(
         NoteOperationTarget target,
         IEnumerable<string> selectedTags)
+        => ApplyTagsToNoteCore(target, selectedTags, reviewedTags: null);
+
+    public bool ApplyTagsToNote(
+        NoteOperationTarget target,
+        IEnumerable<string> selectedTags,
+        IEnumerable<string> reviewedTags)
+    {
+        ArgumentNullException.ThrowIfNull(reviewedTags);
+        return ApplyTagsToNoteCore(target, selectedTags, reviewedTags);
+    }
+
+    private bool ApplyTagsToNoteCore(
+        NoteOperationTarget target,
+        IEnumerable<string> selectedTags,
+        IEnumerable<string>? reviewedTags)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(selectedTags);
@@ -697,9 +717,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        var currentTags = MarkdownMetadataParser.ParseTags(note.PlainTextContent);
+        if (reviewedTags is not null
+            && !currentTags.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(reviewedTags))
+        {
+            SetStatus($"Tags changed in {note.FileName}. Open Tags again to review the current tags.");
+            return false;
+        }
+
         var normalizedTags = MarkdownTagEditorService.NormalizeTags(selectedTags);
         if (normalizedTags.ToHashSet(StringComparer.Ordinal)
-            .SetEquals(MarkdownMetadataParser.ParseTags(note.PlainTextContent)))
+            .SetEquals(currentTags))
         {
             return true;
         }
@@ -1209,12 +1237,34 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task ImportPdfFilesAsync(
+    public Task ImportPdfFilesAsync(
         NoteItem targetNote,
         IReadOnlyList<string> sourcePaths,
         int? insertionIndex)
     {
         ArgumentNullException.ThrowIfNull(targetNote);
+        return ImportPdfFilesCoreAsync(targetNote, sourcePaths, insertionIndex, contentAtPicker: null);
+    }
+
+    public Task ImportPdfFilesAsync(
+        NoteOperationTarget target,
+        IReadOnlyList<string> sourcePaths,
+        int insertionIndex,
+        string contentAtPicker)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(contentAtPicker);
+        return TryResolveCurrentNoteTarget(target, "PDF import", out var note)
+            ? ImportPdfFilesCoreAsync(note, sourcePaths, insertionIndex, contentAtPicker)
+            : Task.CompletedTask;
+    }
+
+    private async Task ImportPdfFilesCoreAsync(
+        NoteItem targetNote,
+        IReadOnlyList<string> sourcePaths,
+        int? insertionIndex,
+        string? contentAtPicker)
+    {
         ArgumentNullException.ThrowIfNull(sourcePaths);
 
         var pdfPaths = PdfDropImportService.GetSourcePdfPaths(sourcePaths);
@@ -1254,7 +1304,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             var folderPath = CurrentFolderPath;
             var targetPath = targetNote.SourceFilePath;
-            var contentAtDrop = targetNote.PlainTextContent;
+            var contentAtCaret = contentAtPicker ?? targetNote.PlainTextContent;
             // Keep the vault identity separate from index runs started by saves or renames.
             var vaultGeneration = _vaultGeneration;
 
@@ -1263,9 +1313,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     ? $"Importing {Path.GetFileName(pdfPaths[0])}…"
                     : $"Importing {pdfPaths.Length:N0} PDF files…");
             var importedPdfs = await CopyPdfFilesAsync(pdfPaths, folderPath, targetPath);
+            // A refresh can replace the model at this path, while a rename updates the original model's path.
+            var currentNote = FindLoadedNote(targetNote.SourceFilePath);
             if (!IsCurrentVault(folderPath, vaultGeneration)
-                || !ReferenceEquals(SelectedNote, targetNote)
-                || !CanImportPdfIntoNote(targetNote))
+                || currentNote is null
+                || !ReferenceEquals(SelectedNote, currentNote)
+                || !CanImportPdfIntoNote(currentNote))
             {
                 DiscardUnreferencedPdfCopies(importedPdfs, folderPath);
                 // Report cancellation instead of silently discarding a copied file and requested embed.
@@ -1273,6 +1326,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            targetNote = currentNote;
             var copiedPdfs = importedPdfs.Where(pdf => pdf.WasCopied).ToArray();
             if (copiedPdfs.Length > 0)
             {
@@ -1290,7 +1344,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 currentContent,
                 importedPdfs.Select(pdf => pdf.MarkdownEmbed),
                 // A caret from an older revision has no reliable position in the edited text.
-                currentContent.Equals(contentAtDrop, StringComparison.Ordinal) ? insertionIndex : null);
+                currentContent.Equals(contentAtCaret, StringComparison.Ordinal) ? insertionIndex : null);
             targetNote.AddEmbeddedMediaReferences(
                 importedPdfs.Select(pdf => new EmbeddedMediaReference(
                     pdf.EmbedTarget,
@@ -1434,7 +1488,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         bool IsReferenced(string fileName)
             => currentNotes.Any(note => note.IsDirty && MentionsPdf(note.PlainTextContent, fileName))
                || VaultFileDiscovery.EnumerateFiles(folderPath, "*.md", options)
-                   .Any(path => MentionsPdf(File.ReadAllText(path), fileName));
+                   .Any(path => MentionsPdf(MarkdownFileRevision.ReadContent(path), fileName));
 
         foreach (var pdf in copies.Where(pdf => pdf.CopyRevision is not null))
         {
@@ -1456,7 +1510,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
                 // Recheck the file actually moved so a replacement racing the first check is preserved.
                 var stagedPath = Path.Combine(folderPath, $".notemanager-pdf-rollback-{Guid.NewGuid():N}.tmp");
-                File.Move(path, stagedPath);
+                AtomicNoteFile.MoveWithoutReplacement(path, stagedPath);
                 var remove = false;
                 try
                 {
@@ -1475,7 +1529,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                         // Never overwrite a file that arrived while the original was staged.
                         try
                         {
-                            File.Move(stagedPath, path);
+                            AtomicNoteFile.MoveWithoutReplacement(stagedPath, path);
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                         {
@@ -1542,6 +1596,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             var review = new PublicationReview(target, markdown, reviewedAttachments);
             _publicationReview = review;
+            _publicationOutcomeUnknown = false;
+            OnPropertyChanged(nameof(CanSubmitPublication));
             PublishedPublicUrl = null;
             _publishAttachments.Clear();
             foreach (var reviewedAttachment in reviewedAttachments)
@@ -1577,7 +1633,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public async Task<string?> PublishReviewedNoteAsync(PublicationReview review)
     {
         ArgumentNullException.ThrowIfNull(review);
-        if (!ReferenceEquals(review, _publicationReview) || IsPublishing || HasPublishedPublicUrl)
+        if (!ReferenceEquals(review, _publicationReview) || !CanSubmitPublication || HasPublishedPublicUrl)
         {
             return null;
         }
@@ -1630,7 +1686,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 review.Markdown,
                 review.Attachments,
                 cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
             PublishedPublicUrl = publicUrl;
             ShareStatusText = "Published. Copying public link…";
             SetStatus($"Published note to Infostacker: {publicUrl}");
@@ -1643,6 +1698,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         catch (InfostackerPublishingException exception)
         {
+            if (exception.OutcomeUnknown)
+            {
+                _publicationOutcomeUnknown = true;
+                OnPropertyChanged(nameof(CanSubmitPublication));
+            }
+
             // Preserve the wrapped transport or parsing cause while the dialog shows a friendly message.
             _activityLog.TryWriteOperationFailure("Publishing a public link", exception);
             ShareStatusText = exception.Message;
@@ -1802,7 +1863,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 fileName,
                 sourcePath);
             VerifyVaultFilePath(CurrentFolderPath, destinationPath, allowMissingFile: true);
-            File.Move(sourcePath, destinationPath);
+            if (FileSystemPathIdentity.AreSameFilePath(sourcePath, destinationPath))
+            {
+                // Case-only renames deliberately address the same existing file.
+                File.Move(sourcePath, destinationPath);
+            }
+            else
+            {
+                AtomicNoteFile.MoveWithoutReplacement(sourcePath, destinationPath);
+            }
             _vaultContentsVersion++;
             note.UpdateFileIdentity(
                 Path.GetFileName(destinationPath),
@@ -2256,6 +2325,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanDeleteSelectedNote));
         OnPropertyChanged(nameof(CanEditSelectedNote));
         OnPropertyChanged(nameof(CanPublishSelectedNote));
+        OnPropertyChanged(nameof(CanSubmitPublication));
         OnPropertyChanged(nameof(CanAssignTags));
         OnPropertyChanged(nameof(CanRetryLoadSelectedNote));
         RetryLoadSelectedNoteCommand.RaiseCanExecuteChanged();
@@ -2983,6 +3053,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             // A read retry changes every content-mutating command's availability in-place.
             OnPropertyChanged(nameof(CanEditSelectedNote));
             OnPropertyChanged(nameof(CanPublishSelectedNote));
+            OnPropertyChanged(nameof(CanSubmitPublication));
             OnPropertyChanged(nameof(CanAssignTags));
             OnPropertyChanged(nameof(CanRetryLoadSelectedNote));
             RetryLoadSelectedNoteCommand.RaiseCanExecuteChanged();

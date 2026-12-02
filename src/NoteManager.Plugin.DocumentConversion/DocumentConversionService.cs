@@ -57,6 +57,7 @@ public sealed class DocumentConversionService(
         PluginHostContext context,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         FileStream conversionLock;
         try
         {
@@ -78,13 +79,14 @@ public sealed class DocumentConversionService(
         }
 
         await using var heldConversionLock = conversionLock;
-        var pendingDocuments = FindPendingDocuments(
-            context.VaultPath,
-            options.Recursive);
         context.ReportStatus("Checking for documents that need Markdown counterparts…");
+        var pendingDocuments = await FindPendingDocumentsAsync(
+            context.VaultPath,
+            options.Recursive,
+            cancellationToken);
         await log.TryWriteAsync(
             $"Starting newest-first conversion of {pendingDocuments.Count:N0} document(s).",
-            CancellationToken.None);
+            cancellationToken);
 
         var converted = 0;
         try
@@ -161,25 +163,20 @@ public sealed class DocumentConversionService(
                         continue;
                     }
 
-                    if (IsPasswordProtectedPdf(document, item))
-                    {
-                        skipped++;
-                        // DOC2MD keeps its source-side .ex diagnostic, so encryption remains visible without inflating errors.
-                        await LogAndReportAsync(
-                            context,
-                            $"Document conversion skipped for '{relativePath}': PDF is password protected; DOC2MD diagnostics were preserved.",
-                            CancellationToken.None);
-                        continue;
-                    }
-
-                    if (process.Succeeded
-                        && item.Succeeded
-                        && File.Exists(stagingOutput.OutputPath))
+                    var stagedDiagnostic = input.Path + ".ex";
+                    var hasDiagnostic = File.Exists(stagedDiagnostic);
+                    var hasOutput = process.Succeeded && item.Succeeded && File.Exists(stagingOutput.OutputPath);
+                    if (hasOutput)
                     {
                         // Complete post-processing while the output is private so failures cannot affect a concurrent note.
-                        AppendConversionSourceReference(document, stagingOutput.OutputPath);
-                        AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
-                        using var currentSource = File.OpenRead(document.InputPath);
+                        await InsertConversionMetadataAsync(document, stagingOutput.OutputPath, cancellationToken);
+                    }
+
+                    using var currentSource = hasDiagnostic || hasOutput
+                        ? VaultRegularFile.OpenRead(document.InputPath, asynchronous: true)
+                        : null;
+                    if (currentSource is not null)
+                    {
                         var currentRevision = await SHA256.HashDataAsync(currentSource, cancellationToken);
                         if (!currentRevision.AsSpan().SequenceEqual(input.Revision))
                         {
@@ -189,11 +186,38 @@ public sealed class DocumentConversionService(
                                 "the source changed during conversion and will be retried on the next scan");
                             continue;
                         }
+                    }
 
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return await CancelledResultAsync();
+                    }
+
+                    if (hasDiagnostic)
+                    {
+                        // Keep DOC2MD's source diagnostic without replacing an earlier one.
+                        TryPublishStagedDocument(stagedDiagnostic, document.InputPath + ".ex");
+                    }
+
+                    if (IsPasswordProtectedPdf(document, item))
+                    {
+                        skipped++;
+                        await LogAndReportAsync(
+                            context,
+                            $"Document conversion skipped for '{relativePath}': PDF is password protected.",
+                            CancellationToken.None);
+                        continue;
+                    }
+
+                    if (hasOutput)
+                    {
                         // The file move commits the result. A later cancellation leaves that output published.
-                        if (cancellationToken.IsCancellationRequested)
+                        if (!TryPublishModernizedSibling(input.Path, document.InputPath))
                         {
-                            return await CancelledResultAsync();
+                            failures++;
+                            await LogItemFailureAsync(relativePath,
+                                "a modernized source sibling appeared during conversion and will be used on the next scan");
+                            continue;
                         }
 
                         if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
@@ -230,11 +254,12 @@ public sealed class DocumentConversionService(
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             var resultMessage = failures == 0
                 ? $"Document conversion complete: {converted:N0} converted, {skipped:N0} already converted or skipped."
                 : $"Document conversion completed with {failures:N0} failure(s): "
                   + $"{converted:N0} converted, {skipped:N0} skipped. Successful outputs were preserved.";
-            await LogAndReportAsync(context, resultMessage, CancellationToken.None);
+            await LogAndReportAsync(context, resultMessage, cancellationToken);
             var result = new DocumentConversionResult(
                 failures == 0,
                 false,
@@ -262,10 +287,12 @@ public sealed class DocumentConversionService(
         }
     }
 
-    internal static IReadOnlyList<PendingDocument> FindPendingDocuments(
+    internal static async Task<IReadOnlyList<PendingDocument>> FindPendingDocumentsAsync(
         string vaultPath,
-        bool recursive)
+        bool recursive,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var enumerationOptions = new EnumerationOptions
         {
             RecurseSubdirectories = recursive,
@@ -275,9 +302,9 @@ public sealed class DocumentConversionService(
         };
 
         var vaultRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(vaultPath));
-        var convertedInputPaths = FindConvertedInputPaths(vaultRoot, enumerationOptions)
+        var convertedInputPaths = (await FindConvertedInputPathsAsync(vaultRoot, enumerationOptions, cancellationToken))
             .ToLookup(path => Path.GetDirectoryName(path)!, StringComparer.OrdinalIgnoreCase);
-        var documentsByFolder = VaultFileDiscovery.EnumerateFiles(vaultPath, "*", enumerationOptions)
+        var documentsByFolder = VaultFileDiscovery.EnumerateFiles(vaultPath, "*", enumerationOptions, cancellationToken)
             .Where(IsSupportedDocument)
             .Select(path => new FileInfo(path))
             .GroupBy(file => file.DirectoryName!, StringComparer.Ordinal);
@@ -285,6 +312,7 @@ public sealed class DocumentConversionService(
         var pending = new List<PendingDocument>();
         foreach (var folder in documentsByFolder)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var comparer = GetComparer(folder.Key);
             var convertedNames = convertedInputPaths[folder.Key]
                 .Where(path => IsSameDirectory(folder.Key, Path.GetDirectoryName(path)!))
@@ -302,6 +330,7 @@ public sealed class DocumentConversionService(
             var documentsByOutput = folder.GroupBy(file => Path.ChangeExtension(file.Name, ".md"), comparer);
             foreach (var output in documentsByOutput)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var input = output
                     .OrderBy(file => ModernizedExtensions.ContainsKey(file.Extension) ? 1 : 0)
                     .ThenByDescending(file => file.LastWriteTimeUtc)
@@ -316,10 +345,12 @@ public sealed class DocumentConversionService(
             }
         }
 
-        return pending
+        var ordered = pending
             .OrderByDescending(document => document.LastWriteTimeUtc)
             .ThenBy(document => document.InputPath, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        cancellationToken.ThrowIfCancellationRequested();
+        return ordered;
 
         StringComparer GetComparer(string folderPath)
         {
@@ -353,23 +384,29 @@ public sealed class DocumentConversionService(
         }
     }
 
-    private static List<string> FindConvertedInputPaths(
+    private static async Task<List<string>> FindConvertedInputPathsAsync(
         string vaultPath,
-        EnumerationOptions enumerationOptions)
+        EnumerationOptions enumerationOptions,
+        CancellationToken cancellationToken)
     {
         var convertedInputPaths = new List<string>();
 
         foreach (var markdownPath in VaultFileDiscovery.EnumerateFiles(
                      vaultPath,
                      "*.md",
-                     enumerationOptions))
+                     enumerationOptions,
+                     cancellationToken))
         {
             try
             {
                 var markdownFolder = Path.GetDirectoryName(markdownPath)!;
-                foreach (var sourceReference in MarkdownMetadataParser
-                             .ParseDocumentConversionSourceReferences(File.ReadAllText(markdownPath)))
+                using var markdownStream = VaultRegularFile.OpenRead(markdownPath, asynchronous: true);
+                using var reader = new StreamReader(markdownStream);
+                var markdown = await reader.ReadToEndAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (var sourceReference in MarkdownMetadataParser.ParseDocumentConversionSourceReferences(markdown))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var sourcePath = Path.GetFullPath(Path.Combine(
                         markdownFolder,
                         MarkdownMetadataParser.DecodeDocumentConversionSourceReference(sourceReference)
@@ -420,15 +457,23 @@ public sealed class DocumentConversionService(
         string stagingDirectory,
         CancellationToken cancellationToken)
     {
-        if (!IsPlainTextDocument(inputPath))
+        var stagingInputPath = Path.Combine(stagingDirectory, Path.GetFileName(inputPath));
+        using (var source = VaultRegularFile.OpenRead(inputPath, asynchronous: true))
+        await using (var snapshot = new FileStream(
+                         stagingInputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                         bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
         {
-            // DOC2MD reads and creates related files beside the original non-text source.
-            using var source = File.OpenRead(inputPath);
-            return (inputPath, await SHA256.HashDataAsync(source, cancellationToken));
+            await source.CopyToAsync(snapshot, cancellationToken);
         }
 
-        var stagingInputPath = Path.Combine(stagingDirectory, Path.GetFileName(inputPath));
-        var originalBytes = await File.ReadAllBytesAsync(inputPath, cancellationToken);
+        if (!IsPlainTextDocument(inputPath))
+        {
+            // Hash the same bytes DOC2MD will read, even if the original path briefly changed while copying.
+            using var snapshot = VaultRegularFile.OpenRead(stagingInputPath, asynchronous: true);
+            return (stagingInputPath, await SHA256.HashDataAsync(snapshot, cancellationToken));
+        }
+
+        var originalBytes = await File.ReadAllBytesAsync(stagingInputPath, cancellationToken);
         // MarkItDown treats no-BOM text as ASCII, so stage a UTF-8 BOM copy without modifying the source file.
         await File.WriteAllTextAsync(
             stagingInputPath,
@@ -533,13 +578,27 @@ public sealed class DocumentConversionService(
         try
         {
             // Moving within the destination directory keeps publication atomic and rejects a concurrent destination.
-            File.Move(stagedOutputPath, outputPath, overwrite: false);
+            AtomicNoteFile.MoveWithoutReplacement(stagedOutputPath, outputPath);
             return true;
         }
         catch (IOException) when (File.Exists(outputPath))
         {
             return false;
         }
+    }
+
+    private static bool TryPublishModernizedSibling(string stagedInputPath, string actualInputPath)
+    {
+        if (!ModernizedExtensions.TryGetValue(Path.GetExtension(actualInputPath), out var extension))
+        {
+            return true;
+        }
+
+        var stagedSibling = Path.ChangeExtension(stagedInputPath, extension);
+        var actualSibling = Path.ChangeExtension(actualInputPath, extension);
+        // A modern sibling chosen by the next scan can contain different bytes from the generated one.
+        return !File.Exists(actualSibling)
+               && (!File.Exists(stagedSibling) || TryPublishStagedDocument(stagedSibling, actualSibling));
     }
 
     private static void CleanupStagingOutput(StagingOutput stagingOutput)
@@ -559,41 +618,33 @@ public sealed class DocumentConversionService(
         }
     }
 
-    private static void AppendOriginalPdfEmbed(
+    private static async Task InsertConversionMetadataAsync(
         PendingDocument document,
-        string stagedOutputPath)
+        string stagedOutputPath,
+        CancellationToken cancellationToken)
     {
-        if (!Path.GetExtension(document.InputPath)
-            .Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+        var outputDirectory = Path.GetDirectoryName(document.OutputPath)!;
+        var sourcePath = Path.GetRelativePath(outputDirectory, document.InputPath)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        var separator = Environment.NewLine + Environment.NewLine;
+        var metadata = $"<!-- notemanager-conversion-source: {Uri.EscapeDataString(sourcePath)} -->";
+        if (Path.GetExtension(document.InputPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
+            metadata += $"{separator}![[{ObsidianEmbedTarget.EscapeLiteralPath(sourcePath)}]]";
+        }
+
+        var output = MarkdownFileRevision.Decode(await File.ReadAllBytesAsync(stagedOutputPath, cancellationToken));
+        MarkdownCodeRanges.FindBlocks(output.Content, out var unclosedFenceStart);
+        if (unclosedFenceStart is { } fenceStart)
+        {
+            // Keep the generated relationship outside code while preserving the original fence and text.
+            var prefix = fenceStart == 0 ? string.Empty : Environment.NewLine;
+            var updated = output.Content.Insert(fenceStart, prefix + metadata + separator);
+            await File.WriteAllTextAsync(stagedOutputPath, updated, output.Encoding, cancellationToken);
             return;
         }
 
-        var outputDirectory = Path.GetDirectoryName(document.OutputPath)!;
-        var sourcePath = Path.GetRelativePath(outputDirectory, document.InputPath)
-            .Replace(Path.DirectorySeparatorChar, '/');
-        var escapedSourcePath = NoteManager.App.Services.ObsidianEmbedTarget.EscapeLiteralPath(sourcePath);
-
-        // Keep the source PDF discoverable from generated Markdown as its durable conversion relationship.
-        File.AppendAllText(
-            stagedOutputPath,
-            $"{Environment.NewLine}{Environment.NewLine}![[{escapedSourcePath}]]");
-    }
-
-    private static void AppendConversionSourceReference(
-        PendingDocument document,
-        string stagedOutputPath)
-    {
-        var outputDirectory = Path.GetDirectoryName(document.OutputPath)!;
-        var sourcePath = Path.GetRelativePath(outputDirectory, document.InputPath)
-            .Replace(Path.DirectorySeparatorChar, '/');
-        // URI escaping makes the metadata a stable literal path even when a filename contains comment or Markdown delimiters.
-        var escapedSourcePath = Uri.EscapeDataString(sourcePath);
-
-        // Persist this relationship inside the output because File.Move carries it through a note rename without touching shared sources.
-        File.AppendAllText(
-            stagedOutputPath,
-            $"{Environment.NewLine}{Environment.NewLine}<!-- notemanager-conversion-source: {escapedSourcePath} -->");
+        await File.AppendAllTextAsync(stagedOutputPath, separator + metadata, output.Encoding, cancellationToken);
     }
 
     private static bool TryReadItemResult(
@@ -655,6 +706,7 @@ public sealed class DocumentConversionService(
         CancellationToken cancellationToken)
     {
         await log.TryWriteAsync(message, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         context.ReportStatus(message);
     }
 

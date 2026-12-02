@@ -306,6 +306,73 @@ public sealed class PdfDropImportViewModelTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImportPdfFilesAsync_RefreshReplacingAnUnchangedNotePreservesTheEmbed(bool refreshBeforeCopy)
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var path = Path.Combine(vault, "Plan.md");
+        var source = Path.Combine(root, "Report.pdf");
+        const string markdown = "Before\n\nAfter";
+        const int caret = 8;
+        File.WriteAllText(path, markdown);
+        File.WriteAllText(source, "PDF bytes");
+
+        using var copyReached = new ManualResetEventSlim();
+        using var finishCopy = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel(() =>
+        {
+            copyReached.Set();
+            if (!finishCopy.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new IOException("The PDF import did not resume.");
+            }
+        });
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, path);
+            await WaitForIndexAsync(viewModel);
+            var original = Assert.IsType<NoteItem>(viewModel.SelectedNote);
+            var target = viewModel.CreateSelectedNoteOperationTarget()!;
+            if (refreshBeforeCopy)
+            {
+                await viewModel.RefreshMarkdownFolderAsync();
+            }
+
+            var importing = refreshBeforeCopy
+                ? viewModel.ImportPdfFilesAsync(target, [source], caret, markdown)
+                : viewModel.ImportPdfFilesAsync(original, [source], caret);
+            try
+            {
+                Assert.True(copyReached.Wait(TimeSpan.FromSeconds(10)));
+                if (!refreshBeforeCopy)
+                {
+                    await viewModel.RefreshMarkdownFolderAsync();
+                }
+
+                Assert.NotSame(original, viewModel.SelectedNote);
+                Assert.Equal(markdown, viewModel.SelectedNote!.PlainTextContent);
+            }
+            finally
+            {
+                finishCopy.Set();
+                await importing;
+            }
+
+            await WaitForIndexAsync(viewModel);
+            Assert.Equal("Before\n\n![[Report.pdf]]\n\nAfter", File.ReadAllText(path));
+            Assert.Equal("PDF bytes", File.ReadAllText(Path.Combine(vault, "Report.pdf")));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
     [Fact]
     public async Task ImportPdfFilesAsync_VaultSwitchDuringPausedImport_RollsBackOwnedCopy()
     {
@@ -743,11 +810,7 @@ public sealed class PdfDropImportViewModelTests
         finally
         {
             viewModel.Dispose();
-            SqliteConnection.ClearAllPools();
-            if (Directory.Exists(testRoot))
-            {
-                Directory.Delete(testRoot, recursive: true);
-            }
+            await DeleteIndexedTestRootAsync(testRoot);
         }
     }
 
@@ -822,12 +885,32 @@ public sealed class PdfDropImportViewModelTests
     private static async Task WaitForSearchAsync(MainViewModel viewModel)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!viewModel.IsSearchActive && DateTime.UtcNow < deadline)
+        while ((!viewModel.IsSearchActive || viewModel.IsSearching) && DateTime.UtcNow < deadline)
         {
             await Task.Delay(25);
         }
 
         Assert.True(viewModel.IsSearchActive);
+        Assert.False(viewModel.IsSearching);
+    }
+
+    private static async Task DeleteIndexedTestRootAsync(string testRoot)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
+        {
+            SqliteConnection.ClearAllPools();
+            try
+            {
+                DeleteTestRoot(testRoot);
+                return;
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                // A cancelled background query may still be closing its SQLite handle.
+                await Task.Delay(50);
+            }
+        }
     }
 
     // Counting embeds verifies that a routed drop cannot append the same PDF more than once.

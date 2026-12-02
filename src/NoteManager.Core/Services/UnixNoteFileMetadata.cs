@@ -15,11 +15,34 @@ internal static class UnixNoteFileMetadata
     private const int MacNoAttribute = 93;
     private const int MacOperationNotSupported = 102;
     private const uint MacOwnerAndGroupAttributes = 0x00018000;
+    private const uint MacObjectType = 0x00000008;
+    private const uint MacRegularFile = 1;
     private const string LinuxAccessAcl = "system.posix_acl_access";
     private const int LinuxEmptyPath = 0x1000;
     private const uint LinuxOwnerAndGroupFields = 0x0018;
+    private const uint LinuxFileTypeField = 0x0001;
+    private const ushort LinuxFileTypeMask = 0xf000;
+    private const ushort LinuxRegularFile = 0x8000;
     private const int LinuxNoAttribute = 61;
     private const int LinuxNotSupported = 95;
+
+    public static bool IsRegularFile(SafeFileHandle file)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            var request = new MacAttributeList { BitmapCount = 5, Common = MacObjectType };
+            if (MacReadObjectType(file, ref request, out var item, (nuint)Marshal.SizeOf<MacObjectTypeResult>(), 0) == 0)
+            {
+                return item.Type == MacRegularFile;
+            }
+        }
+        else if (LinuxStat(file, "", LinuxEmptyPath, LinuxFileTypeField, out var item) == 0)
+        {
+            return (item.Fields & LinuxFileTypeField) != 0 && (item.Mode & LinuxFileTypeMask) == LinuxRegularFile;
+        }
+
+        throw MetadataError("read the file type");
+    }
 
     public static void Preserve(SafeFileHandle source, SafeFileHandle destination)
     {
@@ -179,17 +202,30 @@ internal static class UnixNoteFileMetadata
         public uint Group;
     }
 
-    // statx has the same layout on Linux architectures. Only the ownership fields are needed here.
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
-    private struct LinuxOwnership
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacObjectTypeResult
     {
+        public uint Length;
+        public uint Type;
+    }
+
+    // statx has the same layout on Linux architectures.
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct LinuxFileStatus
+    {
+        [FieldOffset(0)] public uint Fields;
         [FieldOffset(20)] public uint User;
         [FieldOffset(24)] public uint Group;
+        [FieldOffset(28)] public ushort Mode;
     }
 
     [DllImport(MacSystem, EntryPoint = "fgetattrlist", SetLastError = true)]
     private static extern int MacReadAttributes(SafeFileHandle file, ref MacAttributeList request,
         out MacOwnership owner, nuint bufferSize, uint options);
+
+    [DllImport(MacSystem, EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int MacReadObjectType(SafeFileHandle file, ref MacAttributeList request,
+        out MacObjectTypeResult item, nuint bufferSize, uint options);
 
     [DllImport(MacSystem, EntryPoint = "fchown", SetLastError = true)]
     private static extern int MacChangeOwner(SafeFileHandle file, uint user, uint group);
@@ -208,7 +244,7 @@ internal static class UnixNoteFileMetadata
 
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int LinuxStat(SafeFileHandle file, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        int flags, uint fields, out LinuxOwnership owner);
+        int flags, uint fields, out LinuxFileStatus status);
 
     [DllImport("libc", EntryPoint = "fchown", SetLastError = true)]
     private static extern int LinuxChangeOwner(SafeFileHandle file, uint user, uint group);

@@ -47,7 +47,6 @@
       </MenuItem>
       <MenuItem Header="_Tools">
         <MenuItem Header="_Plugins…"
-                  AutomationProperties.AutomationId="PluginsMenuItem"
                   Click="Plugins_OnClick" />
       </MenuItem>
     </Menu>
@@ -433,6 +432,7 @@
                                 Orientation="Horizontal"
                                 Spacing="7">
                       <Button Classes="editorAction"
+                              AutomationProperties.AutomationId="ReloadDiskAfterSaveConflict"
                               Click="ReloadConflictNote_OnClick">
                         <TextBlock Text="Reload disk" />
                       </Button>

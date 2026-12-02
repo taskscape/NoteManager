@@ -27,7 +27,7 @@ public sealed class LastOpenedFolderService
                 return null;
             }
 
-            var folder = File.ReadAllText(_stateFilePath).Trim();
+            var folder = File.ReadAllText(_stateFilePath);
             return !string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder)
                 ? Path.GetFullPath(folder)
                 : null;

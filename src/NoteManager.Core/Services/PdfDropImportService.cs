@@ -16,7 +16,7 @@ public sealed record ImportedPdf(
 
     internal static PdfCopyRevision ReadCopyRevision(string path)
     {
-        using var file = File.OpenRead(path);
+        using var file = VaultRegularFile.OpenRead(path);
         return new PdfCopyRevision(
             file.Length,
             File.GetLastWriteTimeUtc(file.SafeFileHandle),
@@ -182,7 +182,7 @@ public static class PdfDropImportService
                 try
                 {
                     // The vault sees a complete file, and the recorded revision belongs to our staging file.
-                    File.Move(stagedPath, candidatePath);
+                    AtomicNoteFile.MoveWithoutReplacement(stagedPath, candidatePath);
                     return (candidatePath, revision);
                 }
                 catch (IOException) when (File.Exists(candidatePath))

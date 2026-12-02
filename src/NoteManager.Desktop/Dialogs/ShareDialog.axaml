@@ -102,7 +102,7 @@
                 Click="Publish_OnClick"
                 Content="{Binding ShareActionText}"
                 IsVisible="{Binding HasPublishedPublicUrl, Converter={StaticResource NotBool}}"
-                IsEnabled="{Binding CanPublishSelectedNote}" />
+                IsEnabled="{Binding CanSubmitPublication}" />
         <Button Classes="primary"
                 Click="CopyLink_OnClick"
                 Content="Copy link"
