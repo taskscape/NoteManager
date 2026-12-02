@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NoteManager.Plugins;
 
 namespace NoteManager.Plugin.GitIntegration;
 
@@ -22,6 +23,11 @@ public sealed class GitProcessRunner(
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new GitCommandResult(-1, string.Empty, string.Empty, TimeSpan.Zero, true, false);
+        }
+
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
@@ -64,63 +70,14 @@ public sealed class GitProcessRunner(
                 false);
         }
 
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        using var timeoutCancellation = new CancellationTokenSource(timeout);
-        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            timeoutCancellation.Token);
-
-        var wasCancelled = false;
-        var timedOut = false;
-        try
-        {
-            await process.WaitForExitAsync(linkedCancellation.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            wasCancelled = cancellationToken.IsCancellationRequested;
-            timedOut = !wasCancelled && timeoutCancellation.IsCancellationRequested;
-            TryKillProcessTree(process);
-            await process.WaitForExitAsync(CancellationToken.None);
-        }
-
-        var stdout = await ReadCompletedOutputAsync(stdoutTask);
-        var stderr = await ReadCompletedOutputAsync(stderrTask);
+        var completion = await PluginProcessCompletion.WaitAsync(process, timeout, cancellationToken);
         stopwatch.Stop();
         return new GitCommandResult(
             process.HasExited ? process.ExitCode : -1,
-            stdout,
-            stderr,
+            completion.StandardOutput,
+            completion.StandardError,
             stopwatch.Elapsed,
-            wasCancelled,
-            timedOut);
-    }
-
-    private static async Task<string> ReadCompletedOutputAsync(Task<string> task)
-    {
-        try
-        {
-            return await task;
-        }
-        catch (OperationCanceledException)
-        {
-            return string.Empty;
-        }
-    }
-
-    private static void TryKillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            // The process exited between the state check and the kill request.
-        }
+            completion.WasCancelled,
+            completion.TimedOut);
     }
 }

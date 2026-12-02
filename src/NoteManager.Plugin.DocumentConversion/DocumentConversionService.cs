@@ -72,7 +72,7 @@ public sealed class DocumentConversionService(
             context.VaultPath,
             options.Recursive);
         context.ReportStatus("Checking for documents that need Markdown counterparts…");
-        await log.WriteAsync(
+        await log.TryWriteAsync(
             $"Starting newest-first conversion of {pendingDocuments.Count:N0} document(s).",
             CancellationToken.None);
 
@@ -231,7 +231,7 @@ public sealed class DocumentConversionService(
         async Task LogItemFailureAsync(string path, string detail)
         {
             var message = $"Document conversion failed for '{path}': {detail}.";
-            await log.WriteAsync(message, CancellationToken.None);
+            await log.TryWriteAsync(message, CancellationToken.None);
             context.ReportStatus(message);
         }
     }
@@ -248,40 +248,84 @@ public sealed class DocumentConversionService(
             AttributesToSkip = FileAttributes.ReparsePoint
         };
 
-        var convertedInputPaths = FindConvertedInputPaths(vaultPath, enumerationOptions);
-
-        return Directory.EnumerateFiles(vaultPath, "*", enumerationOptions)
+        var vaultRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(vaultPath));
+        var convertedInputPaths = FindConvertedInputPaths(vaultRoot, enumerationOptions)
+            .ToLookup(path => Path.GetDirectoryName(path)!, StringComparer.OrdinalIgnoreCase);
+        var documentsByFolder = VaultFileDiscovery.EnumerateFiles(vaultPath, "*", enumerationOptions)
             .Where(IsSupportedDocument)
             .Select(path => new FileInfo(path))
-            .GroupBy(
-                file => Path.ChangeExtension(file.FullName, ".md"),
-                StringComparer.OrdinalIgnoreCase)
-            .Select(group => group
-                .OrderBy(file => LegacyExtensions.Contains(file.Extension) ? 1 : 0)
-                .ThenByDescending(file => file.LastWriteTimeUtc)
-                .ThenBy(file => file.FullName, StringComparer.OrdinalIgnoreCase)
-                .First())
-            .Select(file => new PendingDocument(
-                file.FullName,
-                Path.ChangeExtension(file.FullName, ".md"),
-                file.LastWriteTimeUtc))
-            // A conversion source marker stays with its Markdown note through renames, preventing regeneration at the old basename.
-            .Where(document => !File.Exists(document.OutputPath)
-                               && !convertedInputPaths.Contains(document.InputPath))
+            .GroupBy(file => file.DirectoryName!, StringComparer.Ordinal);
+        var comparers = new Dictionary<string, StringComparer>(StringComparer.Ordinal);
+        var pending = new List<PendingDocument>();
+        foreach (var folder in documentsByFolder)
+        {
+            var comparer = GetComparer(folder.Key);
+            var convertedNames = convertedInputPaths[folder.Key]
+                .Where(path => IsSameDirectory(folder.Key, Path.GetDirectoryName(path)!))
+                .Select(path => Path.GetFileName(path))
+                .ToHashSet(comparer);
+            var documentsByOutput = folder.GroupBy(file => Path.ChangeExtension(file.Name, ".md"), comparer);
+            foreach (var output in documentsByOutput)
+            {
+                var input = output
+                    .OrderBy(file => LegacyExtensions.Contains(file.Extension) ? 1 : 0)
+                    .ThenByDescending(file => file.LastWriteTimeUtc)
+                    .ThenBy(file => file.FullName, comparer)
+                    .First();
+                var outputPath = Path.ChangeExtension(input.FullName, ".md");
+                // A source marker follows a renamed note and prevents regeneration at the old basename.
+                if (!File.Exists(outputPath) && !convertedNames.Contains(input.Name))
+                {
+                    pending.Add(new PendingDocument(input.FullName, outputPath, input.LastWriteTimeUtc));
+                }
+            }
+        }
+
+        return pending
             .OrderByDescending(document => document.LastWriteTimeUtc)
             .ThenBy(document => document.InputPath, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+
+        StringComparer GetComparer(string folderPath)
+        {
+            if (!comparers.TryGetValue(folderPath, out var comparer))
+            {
+                comparer = FileSystemPathIdentity.GetComparer(folderPath);
+                comparers.Add(folderPath, comparer);
+            }
+
+            return comparer;
+        }
+
+        bool IsSameDirectory(string actual, string marked)
+        {
+            // Each directory controls whether its own child names are case-sensitive.
+            while (!actual.Equals(marked, StringComparison.Ordinal))
+            {
+                var actualParent = Path.GetDirectoryName(actual);
+                var markedParent = Path.GetDirectoryName(marked);
+                if (actual.Equals(vaultRoot, StringComparison.Ordinal) || actualParent is null || markedParent is null
+                    || !GetComparer(actualParent).Equals(Path.GetFileName(actual), Path.GetFileName(marked)))
+                {
+                    return false;
+                }
+
+                actual = actualParent;
+                marked = markedParent;
+            }
+
+            return true;
+        }
     }
 
-    private static HashSet<string> FindConvertedInputPaths(
+    private static List<string> FindConvertedInputPaths(
         string vaultPath,
         EnumerationOptions enumerationOptions)
     {
-        var normalizedVaultPath = Path.GetFullPath(vaultPath);
-        var convertedInputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var convertedInputPaths = new List<string>();
 
-        foreach (var markdownPath in Directory.EnumerateFiles(
-                     normalizedVaultPath,
+        foreach (var markdownPath in VaultFileDiscovery.EnumerateFiles(
+                     vaultPath,
                      "*.md",
                      enumerationOptions))
         {
@@ -295,7 +339,7 @@ public sealed class DocumentConversionService(
                         markdownFolder,
                         ObsidianEmbedTarget.GetLiteralPath(sourceReference)
                             .Replace('/', Path.DirectorySeparatorChar)));
-                    if (IsPathInsideVault(sourcePath, normalizedVaultPath))
+                    if (IsPathInsideVault(sourcePath, vaultPath))
                     {
                         convertedInputPaths.Add(sourcePath);
                     }
@@ -356,12 +400,30 @@ public sealed class DocumentConversionService(
         return stagingInputPath;
     }
 
-    private static bool IsPlainTextDocument(string path) =>
-        Path.GetExtension(path) is ".txt" or ".text";
+    private static bool IsPlainTextDocument(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+               || extension.Equals(".text", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static string ReadPlainText(string path)
     {
         var bytes = File.ReadAllBytes(path);
+        try
+        {
+            return DecodePlainText(bytes);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new InvalidDataException(
+                "The text file is not valid UTF-8, UTF-16, or UTF-32 text.",
+                exception);
+        }
+    }
+
+    private static string DecodePlainText(byte[] bytes)
+    {
         if (StartsWith(bytes, Utf32LittleEndianByteOrderMark))
         {
             return Utf32LittleEndian.GetString(bytes, Utf32LittleEndianByteOrderMark.Length,
@@ -392,17 +454,7 @@ public sealed class DocumentConversionService(
                 bytes.Length - Utf16BigEndianByteOrderMark.Length);
         }
 
-        try
-        {
-            return StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException exception)
-        {
-            // Reject unknown encodings instead of silently replacing characters in the generated Markdown.
-            throw new InvalidDataException(
-                "The text file is not valid UTF-8, UTF-16, or UTF-32 text.",
-                exception);
-        }
+        return StrictUtf8.GetString(bytes);
     }
 
     private static bool StartsWith(byte[] bytes, byte[] prefix) =>
@@ -430,7 +482,7 @@ public sealed class DocumentConversionService(
         // A unique child directory confines converter artifacts to the operation that created them.
         var stagingDirectory = Path.Combine(
             directory,
-            $".notemanager-doc2md-{Guid.NewGuid():N}");
+            $"{VaultFileDiscovery.ConversionStagingPrefix}{Guid.NewGuid():N}");
         Directory.CreateDirectory(stagingDirectory);
         return new StagingOutput(
             stagingDirectory,
@@ -564,7 +616,7 @@ public sealed class DocumentConversionService(
         string message,
         CancellationToken cancellationToken)
     {
-        await log.WriteAsync(message, cancellationToken);
+        await log.TryWriteAsync(message, cancellationToken);
         context.ReportStatus(message);
     }
 

@@ -21,6 +21,34 @@ public sealed class EmbeddedMediaReferenceTests
     }
 
     [Fact]
+    public void ParseInlineEmbeddedMediaEmbeds_KeepsCaseDistinctTargets()
+    {
+        var references = MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(
+            "![[Report.pdf]]\n![[report.pdf]]\n![[Report.pdf]]");
+
+        Assert.Equal(["Report.pdf", "report.pdf"], references);
+    }
+
+    [Fact]
+    public void LoadFolder_EquivalentEmbedPathsShowOnePreview()
+    {
+        var root = Directory.CreateTempSubdirectory("NoteManager.PdfPreview").FullName;
+        try
+        {
+            var pdf = Path.Combine(root, "Report.pdf");
+            File.WriteAllText(pdf, "PDF");
+            File.WriteAllText(Path.Combine(root, "note.md"), "![[Report.pdf]]\n![[./Report.pdf]]");
+
+            var note = Assert.Single(MarkdownFolderService.LoadFolder(root).Notes);
+            Assert.Equal(pdf, Assert.Single(note.EmbeddedMediaReferences).ResolvedPath);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void LoadFolder_MixedMediaEmbeds_AreResolvedInMarkdownOrder()
     {
         var root = Path.Combine(

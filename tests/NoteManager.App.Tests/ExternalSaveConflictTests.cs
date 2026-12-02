@@ -54,6 +54,54 @@ public sealed class ExternalSaveConflictTests
         Assert.Equal(NoteSaveConflictKind.ExternalDeletion, viewModel.PendingSaveConflict!.Kind);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReloadConflict_AcceptsTheCurrentDiskRevisionAndUpdatesSearch(bool deleted)
+    {
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("a.md", "oldsearchtoken\n\ntags:\n  - before");
+        var otherPath = folder.WriteNote("b.md", "other note");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        Assert.Single(NoteSearchIndexService.Search(folder.Path, "oldsearchtoken", 10, default).Hits);
+
+        const string external = "newsearchtoken with a longer body\n\ntags:\n  - after";
+        var note = viewModel.SelectedNote!;
+        note.PlainTextContent = "local draft";
+        if (deleted)
+        {
+            File.Delete(notePath);
+            Assert.False(viewModel.TrySaveSelectedNote());
+            Assert.Equal(NoteSaveConflictKind.ExternalDeletion, viewModel.PendingSaveConflict?.Kind);
+            Assert.False(viewModel.TryReloadSelectedNoteAfterSaveConflict());
+            Assert.Equal("local draft", note.PlainTextContent);
+            Assert.True(note.IsDirty);
+            File.WriteAllText(notePath, external);
+        }
+        else
+        {
+            File.WriteAllText(notePath, external);
+            Assert.False(viewModel.TrySaveSelectedNote());
+            Assert.Equal(NoteSaveConflictKind.ExternalModification, viewModel.PendingSaveConflict?.Kind);
+        }
+
+        Assert.True(viewModel.TryReloadSelectedNoteAfterSaveConflict());
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(external, note.PlainTextContent);
+        Assert.False(note.IsDirty);
+        Assert.Null(viewModel.PendingSaveConflict);
+        Assert.Contains(viewModel.NavigationItems, item => item.FilterKey == "after");
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "before");
+        Assert.Empty(NoteSearchIndexService.Search(folder.Path, "oldsearchtoken", 10, default).Hits);
+        Assert.Equal(notePath, Assert.Single(NoteSearchIndexService.Search(folder.Path, "newsearchtoken", 10, default).Hits).Path);
+
+        viewModel.SelectedNote = viewModel.NotesView.Single(item => item.SourceFilePath == otherPath);
+        Assert.Equal(otherPath, viewModel.SelectedNote?.SourceFilePath);
+        Assert.True(viewModel.TrySaveVaultDrafts());
+    }
+
     [Fact]
     public async Task TrySaveSelectedNote_WhenAnotherAppInstanceSavesFirst_PreservesTheFirstInstanceDraft()
     {

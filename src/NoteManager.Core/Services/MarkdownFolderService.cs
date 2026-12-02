@@ -31,7 +31,7 @@ public static class MarkdownFolderService
         };
         options.AttributesToSkip |= FileAttributes.ReparsePoint;
 
-        var files = Directory
+        var files = VaultFileDiscovery
             .EnumerateFiles(normalizedFolder, "*.md", options)
             .Select(path => new FileInfo(path))
             .OrderByDescending(file => file.LastWriteTimeUtc)

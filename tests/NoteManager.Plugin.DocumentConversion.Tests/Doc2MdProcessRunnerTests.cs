@@ -34,6 +34,18 @@ public sealed class Doc2MdProcessRunnerTests
     }
 
     [Fact]
+    public async Task ConvertFileAsync_ReturnsCancellationBeforeStartingProcess()
+    {
+        var runner = new Doc2MdProcessRunner("missing-converter.exe", new());
+        var result = await runner.ConvertFileAsync("source.pdf", "source.md", new CancellationToken(true));
+
+        Assert.True(result.WasCancelled);
+        Assert.False(result.TimedOut);
+        Assert.False(result.Succeeded);
+        Assert.Equal(TimeSpan.Zero, result.Duration);
+    }
+
+    [Fact]
     public async Task ConvertFileAsync_ReturnsInstallationGuidanceWhenCliIsMissing()
     {
         var missingPath = Path.Combine(

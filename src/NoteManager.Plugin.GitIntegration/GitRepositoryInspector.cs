@@ -5,7 +5,11 @@ public sealed record GitRepositoryState(
     string Message,
     string Branch = "",
     string Upstream = "",
-    string GitDirectory = "");
+    string GitDirectory = "")
+{
+    internal string UpstreamRemote { get; init; } = "";
+    internal string UpstreamRef { get; init; } = "";
+}
 
 public sealed class GitRepositoryInspector(GitProcessRunner runner)
 {
@@ -46,7 +50,7 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
 
         var branch = await RequiredAsync(
             repositoryPath,
-            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            ["symbolic-ref", "--quiet", "HEAD"],
             "The repository has a detached HEAD.",
             cancellationToken);
         if (!branch.Result.Succeeded)
@@ -54,6 +58,14 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
             return branch.State;
         }
 
+        const string branchRefPrefix = "refs/heads/";
+        var branchRef = branch.Result.StandardOutput.TrimEnd('\r', '\n');
+        if (!branchRef.StartsWith(branchRefPrefix, StringComparison.Ordinal))
+        {
+            return new GitRepositoryState(false, "Git HEAD does not refer to a local branch.");
+        }
+
+        var branchName = branchRef[branchRefPrefix.Length..];
         var upstream = await RequiredAsync(
             repositoryPath,
             ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
@@ -62,6 +74,34 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
         if (!upstream.Result.Succeeded)
         {
             return upstream.State;
+        }
+
+        var upstreamRemote = await RequiredAsync(
+            repositoryPath,
+            ["config", "--get", $"branch.{branchName}.remote"],
+            "Git could not determine the upstream remote.",
+            cancellationToken);
+        if (!upstreamRemote.Result.Succeeded)
+        {
+            return upstreamRemote.State;
+        }
+
+        var upstreamRef = await RequiredAsync(
+            repositoryPath,
+            ["config", "--get-all", $"branch.{branchName}.merge"],
+            "Git could not determine the upstream branch ref.",
+            cancellationToken);
+        if (!upstreamRef.Result.Succeeded)
+        {
+            return upstreamRef.State;
+        }
+
+        var remote = upstreamRemote.Result.StandardOutput.TrimEnd('\r', '\n');
+        var reference = upstreamRef.Result.StandardOutput.TrimEnd('\r', '\n');
+        if (remote.Length == 0 || !reference.StartsWith(branchRefPrefix, StringComparison.Ordinal)
+            || reference.Contains('\n'))
+        {
+            return new GitRepositoryState(false, "The configured upstream is not a branch Git can push to.");
         }
 
         var gitDirectoryResult = await RequiredAsync(
@@ -119,9 +159,13 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
         return new GitRepositoryState(
             true,
             "Repository ready.",
-            branch.Result.StandardOutput.Trim(),
+            branchName,
             upstream.Result.StandardOutput.Trim(),
-            gitDirectory);
+            gitDirectory)
+        {
+            UpstreamRemote = remote,
+            UpstreamRef = reference
+        };
     }
 
     private static bool HasUnfinishedOperation(string gitDirectory)

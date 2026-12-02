@@ -9,6 +9,7 @@ public sealed class EmbeddedMediaVaultIndex
     private readonly StringComparer _pathComparer;
     // Keep every vault file so conversion-source metadata can resolve DOCX and other non-previewable documents.
     private readonly IReadOnlyList<string> _vaultFilePaths;
+    private readonly ILookup<string, string> _pathSpellings;
     private readonly IReadOnlyDictionary<string, string[]> _filesByFolder;
 
     private EmbeddedMediaVaultIndex(
@@ -20,6 +21,7 @@ public sealed class EmbeddedMediaVaultIndex
         _rootFolder = rootFolder;
         _pathComparer = pathComparer;
         _vaultFilePaths = vaultFilePaths;
+        _pathSpellings = vaultFilePaths.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
         _filesByFolder = filesByFolder;
     }
 
@@ -31,7 +33,7 @@ public sealed class EmbeddedMediaVaultIndex
         var pathComparer = FileSystemPathIdentity.GetComparer(rootFolder);
         // Capture every file once because related-document matching needs formats
         // beyond the PDF and image paths used by explicit Markdown embeds.
-        var allPaths = Directory
+        var allPaths = VaultFileDiscovery
             .EnumerateFiles(rootFolder, "*", options)
             .OrderBy(path => path, pathComparer)
             .ToArray();
@@ -57,12 +59,14 @@ public sealed class EmbeddedMediaVaultIndex
         string markdown,
         string markdownFilePath)
     {
+        var resolvedPaths = new HashSet<string>(StringComparer.Ordinal);
         var embeddedReferences = MarkdownMetadataParser
             .ParseInlineEmbeddedMediaEmbeds(markdown)
             .Select(target => new EmbeddedMediaReference(
                 target,
                 Resolve(target, markdownFilePath),
                 GetKind(target)))
+            .Where(reference => resolvedPaths.Add(GetPathIdentity(reference.ResolvedPath)))
             .ToArray();
 
         // Conversion metadata survives a Markdown rename, unlike implicit basename matching, and exposes non-media sources as attachments.
@@ -75,14 +79,27 @@ public sealed class EmbeddedMediaVaultIndex
 
         // Related documents follow explicit Markdown embeds so authored content
         // keeps its original order, while automatic attachments remain below it.
-        var resolvedPaths = new HashSet<string>(
-            embeddedReferences.Select(reference => reference.ResolvedPath),
-            _pathComparer);
         var relatedDocuments = conversionSourceReferences
             .Concat(ResolveRelatedDocuments(markdownFilePath))
-            .Where(reference => resolvedPaths.Add(reference.ResolvedPath));
+            .Where(reference => resolvedPaths.Add(GetPathIdentity(reference.ResolvedPath)));
 
         return [.. embeddedReferences, .. relatedDocuments];
+    }
+
+    private string GetPathIdentity(string resolvedPath)
+    {
+        // A spelling shared by distinct paths in the snapshot is ambiguous, including in sensitive children of insensitive vaults.
+        var spellings = _pathSpellings[resolvedPath];
+        using var paths = spellings.GetEnumerator();
+        if (!paths.MoveNext())
+        {
+            return resolvedPath;
+        }
+
+        var onlyPath = paths.Current;
+        return !paths.MoveNext() && FileSystemPathIdentity.AreSameFilePath(resolvedPath, onlyPath)
+            ? onlyPath
+            : resolvedPath;
     }
 
     /// <summary>

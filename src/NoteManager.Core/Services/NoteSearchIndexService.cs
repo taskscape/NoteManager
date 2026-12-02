@@ -39,7 +39,7 @@ public static class NoteSearchIndexService
     // Only these SQLite codes prove the file itself is unsafe to retain during an explicit rebuild.
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
-    private const int SchemaVersion = 4;
+    private const int SchemaVersion = 5;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
 
@@ -69,25 +69,25 @@ public static class NoteSearchIndexService
         var indexFolder = Path.Combine(rootFolder, IndexFolderName);
         Directory.CreateDirectory(indexFolder);
         var databasePath = Path.Combine(indexFolder, DatabaseFileName);
-        // Use the vault volume's identity rules for every path-keyed indexing collection.
-        var pathComparer = FileSystemPathIdentity.GetComparer(indexFolder);
-        var files = EnumerateMarkdownFiles(rootFolder, indexFolder, pathComparer, cancellationToken);
+        var rootComparer = FileSystemPathIdentity.GetComparer(rootFolder);
+        var files = EnumerateMarkdownFiles(rootFolder, indexFolder, rootComparer, cancellationToken);
         if (cancellationToken.IsCancellationRequested)
         {
             return new NoteSearchIndexResult(0, 0, 0, 0, databasePath);
         }
 
         // A retry must recreate a corrupt database, not merely attempt another write against it.
-        using var connection = OpenOrRecreateIndex(databasePath, pathComparer);
+        using var connection = OpenOrRecreateIndex(databasePath);
 
-        var indexedFiles = ReadIndexedFiles(connection, pathComparer, cancellationToken);
+        var indexedFiles = ReadIndexedFiles(connection, cancellationToken);
         if (cancellationToken.IsCancellationRequested)
         {
             return new NoteSearchIndexResult(files.Length, 0, 0, 0, databasePath);
         }
 
-        var currentPaths = files
-            .ToHashSet(pathComparer);
+        // Enumeration supplies the stored spelling. A case-only rename removes
+        // the old key, and siblings with distinct spellings remain independent.
+        var currentPaths = files.ToHashSet(StringComparer.Ordinal);
         var removedPaths = indexedFiles.Keys
             .Where(path => !currentPaths.Contains(path))
             .ToArray();
@@ -285,8 +285,7 @@ public static class NoteSearchIndexService
         try
         {
             using var connection = OpenConnection(databasePath, readOnly: true);
-            // Read the persisted collation so searches use the same identity as the index that produced them.
-            var pathComparer = ReadPathComparer(connection);
+            var pathComparer = StringComparer.Ordinal;
             var documents = ReadSearchDocuments(connection, pathComparer, cancellationToken);
             if (documents is null)
             {
@@ -427,7 +426,7 @@ public static class NoteSearchIndexService
                           + Path.DirectorySeparatorChar;
 
         var files = new List<string>();
-        foreach (var path in Directory.EnumerateFiles(rootFolder, "*.md", options))
+        foreach (var path in VaultFileDiscovery.EnumerateFiles(rootFolder, "*.md", options))
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -461,15 +460,13 @@ public static class NoteSearchIndexService
         return connection;
     }
 
-    private static SqliteConnection OpenOrRecreateIndex(
-        string databasePath,
-        StringComparer pathComparer)
+    private static SqliteConnection OpenOrRecreateIndex(string databasePath)
     {
         SqliteConnection? connection = null;
         try
         {
             connection = OpenConnection(databasePath, readOnly: false);
-            InitializeDatabase(connection, pathComparer);
+            InitializeDatabase(connection);
             return connection;
         }
         catch (SqliteException exception) when (
@@ -483,7 +480,7 @@ public static class NoteSearchIndexService
             var recreatedConnection = OpenConnection(databasePath, readOnly: false);
             try
             {
-                InitializeDatabase(recreatedConnection, pathComparer);
+                InitializeDatabase(recreatedConnection);
                 return recreatedConnection;
             }
             catch
@@ -500,12 +497,8 @@ public static class NoteSearchIndexService
         }
     }
 
-    private static void InitializeDatabase(SqliteConnection connection, StringComparer pathComparer)
+    private static void InitializeDatabase(SqliteConnection connection)
     {
-        // The primary-key collation must follow the real volume, otherwise SQLite merges case-distinct notes before search begins.
-        var pathCollation = pathComparer.Equals(StringComparer.OrdinalIgnoreCase)
-            ? "NOCASE"
-            : "BINARY";
         using (var configure = connection.CreateCommand())
         {
             configure.CommandText =
@@ -517,15 +510,16 @@ public static class NoteSearchIndexService
             configure.ExecuteNonQuery();
         }
 
+        using var transaction = connection.BeginTransaction();
         using (var versionCommand = connection.CreateCommand())
         {
+            versionCommand.Transaction = transaction;
             versionCommand.CommandText = "PRAGMA user_version;";
             var currentVersion = Convert.ToInt32(versionCommand.ExecuteScalar());
-            // Rebuild after a vault is moved between volumes with different case semantics as well as after a schema migration.
-            if (currentVersion != SchemaVersion
-                || !HasPathCollation(connection, pathCollation))
+            if (currentVersion != SchemaVersion)
             {
                 using var rebuild = connection.CreateCommand();
+                rebuild.Transaction = transaction;
                 rebuild.CommandText =
                     """
                     DROP TABLE IF EXISTS note_search;
@@ -537,10 +531,11 @@ public static class NoteSearchIndexService
         }
 
         using var create = connection.CreateCommand();
+        create.Transaction = transaction;
         create.CommandText =
             $"""
             CREATE TABLE IF NOT EXISTS indexed_notes (
-                path TEXT PRIMARY KEY COLLATE {pathCollation},
+                path TEXT PRIMARY KEY COLLATE BINARY,
                 relative_path TEXT NOT NULL,
                 title TEXT NOT NULL,
                 tags TEXT NOT NULL,
@@ -570,19 +565,18 @@ public static class NoteSearchIndexService
             PRAGMA user_version = {SchemaVersion};
             """;
         create.ExecuteNonQuery();
+        transaction.Commit();
     }
 
     private static Dictionary<string, IndexedFileSnapshot> ReadIndexedFiles(
         SqliteConnection connection,
-        StringComparer pathComparer,
         CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.CommandText =
             "SELECT path, modified_utc_ticks, file_length, content_hash FROM indexed_notes;";
 
-        // Metadata comparison must not treat case-distinct files as one incremental update.
-        var indexed = new Dictionary<string, IndexedFileSnapshot>(pathComparer);
+        var indexed = new Dictionary<string, IndexedFileSnapshot>(StringComparer.Ordinal);
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
@@ -776,31 +770,6 @@ public static class NoteSearchIndexService
         literalCommand.Parameters["$content"].Value =
             NoteSearchQueryParser.NormalizeLiteral(markdown);
         literalCommand.ExecuteNonQuery();
-    }
-
-    private static StringComparer ReadPathComparer(SqliteConnection connection)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandTimeout = 2;
-        command.CommandText =
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
-        var schema = command.ExecuteScalar() as string;
-        // Older databases used NOCASE; the default preserves distinct identities if schema inspection is unavailable.
-        return schema?.Contains("COLLATE NOCASE", StringComparison.OrdinalIgnoreCase) == true
-            ? StringComparer.OrdinalIgnoreCase
-            : StringComparer.Ordinal;
-    }
-
-    private static bool HasPathCollation(SqliteConnection connection, string pathCollation)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText =
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
-        var schema = command.ExecuteScalar() as string;
-        // A missing table is rebuilt through the normal create path after version or volume validation.
-        return schema?.Contains(
-            $"COLLATE {pathCollation}",
-            StringComparison.OrdinalIgnoreCase) == true;
     }
 
     private static Dictionary<string, SearchDocument>? ReadSearchDocuments(

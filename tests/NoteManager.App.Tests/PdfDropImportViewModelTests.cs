@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using NoteManager.App.Models;
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using Xunit;
 
@@ -37,6 +39,7 @@ public sealed class PdfDropImportViewModelTests
             }
 
             Assert.True(viewModel.TryReloadSelectedNoteAfterSaveConflict());
+            await WaitForIndexAsync(viewModel);
             Assert.Equal("external revision", viewModel.SelectedNote!.PlainTextContent);
             Assert.Equal(referencedByAnotherNote, File.Exists(copy));
             Assert.True(File.Exists(source));
@@ -291,6 +294,221 @@ public sealed class PdfDropImportViewModelTests
             viewModel.Dispose();
             SqliteConnection.ClearAllPools();
             DeleteTestRoot(testRoot);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ImportRollback_KeepsReplacedOrReferencedCopies(bool batchFails, bool replaceCopy)
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var firstNote = Path.Combine(vault, "first.md");
+        var otherNote = Path.Combine(vault, "other.md");
+        var source = Path.Combine(root, "Report draft.pdf");
+        var destination = Path.Combine(vault, "Report draft.pdf");
+        File.WriteAllText(firstNote, "# First note");
+        File.WriteAllText(otherNote, "# Other note");
+        File.WriteAllText(source, "original");
+
+        using var copyReached = new ManualResetEventSlim();
+        using var finishCopy = new ManualResetEventSlim();
+        var viewModel = new MainViewModel(() =>
+        {
+            copyReached.Set();
+            if (!finishCopy.Wait(TimeSpan.FromSeconds(10)) || batchFails)
+            {
+                throw new IOException("The PDF batch did not complete.");
+            }
+        });
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, firstNote);
+            await WaitForIndexAsync(viewModel);
+            var importing = viewModel.ImportPdfFilesAsync(viewModel.SelectedNote!, [source], insertionIndex: null);
+            Assert.True(copyReached.Wait(TimeSpan.FromSeconds(10)));
+
+            if (replaceCopy)
+            {
+                var previousWriteTime = File.GetLastWriteTimeUtc(destination);
+                var replacement = Path.Combine(vault, "replacement.tmp");
+                File.WriteAllText(replacement, "replaced");
+                File.SetLastWriteTimeUtc(replacement, previousWriteTime);
+                File.Move(replacement, destination, overwrite: true);
+            }
+            else
+            {
+                File.WriteAllText(otherNote, "[Report](Report%20draft.pdf)");
+            }
+
+            if (!batchFails)
+            {
+                viewModel.SelectedNote = viewModel.NotesView.Single(note => note.SourceFilePath == otherNote);
+            }
+
+            finishCopy.Set();
+            await importing;
+
+            Assert.Equal(replaceCopy ? "replaced" : "original", File.ReadAllText(destination));
+            Assert.Equal("# First note", File.ReadAllText(firstNote));
+            Assert.Contains(batchFails ? "Could not embed" : "PDF import cancelled", viewModel.StatusText);
+        }
+        finally
+        {
+            finishCopy.Set();
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Theory]
+    [InlineData("Alpha Beta", "Preface\nAlpha Beta", 10)]
+    [InlineData("Remove this line\nAlpha Beta", "Alpha Beta", 4)]
+    [InlineData("Plain text", "😀 Plain text", 1)]
+    public async Task ImportPdfFilesAsync_ChangedTextAppendsAtTheEndOfTheLatestDraft(
+        string original, string edited, int insertionIndex)
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "note.md");
+        var source = Path.Combine(root, "Report.pdf");
+        File.WriteAllText(notePath, original);
+        File.WriteAllText(source, "PDF");
+
+        using var copyReached = new ManualResetEventSlim();
+        using var finishCopy = new ManualResetEventSlim();
+        var viewModel = new MainViewModel(() =>
+        {
+            copyReached.Set();
+            if (!finishCopy.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new IOException("The PDF import did not resume.");
+            }
+        });
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+            var note = viewModel.SelectedNote!;
+            var importing = viewModel.ImportPdfFilesAsync(note, [source], insertionIndex);
+            Assert.True(copyReached.Wait(TimeSpan.FromSeconds(10)));
+            note.PlainTextContent = edited;
+            finishCopy.Set();
+            await importing;
+            await WaitForIndexAsync(viewModel);
+
+            var lineEnd = edited.Contains('\n') ? "\n" : Environment.NewLine;
+            Assert.Equal($"{edited}{lineEnd}{lineEnd}![[Report.pdf]]", File.ReadAllText(notePath));
+        }
+        finally
+        {
+            finishCopy.Set();
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task ImportPdfFilesAsync_LaterCopyFailureRemovesTheOwnedUnreferencedCopy()
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "note.md");
+        var first = Path.Combine(root, "first.pdf");
+        var second = Path.Combine(root, "second.pdf");
+        File.WriteAllText(notePath, "# Note");
+        File.WriteAllText(first, "first PDF");
+        File.WriteAllText(second, "second PDF");
+        var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+            using (File.Open(second, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                await viewModel.ImportPdfFilesAsync(viewModel.SelectedNote!, [first, second], insertionIndex: null);
+            }
+
+            Assert.Empty(Directory.GetFiles(vault, "*.pdf"));
+            Assert.Equal("# Note", File.ReadAllText(notePath));
+            Assert.Contains("Could not embed", viewModel.StatusText);
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task CaseDistinctPdfs_AreImportedAndBothPreviewed()
+    {
+        var root = CreateTestRoot();
+        var sourceFolder = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
+        var documentVault = Directory.CreateDirectory(Path.Combine(root, "documents")).FullName;
+        var noteVault = Directory.CreateDirectory(Path.Combine(root, "notes")).FullName;
+        var previewFolder = Directory.CreateDirectory(Path.Combine(noteVault, "attachments")).FullName;
+        var notePath = Path.Combine(noteVault, "note.md");
+        var sourcePaths = new[] { Path.Combine(sourceFolder, "Report.pdf"), Path.Combine(sourceFolder, "report.pdf") };
+        var viewModel = new MainViewModel();
+        try
+        {
+            if (!EnableCaseSensitiveNames(sourceFolder) || !EnableCaseSensitiveNames(previewFolder))
+            {
+                return;
+            }
+
+            File.WriteAllText(sourcePaths[0], "upper PDF");
+            File.WriteAllText(sourcePaths[1], "lower PDF");
+            File.WriteAllText(notePath, "# Note");
+            await viewModel.LoadMarkdownFolderAsync(documentVault);
+            await WaitForIndexAsync(viewModel);
+            var imported = await viewModel.ImportPdfDocumentsAsync(sourcePaths);
+            Assert.Equal(["upper PDF", "lower PDF"], imported.Select(pdf => File.ReadAllText(pdf.DestinationPath)));
+
+            await viewModel.LoadMarkdownFolderAsync(noteVault, notePath);
+            await WaitForIndexAsync(viewModel);
+            await viewModel.ImportPdfFilesAsync(viewModel.SelectedNote!, sourcePaths, insertionIndex: null);
+            await WaitForIndexAsync(viewModel);
+            Assert.Equal(2, CountEmbeds(File.ReadAllText(notePath)));
+            Assert.Equal(["lower PDF", "upper PDF"], Directory.GetFiles(noteVault, "*.pdf").Select(File.ReadAllText).Order());
+
+            var upper = Path.Combine(previewFolder, "Report.pdf");
+            var lower = Path.Combine(previewFolder, "report.pdf");
+            File.Move(sourcePaths[0], upper);
+            File.Move(sourcePaths[1], lower);
+            foreach (var importedPath in Directory.GetFiles(noteVault, "*.pdf"))
+            {
+                File.Delete(importedPath);
+            }
+
+            File.WriteAllText(notePath, "![[Report.pdf]]\n![[report.pdf]]\n![[attachments/Report.pdf]]");
+            var preview = Assert.Single(MarkdownFolderService.LoadFolder(noteVault).Notes);
+            Assert.Equal([upper, lower], preview.EmbeddedMediaReferences.Select(reference => reference.ResolvedPath));
+
+            var upperFolder = Directory.CreateDirectory(Path.Combine(previewFolder, "Files")).FullName;
+            var lowerFolder = Directory.CreateDirectory(Path.Combine(previewFolder, "files")).FullName;
+            File.WriteAllText(Path.Combine(upperFolder, "Report.pdf"), "neighbor PDF");
+            var intended = Path.Combine(lowerFolder, "Report.pdf");
+            File.WriteAllText(intended, "intended PDF");
+            var nestedNote = Path.Combine(upperFolder, "nested.md");
+            var nestedImport = PdfDropImportService.Import(intended, noteVault, nestedNote);
+            File.WriteAllText(nestedNote, nestedImport.MarkdownEmbed);
+
+            var nestedPreview = MarkdownFolderService.LoadFolder(noteVault).Notes.Single(note => note.SourceFilePath == nestedNote);
+            Assert.Equal(intended, Assert.Single(nestedPreview.EmbeddedMediaReferences).ResolvedPath);
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
         }
     }
 
@@ -554,6 +772,25 @@ public sealed class PdfDropImportViewModelTests
     // Counting embeds verifies that a routed drop cannot append the same PDF more than once.
     private static int CountEmbeds(string content)
         => content.Split("![[", StringSplitOptions.None).Length - 1;
+
+    private static bool EnableCaseSensitiveNames(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "fsutil.exe",
+                ArgumentList = { "file", "SetCaseSensitiveInfo", path, "enable" },
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            process!.WaitForExit();
+        }
+
+        return FileSystemPathIdentity.GetComparer(path) == StringComparer.Ordinal;
+    }
 
     // Shared cleanup keeps each race test isolated even when it creates more than one vault.
     private static string CreateTestRoot()

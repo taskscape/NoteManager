@@ -294,6 +294,8 @@ public partial class MainWindow : Window
             return;
         }
 
+        var contentAtPickerOpen = note.PlainTextContent;
+        var caret = MarkdownEditor.CaretIndex;
         var paths = await PickPdfPathsAsync("Import PDF into note");
 
         if (paths.Length > 0)
@@ -301,7 +303,7 @@ public partial class MainWindow : Window
             await ViewModel.ImportPdfFilesAsync(
                 note,
                 paths,
-                MarkdownEditor.CaretIndex);
+                note.PlainTextContent.Equals(contentAtPickerOpen, StringComparison.Ordinal) ? caret : null);
         }
     }
 
@@ -444,7 +446,6 @@ public partial class MainWindow : Window
             .Select(file => file.TryGetLocalPath())
             .Where(IsPdfPath)
             .Cast<string>()
-            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray() ?? [];
         if (paths.Length == 0)
         {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NoteManager.Plugins;
 
 namespace NoteManager.Plugin.DocumentConversion;
 
@@ -30,6 +31,11 @@ public sealed class Doc2MdProcessRunner(
         string outputPath,
         CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new Doc2MdProcessResult(-1, string.Empty, string.Empty, TimeSpan.Zero, true, false);
+        }
+
         if (!File.Exists(executablePath))
         {
             return new Doc2MdProcessResult(
@@ -79,38 +85,18 @@ public sealed class Doc2MdProcessRunner(
                 false);
         }
 
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
-        var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
-        using var timeoutCancellation = new CancellationTokenSource(
-            TimeSpan.FromMinutes(options.CommandTimeoutMinutes));
-        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            timeoutCancellation.Token);
-
-        var wasCancelled = false;
-        var timedOut = false;
-        try
-        {
-            await process.WaitForExitAsync(linkedCancellation.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            wasCancelled = cancellationToken.IsCancellationRequested;
-            timedOut = !wasCancelled && timeoutCancellation.IsCancellationRequested;
-            TryKillProcessTree(process);
-            await process.WaitForExitAsync(CancellationToken.None);
-        }
-
-        var standardOutput = await stdoutTask;
-        var standardError = await stderrTask;
+        var completion = await PluginProcessCompletion.WaitAsync(
+            process,
+            TimeSpan.FromMinutes(options.CommandTimeoutMinutes),
+            cancellationToken);
         stopwatch.Stop();
         return new Doc2MdProcessResult(
             process.HasExited ? process.ExitCode : -1,
-            standardOutput,
-            standardError,
+            completion.StandardOutput,
+            completion.StandardError,
             stopwatch.Elapsed,
-            wasCancelled,
-            timedOut);
+            completion.WasCancelled,
+            completion.TimedOut);
     }
 
     internal IReadOnlyList<string> BuildArguments(
@@ -135,20 +121,5 @@ public sealed class Doc2MdProcessRunner(
         }
 
         return arguments;
-    }
-
-    private static void TryKillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            // The process exited between the state check and the kill request.
-        }
     }
 }

@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using NoteManager.Desktop.Services;
 
@@ -29,20 +30,27 @@ public partial class PluginsDialog : Window
         object? sender,
         RoutedEventArgs e)
     {
-        if (_changingActivation
-            || _pluginManager is null
+        if (_pluginManager is null
             || sender is not CheckBox checkBox
             || checkBox.DataContext is not PluginListItemViewModel plugin)
         {
             return;
         }
 
+        var enabled = checkBox.IsChecked == true;
+        checkBox.SetCurrentValue(ToggleButton.IsCheckedProperty, plugin.IsEnabled);
+        if (_changingActivation)
+        {
+            return;
+        }
+
         _changingActivation = true;
+        PluginItems.IsEnabled = false;
         try
         {
             await _pluginManager.SetEnabledAsync(
                 plugin,
-                checkBox.IsChecked == true);
+                enabled);
         }
         catch (Exception exception) when (
             exception is InvalidOperationException
@@ -53,8 +61,8 @@ public partial class PluginsDialog : Window
         }
         finally
         {
-            checkBox.IsChecked = plugin.IsEnabled;
             _changingActivation = false;
+            PluginItems.IsEnabled = true;
         }
     }
 

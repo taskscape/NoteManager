@@ -263,6 +263,50 @@ public sealed class NoteSearchViewModelTests
         }
     }
 
+    [Fact]
+    public async Task Search_WhenIndexRefreshFails_RestoresBrowsingAndRetainsQueryForRetry()
+    {
+        var folderPath = Directory.CreateTempSubdirectory("NoteManager.IndexRefresh.").FullName;
+        using var viewModel = new MainViewModel();
+        try
+        {
+            File.WriteAllText(Path.Combine(folderPath, "Alpha.md"), "alpha marker");
+            File.WriteAllText(Path.Combine(folderPath, "Beta.md"), "beta marker");
+            await viewModel.LoadMarkdownFolderAsync(folderPath);
+            await WaitForIndexAsync(viewModel);
+            viewModel.SearchText = "alpha marker";
+            await WaitForSearchAsync(viewModel);
+            await WaitForSearchToFinishAsync(viewModel);
+            Assert.Equal(["Alpha.md"], viewModel.NotesView.Select(note => note.FileName));
+
+            var indexFolder = Path.GetDirectoryName(NoteSearchIndexService.GetDatabasePath(folderPath))!;
+            var backup = indexFolder + ".backup";
+            Directory.Move(indexFolder, backup);
+            File.WriteAllText(indexFolder, "index folder is unavailable");
+
+            await viewModel.RefreshMarkdownFolderAsync();
+            await WaitForIndexAsync(viewModel);
+            Assert.False(viewModel.IsSearchAvailable);
+            Assert.False(viewModel.IsSearchActive);
+            Assert.True(viewModel.CanSortNotes);
+            Assert.Equal(["Alpha.md", "Beta.md"], viewModel.NotesView.Select(note => note.FileName).Order());
+            Assert.Equal("alpha marker", viewModel.SearchText);
+
+            File.Delete(indexFolder);
+            Directory.Move(backup, indexFolder);
+            viewModel.RetrySearchIndexCommand.Execute(null);
+            await WaitForIndexAsync(viewModel);
+            await WaitForSearchAsync(viewModel);
+            await WaitForSearchToFinishAsync(viewModel);
+            Assert.Equal(["Alpha.md"], viewModel.NotesView.Select(note => note.FileName));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            Directory.Delete(folderPath, recursive: true);
+        }
+    }
+
     private static bool SupportsCaseDistinctPaths(string folderPath)
     {
         var probeName = $"case-probe-{Guid.NewGuid():N}";

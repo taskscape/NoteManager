@@ -27,6 +27,18 @@ public sealed class DocumentConversionLog(string configurationDirectory)
         }
     }
 
+    internal async Task TryWriteAsync(string message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await WriteAsync(message, cancellationToken);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Conversion and status reporting can continue without the diagnostic log.
+        }
+    }
+
     private void DeleteExpiredLogs()
     {
         var threshold = DateTime.Today.AddMonths(-RetentionMonths);
@@ -44,7 +56,14 @@ public sealed class DocumentConversionLog(string configurationDirectory)
                     out var date)
                 && date < threshold)
             {
-                File.Delete(path);
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Retry a locked log on the next retention pass.
+                }
             }
         }
     }

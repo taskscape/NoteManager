@@ -176,15 +176,7 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
         catch (Exception exception)
         {
             var message = $"Document conversion scan failed: {exception.Message}";
-            try
-            {
-                await log.WriteAsync(message, CancellationToken.None);
-            }
-            catch
-            {
-                // The UI status remains the final fallback when logging fails.
-            }
-
+            await log.TryWriteAsync(message, CancellationToken.None);
             context.ReportStatus(message);
         }
     }

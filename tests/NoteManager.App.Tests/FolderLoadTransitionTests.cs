@@ -200,6 +200,105 @@ public sealed class FolderLoadTransitionTests
     }
 
     [Fact]
+    public async Task NewNote_WhenFolderOpenFails_RemainsVisibleInTheCurrentVault()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("first.md", "First");
+        var createdPath = Path.Combine(folder.Path, "new.md");
+        using var creationStarted = new ManualResetEventSlim();
+        using var continueCreation = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel(MarkdownFolderService.LoadFolder, _ =>
+        {
+            creationStarted.Set();
+            if (!continueCreation.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release note creation.");
+            }
+
+            return folder.WriteNote("new.md", "createdduringopen");
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(viewModel);
+        var creation = viewModel.CreateNewNoteAsync();
+        try
+        {
+            await WaitForSetAsync(creationStarted);
+            Assert.False(await viewModel.TryLoadMarkdownFolderAsync(Path.Combine(folder.Path, "missing")));
+        }
+        finally
+        {
+            continueCreation.Set();
+        }
+
+        await creation;
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(folder.Path, viewModel.CurrentFolderPath);
+        Assert.Equal(createdPath, viewModel.SelectedNote?.SourceFilePath);
+        Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == createdPath);
+        var result = NoteSearchIndexService.Search(folder.Path, "createdduringopen", 10, default);
+        Assert.Equal(createdPath, Assert.Single(result.Hits).Path);
+    }
+
+    [Fact]
+    public async Task Reopen_WhenCreationFinishesAfterTheScan_KeepsTheNewNote()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("first.md", "First");
+        var createdPath = Path.Combine(folder.Path, "new.md");
+        using var creationStarted = new ManualResetEventSlim();
+        using var continueCreation = new ManualResetEventSlim();
+        using var snapshotRead = new ManualResetEventSlim();
+        using var releaseSnapshot = new ManualResetEventSlim();
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                snapshotRead.Set();
+                if (!releaseSnapshot.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release folder reopening.");
+                }
+            }
+
+            return snapshot;
+        },
+        _ =>
+        {
+            creationStarted.Set();
+            if (!continueCreation.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release note creation.");
+            }
+
+            return folder.WriteNote("new.md", "Created while reopening");
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(viewModel);
+        var creation = viewModel.CreateNewNoteAsync();
+        await WaitForSetAsync(creationStarted);
+        var reopen = viewModel.TryLoadMarkdownFolderAsync(folder.Path);
+        try
+        {
+            await WaitForSetAsync(snapshotRead);
+            continueCreation.Set();
+            await creation;
+        }
+        finally
+        {
+            continueCreation.Set();
+            releaseSnapshot.Set();
+        }
+
+        Assert.True(await reopen);
+        await WaitForIndexAsync(viewModel);
+        Assert.Single(viewModel.NotesView, note => note.SourceFilePath == createdPath);
+    }
+
+    [Fact]
     public async Task Refresh_WhenAnOlderSnapshotFinishesLast_KeepsTheNewerSnapshot()
     {
         using var folder = new TemporaryNoteFolder();
@@ -239,6 +338,50 @@ public sealed class FolderLoadTransitionTests
 
         Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == newPath);
         await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenRenameFinishesAfterTheScan_RescansAndIncludesExternalNotes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var original = folder.WriteNote("first.md", "First");
+        using var snapshotRead = new ManualResetEventSlim();
+        using var releaseSnapshot = new ManualResetEventSlim();
+        var scans = 0;
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                snapshotRead.Set();
+                if (!releaseSnapshot.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release refresh.");
+                }
+            }
+
+            return snapshot;
+        });
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, original);
+        await WaitForIndexAsync(viewModel);
+        var published = folder.WriteNote("external.md", "Published by the plugin");
+        var refresh = viewModel.RefreshMarkdownFolderAsync();
+        try
+        {
+            await WaitForSetAsync(snapshotRead);
+            Assert.True(viewModel.TryRenameNote(viewModel.SelectedNote!, "renamed.md"));
+        }
+        finally
+        {
+            releaseSnapshot.Set();
+        }
+
+        await refresh;
+        await WaitForIndexAsync(viewModel);
+        Assert.Contains(viewModel.NotesView, note => note.SourceFilePath == published);
+        Assert.DoesNotContain(viewModel.NotesView, note => note.SourceFilePath == original);
+        Assert.Equal(Path.Combine(folder.Path, "renamed.md"), viewModel.SelectedNote?.SourceFilePath);
     }
 
     [Fact]

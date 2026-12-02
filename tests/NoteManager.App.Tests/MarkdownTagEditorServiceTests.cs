@@ -73,6 +73,45 @@ public sealed class MarkdownTagEditorServiceTests
         Assert.Contains("Body.", updated);
     }
 
+    [Theory]
+    [InlineData("```")]
+    [InlineData("~~~~")]
+    public void RewriteTagBlocks_PreservesMetadataExamplesInFences(string fence)
+    {
+        var example = $"{fence}yaml\r\ntags:\r\n  - sample\r\n{fence}\r\n";
+        var markdown = $"{example}\r\ntags:\r\n  - actual\r\n";
+
+        Assert.Equal(["actual"], MarkdownMetadataParser.ParseTags(markdown));
+
+        var updated = MarkdownTagEditorService.RewriteTagBlocks(markdown, ["personal"]);
+        Assert.Equal($"{example}\r\ntags:\r\n  - personal\r\n", updated);
+        Assert.Equal(["personal"], MarkdownMetadataParser.ParseTags(updated));
+    }
+
+    [Fact]
+    public void RewriteTagBlocks_CreatesMetadataBeforeAnUnclosedFence()
+    {
+        const string example = "````yaml\n```\ntags:\n  - example";
+        const string markdown = "# Note\n\n" + example;
+
+        var updated = MarkdownTagEditorService.RewriteTagBlocks(markdown, ["personal"]);
+
+        Assert.Contains(example, updated, StringComparison.Ordinal);
+        Assert.Equal(["personal"], MarkdownMetadataParser.ParseTags(updated));
+    }
+
+    [Fact]
+    public void RewriteTagBlocks_PreservesFencedExampleInsideListItem()
+    {
+        const string example = "1. ~~~yaml\n   tags:\n     - sample\n   ~~~\n";
+        const string markdown = example + "\ntags:\n  - actual";
+
+        var updated = MarkdownTagEditorService.RewriteTagBlocks(markdown, ["personal"]);
+
+        Assert.Equal(["actual"], MarkdownMetadataParser.ParseTags(markdown));
+        Assert.Equal(example + "\ntags:\n  - personal", updated);
+    }
+
     [Fact]
     public void ParseTagInput_AcceptsMultipleNamesAndRejectsSpecialCharacters()
     {

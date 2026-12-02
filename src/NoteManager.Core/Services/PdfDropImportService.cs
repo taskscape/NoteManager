@@ -1,4 +1,8 @@
+using System.Security.Cryptography;
+
 namespace NoteManager.App.Services;
+
+internal sealed record PdfCopyRevision(long Length, DateTime LastWriteUtc, string Sha256);
 
 public sealed record ImportedPdf(
     string SourcePath,
@@ -8,18 +12,47 @@ public sealed record ImportedPdf(
 {
     public string MarkdownEmbed => $"![[{EmbedTarget}]]";
 
-    internal (long Length, DateTime LastWriteUtc, DateTime CreatedUtc)? CopyRevision { get; init; }
+    internal PdfCopyRevision? CopyRevision { get; init; }
 
-    internal static (long, DateTime, DateTime) ReadCopyRevision(string path)
+    internal static PdfCopyRevision ReadCopyRevision(string path)
     {
-        var file = new FileInfo(path);
-        return (file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc);
+        using var file = File.OpenRead(path);
+        return new PdfCopyRevision(
+            file.Length,
+            File.GetLastWriteTimeUtc(file.SafeFileHandle),
+            Convert.ToHexString(SHA256.HashData(file)));
     }
 }
 
 public static class PdfDropImportService
 {
     private const int MaximumCollisionSuffix = 10_000;
+
+    internal static string[] GetSourcePdfPaths(IEnumerable<string> sourcePaths)
+    {
+        var candidates = sourcePaths
+            .Where(path => File.Exists(path)
+                           && Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            .Select(Path.GetFullPath);
+        var paths = new List<string>();
+        var spellings = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in candidates)
+        {
+            if (!spellings.TryGetValue(path, out var variants))
+            {
+                variants = [];
+                spellings.Add(path, variants);
+            }
+
+            if (!variants.Any(variant => FileSystemPathIdentity.AreSameFilePath(path, variant)))
+            {
+                variants.Add(path);
+                paths.Add(path);
+            }
+        }
+
+        return paths.ToArray();
+    }
 
     public static ImportedPdf Import(
         string sourcePath,
@@ -54,14 +87,22 @@ public static class PdfDropImportService
 
         var embedBaseFolder = ResolveEmbedBaseFolder(markdownFilePath, fullVaultRoot);
         var isInsideVault = VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, fullSourcePath);
-        var destinationPath = isInsideVault
-            ? fullSourcePath
+        var (destinationPath, revision) = isInsideVault
+            ? (fullSourcePath, null)
             : CopyToVaultRootWithUniqueName(fullSourcePath, fullVaultRoot);
-        var relativePath = Path
-            .GetRelativePath(embedBaseFolder, destinationPath)
-            .Replace(Path.DirectorySeparatorChar, '/');
+        var relativePath = Path.GetRelativePath(embedBaseFolder, destinationPath);
+        var isNoteRelative = markdownFilePath is not null;
+        if (isNoteRelative
+            && !FileSystemPathIdentity.AreSameFilePath(
+                Path.GetFullPath(Path.Combine(embedBaseFolder, relativePath)), destinationPath))
+        {
+            // Path.GetRelativePath can merge case-distinct directory names on Windows.
+            relativePath = Path.GetRelativePath(fullVaultRoot, destinationPath);
+            isNoteRelative = false;
+        }
 
-        if (markdownFilePath is not null
+        relativePath = relativePath.Replace(Path.DirectorySeparatorChar, '/');
+        if (isNoteRelative
             && relativePath.Contains('/')
             && !relativePath.StartsWith("../", StringComparison.Ordinal))
         {
@@ -74,7 +115,7 @@ public static class PdfDropImportService
             ObsidianEmbedTarget.EscapeLiteralPath(relativePath),
             WasCopied: !isInsideVault)
         {
-            CopyRevision = isInsideVault ? null : ImportedPdf.ReadCopyRevision(destinationPath)
+            CopyRevision = revision
         };
     }
 
@@ -114,62 +155,49 @@ public static class PdfDropImportService
         return string.Concat(prefix, embedBlock, suffix);
     }
 
-    private static string CopyToVaultRootWithUniqueName(
+    private static (string Path, PdfCopyRevision Revision) CopyToVaultRootWithUniqueName(
         string sourcePath,
         string vaultRoot)
     {
         var baseName = Path.GetFileNameWithoutExtension(sourcePath);
         var extension = Path.GetExtension(sourcePath);
 
-        using var source = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read);
-
-        for (var suffix = 0; suffix <= MaximumCollisionSuffix; suffix++)
+        var stagedPath = Path.Combine(vaultRoot, $".notemanager-pdf-{Guid.NewGuid():N}.tmp");
+        try
         {
-            var fileName = suffix == 0
-                ? $"{baseName}{extension}"
-                : $"{baseName} ({suffix}){extension}";
-            var candidatePath = Path.Combine(vaultRoot, fileName);
-            FileStream destination;
-
-            try
+            using (var source = File.OpenRead(sourcePath))
+            using (var destination = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                destination = new FileStream(
-                    candidatePath,
-                    FileMode.CreateNew,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 81920,
-                    FileOptions.WriteThrough);
-            }
-            catch (IOException) when (File.Exists(candidatePath))
-            {
-                continue;
+                source.CopyTo(destination);
+                destination.Flush(flushToDisk: true);
             }
 
-            try
+            var revision = ImportedPdf.ReadCopyRevision(stagedPath);
+            for (var suffix = 0; suffix <= MaximumCollisionSuffix; suffix++)
             {
-                using (destination)
+                var fileName = suffix == 0
+                    ? $"{baseName}{extension}"
+                    : $"{baseName} ({suffix}){extension}";
+                var candidatePath = Path.Combine(vaultRoot, fileName);
+                try
                 {
-                    source.CopyTo(destination);
-                    destination.Flush(flushToDisk: true);
+                    // The vault sees a complete file, and the recorded revision belongs to our staging file.
+                    File.Move(stagedPath, candidatePath);
+                    return (candidatePath, revision);
                 }
+                catch (IOException) when (File.Exists(candidatePath))
+                {
+                    // An existing attachment won this name.
+                }
+            }
 
-                return candidatePath;
-            }
-            catch
-            {
-                destination.Dispose();
-                TryDeleteIncompleteCopy(candidatePath);
-                throw;
-            }
+            throw new IOException(
+                $"No available filename was found for {Path.GetFileName(sourcePath)}.");
         }
-
-        throw new IOException(
-            $"No available filename was found for {Path.GetFileName(sourcePath)}.");
+        finally
+        {
+            TryDeleteIncompleteCopy(stagedPath);
+        }
     }
 
     private static string DetectNewLine(string markdown)

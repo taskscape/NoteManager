@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text;
+using NoteManager.App.Services;
 using NoteManager.Plugins;
 using Xunit;
 
@@ -7,6 +9,165 @@ namespace NoteManager.Plugin.DocumentConversion.Tests;
 [Trait("Category", "Unit")]
 public sealed class DocumentConversionServiceTests
 {
+    [Theory]
+    [InlineData("EFBBBFFF")]
+    [InlineData("FFFE00D8")]
+    [InlineData("FFFE000000001100")]
+    public async Task ConvertPendingAsync_ContinuesAfterMalformedBomText(string hexadecimalBytes)
+    {
+        using var folder = new TemporaryFolder();
+        var badInput = Path.Combine(folder.Path, "malformed.TXT");
+        var goodInput = Path.Combine(folder.Path, "healthy.txt");
+        File.WriteAllBytes(badInput, Convert.FromHexString(hexadecimalBytes));
+        File.WriteAllText(goodInput, "healthy");
+        File.SetLastWriteTimeUtc(goodInput, DateTime.UtcNow.AddMinutes(-1));
+        var statuses = new List<string>();
+        var context = CreateContext(folder.Path, statuses.Add);
+        var runner = new StubRunner((input, output) =>
+        {
+            Assert.Equal("healthy.txt", Path.GetFileName(input));
+            File.WriteAllText(output, "converted");
+            return SuccessResult();
+        });
+
+        var result = await new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new()).ConvertPendingAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(1, result.Failures);
+        Assert.Equal(1, result.Converted);
+        Assert.Contains(statuses, status => status.Contains("malformed.TXT") && status.Contains("not valid UTF-8"));
+        Assert.False(File.Exists(Path.ChangeExtension(badInput, ".md")));
+        Assert.True(File.Exists(Path.ChangeExtension(goodInput, ".md")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConvertPendingAsync_KeepsStagePrivateDuringOverlappingVaultScan(bool publishes)
+    {
+        using var folder = new TemporaryFolder();
+        File.WriteAllText(Path.Combine(folder.Path, "report.txt"), "source");
+        var abandoned = Directory.CreateDirectory(Path.Combine(folder.Path, $".notemanager-doc2md-{Guid.NewGuid():N}"));
+        File.WriteAllText(Path.Combine(abandoned.FullName, "orphan.txt"), "old converter input");
+        File.WriteAllText(Path.Combine(abandoned.FullName, "orphan.md"), "<!-- notemanager-conversion-source: ../report.txt -->");
+        var refreshCount = 0;
+        var context = CreateContext(folder.Path, refreshDocumentsAsync: _ =>
+        {
+            refreshCount++;
+            Assert.Equal("report.md", Assert.Single(MarkdownFolderService.LoadFolder(folder.Path).Notes).FileName);
+            return Task.CompletedTask;
+        });
+        var runner = new StubRunner((input, output) =>
+        {
+            Assert.Equal("report.txt", Path.GetFileName(input));
+            File.WriteAllText(output, "partial Markdown");
+            Assert.Empty(MarkdownFolderService.LoadFolder(folder.Path).Notes);
+            return publishes ? SuccessResult() : FailureResult();
+        });
+
+        var result = await new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new()).ConvertPendingAsync(context);
+
+        Assert.Equal(1, result.Total);
+        Assert.Equal(publishes, result.Succeeded);
+        Assert.Equal(publishes ? 1 : 0, refreshCount);
+        Assert.Equal(publishes, File.Exists(Path.Combine(folder.Path, "report.md")));
+    }
+
+    [Fact]
+    public void FindPendingDocuments_PreservesCaseDistinctInputsAndConversionMarkers()
+    {
+        using var folder = new TemporaryFolder();
+        var nested = Directory.CreateDirectory(Path.Combine(folder.Path, "nested")).FullName;
+        if (OperatingSystem.IsWindows())
+        {
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "fsutil.exe"))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var argument in new[] { "file", "SetCaseSensitiveInfo", nested, "enable" })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var enableCaseSensitivity = Process.Start(startInfo);
+            enableCaseSensitivity!.WaitForExit();
+        }
+
+        if (FileSystemPathIdentity.GetComparer(nested) == StringComparer.OrdinalIgnoreCase)
+        {
+            return;
+        }
+
+        var upper = Path.Combine(nested, "Report.txt");
+        var lower = Path.Combine(nested, "report.txt");
+        File.WriteAllText(upper, "upper");
+        File.WriteAllText(lower, "lower");
+        Assert.Equal(2, DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true).Count);
+        var marker = Path.Combine(folder.Path, "Renamed.md");
+        File.WriteAllText(marker, "<!-- notemanager-conversion-source: NESTED/report.txt -->");
+        if (!File.Exists(Path.Combine(folder.Path, "NESTED", "report.txt")))
+        {
+            Assert.Equal(2, DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true).Count);
+            File.WriteAllText(marker, "<!-- notemanager-conversion-source: nested/report.txt -->");
+        }
+
+        var pending = Assert.Single(DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true));
+
+        Assert.Equal(upper, pending.InputPath);
+        Assert.Equal(Path.ChangeExtension(upper, ".md"), pending.OutputPath);
+        Assert.Equal("upper", File.ReadAllText(pending.InputPath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertPendingAsync_ContinuesWithUnavailableLog(bool logFailsDuringBatch)
+    {
+        using var folder = new TemporaryFolder();
+        var pendingFailure = Path.Combine(folder.Path, "bad.txt");
+        var pendingSuccess = Path.Combine(folder.Path, "good.txt");
+        File.WriteAllText(pendingFailure, "bad");
+        File.WriteAllText(pendingSuccess, "good");
+        File.SetLastWriteTimeUtc(pendingSuccess, DateTime.UtcNow.AddMinutes(-1));
+        var statuses = new List<string>();
+        var context = CreateContext(folder.Path, statuses.Add);
+        Directory.CreateDirectory(context.ConfigurationDirectory);
+        var logPath = Path.Combine(context.ConfigurationDirectory, "logs");
+        if (!logFailsDuringBatch)
+        {
+            File.WriteAllText(logPath, "log folder unavailable");
+        }
+
+        var runner = new StubRunner((input, output) =>
+        {
+            if (Path.GetFileName(input) == "bad.txt")
+            {
+                if (logFailsDuringBatch)
+                {
+                    Directory.Move(logPath, Path.Combine(context.ConfigurationDirectory, "logs-before-failure"));
+                    File.WriteAllText(logPath, "log folder became unavailable");
+                }
+
+                return FailureResult();
+            }
+
+            File.WriteAllText(output, "converted");
+            return SuccessResult();
+        });
+
+        var result = await new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new()).ConvertPendingAsync(context);
+
+        Assert.Equal(1, result.Failures);
+        Assert.Equal(1, result.Converted);
+        Assert.Contains(statuses, status => status.Contains("failed for 'bad.txt'"));
+        Assert.Equal(result.Message, statuses[^1]);
+        Assert.True(File.Exists(Path.ChangeExtension(pendingSuccess, ".md")));
+    }
+
     [Fact]
     public async Task ConvertPendingAsync_PreservesSuccessfulOutputAndLeavesSharedTemporaryFilesUntouched()
     {

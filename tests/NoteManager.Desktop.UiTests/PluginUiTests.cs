@@ -45,12 +45,103 @@ internal sealed class PluginUiTests : UiTestBase
             Does.Contain("Plugin stop failure for this test."));
     }
 
-    private sealed class ShutdownPlugin(string id, Func<Task> stop) : INoteManagerPlugin
+    [Test]
+    public async Task SetVaultAsync_FailedPluginStartKeepsTheSavedActivationForRetry()
+    {
+        var failStart = true;
+        var plugin = new ShutdownPlugin("retry", () => Task.CompletedTask,
+            () => failStart ? Task.FromException(new IOException("Settings temporarily unavailable.")) : Task.CompletedTask);
+        var store = new PluginActivationStore();
+        store.Save(Vault.RootPath, [plugin.Metadata.Id]);
+        var manager = CreatePluginManager(plugin);
+        var entry = manager.Plugins.Single();
+
+        await manager.SetVaultAsync(Vault.RootPath);
+
+        Assert.That(entry.IsEnabled, Is.True);
+        Assert.That(entry.IsRunning, Is.False);
+        Assert.That(entry.Status, Does.Contain("Settings temporarily unavailable"));
+        Assert.That(store.Load(Vault.RootPath), Does.Contain(plugin.Metadata.Id));
+
+        failStart = false;
+        await manager.SetVaultAsync(Vault.RootPath);
+        Assert.That(entry.IsEnabled, Is.True);
+        Assert.That(entry.IsRunning, Is.True);
+        await manager.StopAllAsync();
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task SetEnabledAsync_IfActivationCannotBeSavedKeepsThePreviousRunningState(bool enable)
+    {
+        var starts = 0;
+        var stops = 0;
+        var plugin = new ShutdownPlugin(
+            "locked-activation",
+            () => { stops++; return Task.CompletedTask; },
+            () => { starts++; return Task.CompletedTask; });
+        var store = new PluginActivationStore();
+        store.Save(Vault.RootPath, enable ? [] : [plugin.Metadata.Id]);
+        var manager = CreatePluginManager(plugin);
+        await manager.SetVaultAsync(Vault.RootPath);
+        var entry = manager.Plugins.Single();
+
+        using (File.Open(store.GetActivationFilePath(Vault.RootPath), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var failure = Assert.CatchAsync(async () => await manager.SetEnabledAsync(entry, enable));
+            Assert.That(failure, Is.InstanceOf<IOException>().Or.InstanceOf<UnauthorizedAccessException>());
+            Assert.That(entry.IsEnabled, Is.EqualTo(!enable));
+            Assert.That(entry.IsRunning, Is.EqualTo(!enable));
+            Assert.That(store.Load(Vault.RootPath).Contains(entry.Id), Is.EqualTo(!enable));
+            Assert.That(starts, Is.EqualTo(enable ? 0 : 1));
+            Assert.That(stops, Is.Zero);
+        }
+
+        await manager.SetEnabledAsync(entry, enable);
+        Assert.That(entry.IsEnabled, Is.EqualTo(enable));
+        Assert.That(entry.IsRunning, Is.EqualTo(enable));
+        Assert.That(store.Load(Vault.RootPath).Contains(entry.Id), Is.EqualTo(enable));
+        await manager.StopAllAsync();
+    }
+
+    [Test]
+    public async Task SetEnabledAsync_FailedStopRestoresThePreviousActivation()
+    {
+        var failStop = true;
+        var plugin = new ShutdownPlugin("retry-stop",
+            () => failStop ? Task.FromException(new IOException("Plugin is still working.")) : Task.CompletedTask);
+        var store = new PluginActivationStore();
+        store.Save(Vault.RootPath, [plugin.Metadata.Id]);
+        var manager = CreatePluginManager(plugin);
+        await manager.SetVaultAsync(Vault.RootPath);
+        var entry = manager.Plugins.Single();
+
+        await manager.SetEnabledAsync(entry, false);
+
+        Assert.That(entry.IsEnabled, Is.True);
+        Assert.That(entry.IsRunning, Is.True);
+        Assert.That(entry.Status, Does.Contain("Plugin is still working"));
+        Assert.That(store.Load(Vault.RootPath), Does.Contain(plugin.Metadata.Id));
+
+        failStop = false;
+        await manager.SetEnabledAsync(entry, false);
+        Assert.That(entry.IsRunning, Is.False);
+        Assert.That(store.Load(Vault.RootPath), Does.Not.Contain(plugin.Metadata.Id));
+    }
+
+    private PluginManager CreatePluginManager(INoteManagerPlugin plugin)
+        => new(
+            [new DiscoveredPlugin("plugin.dll", plugin, null)],
+            (_, _) => Task.FromResult(true), (_, _) => { }, (_, _) => { }, (_, _, _) => { },
+            refreshDocumentsAsync: null,
+            activityLog: new ApplicationActivityLog(Path.Combine(Vault.WorkspacePath, "plugin-logs")));
+
+    private sealed class ShutdownPlugin(string id, Func<Task> stop, Func<Task>? start = null) : INoteManagerPlugin
     {
         public PluginMetadata Metadata { get; } = new(id, id, "Shutdown fixture", "1.0");
 
         public Task StartAsync(PluginHostContext context, CancellationToken cancellationToken = default)
-            => Task.CompletedTask;
+            => start?.Invoke() ?? Task.CompletedTask;
 
         public Task StopAsync(CancellationToken cancellationToken = default) => stop();
 

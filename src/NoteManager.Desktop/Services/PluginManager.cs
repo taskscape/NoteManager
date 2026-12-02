@@ -140,7 +140,6 @@ public sealed class PluginManager
                 _reportStatus(_vaultPath, $"Plugin activation configuration could not be read: {exception.Message}");
             }
 
-            var activationChanged = false;
             foreach (var entry in Plugins)
             {
                 _reportIndicatorVisibility(_vaultPath, entry.Id, false);
@@ -150,17 +149,8 @@ public sealed class PluginManager
                 entry.Status = entry.IsEnabled ? "Starting…" : "Available";
                 if (entry.IsEnabled)
                 {
-                    if (!await TryStartEntryAsync(entry, cancellationToken))
-                    {
-                        entry.IsEnabled = false;
-                        activationChanged |= _enabledPluginIds.Remove(entry.Id);
-                    }
+                    await StartEntryAsync(entry, cancellationToken);
                 }
-            }
-
-            if (activationChanged)
-            {
-                _activationStore.Save(_vaultPath, _enabledPluginIds);
             }
         }
         finally
@@ -189,28 +179,70 @@ public sealed class PluginManager
                 throw new InvalidOperationException("This plugin could not be loaded.");
             }
 
-            if (enabled)
+            var previousActivation = _enabledPluginIds;
+            if (enabled != previousActivation.Contains(entry.Id))
             {
-                entry.Status = "Starting…";
-                if (!await TryStartEntryAsync(entry, cancellationToken))
+                var activation = new HashSet<string>(previousActivation, previousActivation.Comparer);
+                if (enabled)
                 {
-                    entry.IsEnabled = false;
-                    throw new InvalidOperationException(entry.Status);
+                    activation.Add(entry.Id);
+                }
+                else
+                {
+                    activation.Remove(entry.Id);
                 }
 
-                _enabledPluginIds.Add(entry.Id);
-                entry.IsEnabled = true;
-            }
-            else
-            {
-                await StopEntryAsync(entry, cancellationToken);
-                _reportIndicatorVisibility(_vaultPath, entry.Id, false);
-                _enabledPluginIds.Remove(entry.Id);
-                entry.IsEnabled = false;
-                entry.Status = "Available";
+                _activationStore.Save(_vaultPath, activation);
+                _enabledPluginIds = activation;
+                entry.IsEnabled = enabled;
             }
 
-            _activationStore.Save(_vaultPath, _enabledPluginIds);
+            // A failed start keeps the saved intent so reopening the vault can retry it.
+            if (enabled)
+            {
+                if (!entry.IsRunning)
+                {
+                    entry.Status = "Starting…";
+                    await StartEntryAsync(entry, cancellationToken);
+                }
+
+                return;
+            }
+
+            try
+            {
+                await StopEntryAsync(entry, cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                entry.Status = $"Could not stop: {exception.Message}";
+                _activityLog.TryWriteOperationFailure($"Stopping plugin {entry.Id}", exception);
+                if (previousActivation.Contains(entry.Id))
+                {
+                    try
+                    {
+                        _activationStore.Save(_vaultPath, previousActivation);
+                        _enabledPluginIds = previousActivation;
+                        entry.IsEnabled = true;
+                    }
+                    catch (Exception restoreException) when (
+                        restoreException is IOException or UnauthorizedAccessException)
+                    {
+                        entry.Status += $". Could not restore the previous activation: {restoreException.Message}";
+                        _activityLog.TryWriteOperationFailure($"Restoring activation for {entry.Id}", restoreException);
+                    }
+                }
+
+                if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                return;
+            }
+
+            _reportIndicatorVisibility(_vaultPath, entry.Id, false);
+            entry.Status = "Available";
         }
         finally
         {
@@ -269,13 +301,13 @@ public sealed class PluginManager
         return true;
     }
 
-    private async Task<bool> TryStartEntryAsync(
+    private async Task StartEntryAsync(
         PluginListItemViewModel entry,
         CancellationToken cancellationToken)
     {
         if (_vaultPath is null || entry.DiscoveredPlugin.Instance is null)
         {
-            return false;
+            return;
         }
 
         try
@@ -298,15 +330,14 @@ public sealed class PluginManager
             entry.IsRunning = inactiveReason is null;
             entry.Status = inactiveReason ?? "Active";
             _reportIndicatorVisibility(contextVaultPath, entry.Id, entry.IsRunning);
-            return true;
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (
+            exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             entry.IsRunning = false;
             entry.Status = $"Could not start: {exception.Message}";
             _reportIndicatorVisibility(_vaultPath, entry.Id, false);
             _reportStatus(_vaultPath, $"{entry.Name} could not start: {exception.Message}");
-            return false;
         }
     }
 

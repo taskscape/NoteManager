@@ -29,6 +29,7 @@ public sealed class NoteDeletionConcurrencyTests
             allowWorkerToFinish.Wait(TimeSpan.FromSeconds(10));
         });
         await viewModel.LoadMarkdownFolderAsync(folder.Path, deletedPath);
+        await WaitForIndexAsync(viewModel);
         var deletedNote = Assert.IsType<NoteItem>(viewModel.SelectedNote);
         deletedNote.PlainTextContent = "unsaved draft";
         var retainedNote = Assert.Single(viewModel.NotesView, note =>
@@ -119,12 +120,16 @@ public sealed class NoteDeletionConcurrencyTests
         await WaitForIndexAsync(viewModel);
     }
 
-    [Fact]
-    public async Task RefreshDuringDelete_KeepsTargetUntilTheDeleteCompletes()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task LoadingNotesDuringDelete_KeepsTargetUntilTheDeleteCompletes(bool reopen, bool alternateCase)
     {
         using var folder = new TemporaryNoteFolder();
         var deletedPath = folder.WriteNote("deleted.md", "uniquedeletiontoken");
-        folder.WriteNote("retained.md", "other note");
+        var retainedPath = folder.WriteNote("retained.md", "other note");
+        File.SetLastWriteTimeUtc(deletedPath, File.GetLastWriteTimeUtc(retainedPath).AddMinutes(-5));
         using var workerStarted = new ManualResetEventSlim();
         using var allowDeleteToFinish = new ManualResetEventSlim();
         using var viewModel = new MainViewModel((string path) =>
@@ -145,10 +150,35 @@ public sealed class NoteDeletionConcurrencyTests
         await WaitForSetAsync(workerStarted);
         try
         {
-            await viewModel.RefreshMarkdownFolderAsync();
+            if (reopen)
+            {
+                var reopenPath = folder.Path;
+                var requestedNote = deletedPath;
+                if (alternateCase)
+                {
+                    var alternate = Path.Combine(
+                        Path.GetDirectoryName(folder.Path)!,
+                        Path.GetFileName(folder.Path).ToUpperInvariant());
+                    if (Directory.Exists(alternate))
+                    {
+                        reopenPath = alternate;
+                        requestedNote = Path.Combine(alternate, "DELETED.MD");
+                    }
+                }
+
+                Assert.True(await viewModel.TryLoadMarkdownFolderAsync(
+                    reopenPath + Path.DirectorySeparatorChar,
+                    requestedNote));
+            }
+            else
+            {
+                await viewModel.RefreshMarkdownFolderAsync();
+            }
+
             await WaitForIndexAsync(viewModel);
             Assert.Same(note, viewModel.SelectedNote);
             Assert.False(viewModel.CanDeleteSelectedNote);
+            Assert.False(viewModel.CanEditSelectedNote);
         }
         finally
         {
@@ -162,6 +192,72 @@ public sealed class NoteDeletionConcurrencyTests
         var search = NoteSearchIndexService.Search(folder.Path, "uniquedeletiontoken", 10, default);
         Assert.True(search.IsAvailable);
         Assert.Empty(search.Hits);
+    }
+
+    [Fact]
+    public async Task CapturedActions_KeepCaseDistinctNotesSeparate()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var nestedFolder = Directory.CreateDirectory(Path.Combine(folder.Path, "nested")).FullName;
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "fsutil.exe",
+                ArgumentList = { "file", "SetCaseSensitiveInfo", nestedFolder, "enable" },
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            if (!process.WaitForExit(5000) || process.ExitCode != 0)
+            {
+                return; // This volume or test account does not support case-sensitive directories.
+            }
+        }
+
+        var upperPath = Path.Combine(nestedFolder, "Report.md");
+        var lowerPath = Path.Combine(nestedFolder, "report.md");
+        File.WriteAllText(upperPath, "upper note");
+        if (File.Exists(lowerPath))
+        {
+            return; // This volume cannot create independently addressable names.
+        }
+
+        File.WriteAllText(lowerPath, "lower note");
+        File.SetLastWriteTimeUtc(lowerPath, File.GetLastWriteTimeUtc(upperPath).AddMinutes(-5));
+
+        var firstChild = Directory.CreateDirectory(Path.Combine(nestedFolder, "Vault")).FullName;
+        var secondChild = Directory.CreateDirectory(Path.Combine(nestedFolder, "vault")).FullName;
+        Assert.False(FileSystemPathIdentity.AreSameDirectoryPath(firstChild, secondChild));
+
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, lowerPath);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(2, viewModel.NotesView.Count);
+        Assert.Equal(lowerPath, viewModel.SelectedNote?.SourceFilePath);
+        await viewModel.RefreshMarkdownFolderAsync();
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(lowerPath, viewModel.SelectedNote?.SourceFilePath);
+
+        var target = viewModel.CreateSelectedNoteOperationTarget()!;
+        Assert.True(viewModel.ApplyTagsToNote(target, ["updated"]));
+        Assert.Equal("upper note", File.ReadAllText(upperPath));
+        Assert.Contains("  - updated", File.ReadAllText(lowerPath));
+        await WaitForIndexAsync(viewModel);
+
+        Assert.True(viewModel.TryRenameNoteTarget(target, "Report.md"));
+        var renamedLower = Path.Combine(nestedFolder, "Report (1).md");
+        Assert.False(File.Exists(lowerPath));
+        Assert.Equal("upper note", File.ReadAllText(upperPath));
+        Assert.Contains("lower note", File.ReadAllText(renamedLower));
+        await WaitForIndexAsync(viewModel);
+
+        Assert.True(await viewModel.DeleteSelectedNoteAsync());
+        await WaitForIndexAsync(viewModel);
+        Assert.False(File.Exists(renamedLower));
+        Assert.Equal("upper note", File.ReadAllText(upperPath));
+        Assert.Equal(upperPath, Assert.Single(viewModel.NotesView).SourceFilePath);
     }
 
     [Fact]

@@ -64,7 +64,7 @@ public static partial class MarkdownTagEditorService
     {
         ArgumentNullException.ThrowIfNull(markdown);
         var tags = NormalizeTags(selectedTags);
-        var blocks = FindTagBlocks(markdown);
+        var blocks = MarkdownTagBlocks.Find(markdown, out var unclosedFenceStart);
         var newLine = DetectNewLine(markdown);
 
         if (blocks.Count == 0)
@@ -75,6 +75,11 @@ public static partial class MarkdownTagEditorService
             }
 
             var formattedBlock = FormatTagBlock(tags, newLine);
+            if (unclosedFenceStart is { } fenceStart)
+            {
+                return markdown.Insert(fenceStart, formattedBlock + newLine + newLine);
+            }
+
             var content = markdown.TrimEnd('\r', '\n');
             return content.Length == 0
                 ? formattedBlock
@@ -89,101 +94,17 @@ public static partial class MarkdownTagEditorService
             if (blockIndex == 0 && tags.Length > 0)
             {
                 replacement = FormatTagBlock(tags, newLine);
-                if (block.EndsWithLineBreak)
+                if (markdown[block.End - 1] is '\r' or '\n')
                 {
                     replacement += newLine;
                 }
             }
 
-            builder.Remove(block.Start, block.Length);
+            builder.Remove(block.Start, block.End - block.Start);
             builder.Insert(block.Start, replacement);
         }
 
         return builder.ToString();
-    }
-
-    private static List<TagBlockSpan> FindTagBlocks(string markdown)
-    {
-        var lines = ReadLines(markdown);
-        var blocks = new List<TagBlockSpan>();
-
-        for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
-        {
-            var header = lines[lineIndex];
-            if (!TagHeaderRegex().IsMatch(header.Text))
-            {
-                continue;
-            }
-
-            var blockEnd = header.End;
-            var foundTag = false;
-            var scanIndex = lineIndex + 1;
-
-            for (; scanIndex < lines.Count; scanIndex++)
-            {
-                var line = lines[scanIndex];
-                if (string.IsNullOrWhiteSpace(line.Text))
-                {
-                    if (foundTag)
-                    {
-                        break;
-                    }
-
-                    continue;
-                }
-
-                if (!TagItemRegex().IsMatch(line.Text))
-                {
-                    break;
-                }
-
-                foundTag = true;
-                blockEnd = line.End;
-            }
-
-            blocks.Add(new TagBlockSpan(
-                header.Start,
-                blockEnd - header.Start,
-                blockEnd > header.Start
-                && EndsWithLineBreak(markdown, blockEnd)));
-            lineIndex = Math.Max(lineIndex, scanIndex - 1);
-        }
-
-        return blocks;
-    }
-
-    private static List<MarkdownLine> ReadLines(string markdown)
-    {
-        var lines = new List<MarkdownLine>();
-        var index = 0;
-
-        while (index < markdown.Length)
-        {
-            var start = index;
-            while (index < markdown.Length
-                   && markdown[index] is not '\r' and not '\n')
-            {
-                index++;
-            }
-
-            var text = markdown[start..index];
-            if (index < markdown.Length && markdown[index] == '\r')
-            {
-                index++;
-                if (index < markdown.Length && markdown[index] == '\n')
-                {
-                    index++;
-                }
-            }
-            else if (index < markdown.Length && markdown[index] == '\n')
-            {
-                index++;
-            }
-
-            lines.Add(new MarkdownLine(start, index, text));
-        }
-
-        return lines;
     }
 
     private static string FormatTagBlock(
@@ -201,28 +122,9 @@ public static partial class MarkdownTagEditorService
                 ? "\n"
                 : Environment.NewLine;
 
-    private static bool EndsWithLineBreak(string markdown, int end)
-        => end > 0 && markdown[end - 1] is '\r' or '\n';
-
-    [GeneratedRegex(@"^[\t ]*tags[\t ]*:[\t ]*(?:#.*)?$", RegexOptions.IgnoreCase)]
-    private static partial Regex TagHeaderRegex();
-
-    [GeneratedRegex(@"^[\t ]*-[\t ]+.+?[\t ]*$")]
-    private static partial Regex TagItemRegex();
-
     [GeneratedRegex(@"^[\p{L}\p{N}.-]+$")]
     private static partial Regex ValidTagRegex();
 
     [GeneratedRegex(@"[\s,;]+")]
     private static partial Regex TagInputSeparatorRegex();
-
-    private sealed record MarkdownLine(
-        int Start,
-        int End,
-        string Text);
-
-    private sealed record TagBlockSpan(
-        int Start,
-        int Length,
-        bool EndsWithLineBreak);
 }

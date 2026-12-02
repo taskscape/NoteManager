@@ -7,6 +7,81 @@ namespace NoteManager.Plugin.GitIntegration.Tests;
 [Trait("Category", "Integration")]
 public sealed class GitSynchronizationServiceTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SynchronizeAsync_PushesOnlyToTheConfiguredUpstream(bool differentBranchName)
+    {
+        if (!GitIsAvailable())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var alternate = Path.Combine(repository.Root, "alternate.git");
+        RunGit(repository.Root, "init", "--bare", alternate);
+        RunGit(repository.WorkingCopy, "remote", "add", "alternate", alternate);
+        if (differentBranchName)
+        {
+            RunGit(repository.WorkingCopy, "branch", "--move", "different-local-branch");
+            RunGit(repository.WorkingCopy, "tag", "different-local-branch");
+            RunGit(repository.WorkingCopy, "config", "push.default", "simple");
+        }
+        else
+        {
+            RunGit(repository.WorkingCopy, "config", "remote.pushDefault", "alternate");
+            RunGit(repository.WorkingCopy, "config", "push.default", "current");
+        }
+
+        File.WriteAllText(Path.Combine(repository.WorkingCopy, "note.md"), "edited note");
+        var configuration = Path.Combine(repository.WorkingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(
+            new GitProcessRunner("git", TimeSpan.FromSeconds(30)),
+            new GitSynchronizationLog(configuration));
+        var context = new PluginHostContext(repository.WorkingCopy, configuration,
+            _ => Task.FromResult(true), _ => { });
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(RunGit(repository.WorkingCopy, "rev-parse", "HEAD"), RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.Empty(RunGit(alternate, "for-each-ref", "refs/heads"));
+        repository.CloneForVerification();
+        Assert.Equal("edited note", File.ReadAllText(Path.Combine(repository.VerificationCopy, "note.md")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_StopsWaitingForPipesHeldByAnExitedProcessChild(bool cancel)
+    {
+        if (!GitIsAvailable())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        using var cancellation = new CancellationTokenSource();
+        var deadline = TimeSpan.FromSeconds(2);
+        var runner = new GitProcessRunner("git", cancel ? TimeSpan.FromSeconds(15) : deadline);
+        if (cancel)
+        {
+            cancellation.CancelAfter(deadline);
+        }
+
+        var result = await runner.RunAsync(
+            repository.Root,
+            ["-c", "alias.audit-pipe=!sleep 8 &", "audit-pipe"],
+            cancellation.Token);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.False(result.Succeeded);
+        Assert.Equal(cancel, result.WasCancelled);
+        Assert.Equal(!cancel, result.TimedOut);
+        Assert.True(result.Duration < TimeSpan.FromSeconds(7), $"Process ran for {result.Duration}.");
+    }
+
     [Fact]
     public async Task SynchronizeAsync_SkipsWhenAnotherProcessOwnsTheVaultLock()
     {
@@ -330,7 +405,7 @@ public sealed class GitSynchronizationServiceTests
         }
     }
 
-    private static void RunGit(string workingDirectory, params string[] arguments)
+    private static string RunGit(string workingDirectory, params string[] arguments)
     {
         var startInfo = new ProcessStartInfo("git")
         {
@@ -353,6 +428,7 @@ public sealed class GitSynchronizationServiceTests
         Assert.True(
             process.ExitCode == 0,
             $"git {string.Join(' ', arguments)} failed: {output} {error}");
+        return output.Trim();
     }
 
     private sealed class DisposableGitRepository : IDisposable

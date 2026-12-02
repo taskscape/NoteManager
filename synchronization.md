@@ -404,10 +404,11 @@ a local commit whose push failed.
 
 ### 6. Push
 
-Use the current branch's configured upstream:
+Read `branch.<current-branch>.remote` and the single full branch ref in
+`branch.<current-branch>.merge`, then push that ref explicitly:
 
 ```text
-git push
+git push -- <upstream-remote> HEAD:<upstream-branch-ref>
 ```
 
 Do not guess a remote or run `--set-upstream`. A rejected push, authorization

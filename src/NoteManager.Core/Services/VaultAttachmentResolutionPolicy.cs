@@ -82,15 +82,15 @@ public static class VaultAttachmentResolutionPolicy
             return new VaultAttachmentResolution(rootRelative, Issue: null);
         }
 
+        var requestedName = Path.GetFileName(windowsTarget);
         var matches = vaultFilePaths
             .Select(Path.GetFullPath)
             .Where(path => IsPathInsideRoot(path, rootPath))
-            .Where(path => Path.GetFileName(path).Equals(
-                Path.GetFileName(windowsTarget),
-                vaultPathComparer.Equals(StringComparer.OrdinalIgnoreCase)
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal))
-            .Distinct(vaultPathComparer)
+            .Where(path => Path.GetFileName(path).Equals(requestedName, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.Ordinal)
+            .GroupBy(path => Path.GetDirectoryName(path)!, StringComparer.Ordinal)
+            .Select(folder => MatchFileInFolder(folder, requestedName))
+            .OfType<string>()
             .OrderBy(path => path, vaultPathComparer)
             .ToArray();
 
@@ -104,6 +104,22 @@ public static class VaultAttachmentResolutionPolicy
                 ResolvedPath: null,
                 "referenced in Markdown but not found inside the current folder")
         };
+    }
+
+    private static string? MatchFileInFolder(IGrouping<string, string> paths, string requestedName)
+    {
+        var exact = paths.FirstOrDefault(path => Path.GetFileName(path).Equals(requestedName, StringComparison.Ordinal));
+        if (exact is not null)
+        {
+            return File.Exists(exact) ? exact : null;
+        }
+
+        // Consult the directory itself for case aliases because siblings can have different case rules from the vault root.
+        var matches = paths.Take(2).ToArray();
+        return matches.Length == 1
+               && FileSystemPathIdentity.AreSameFilePath(matches[0], Path.Combine(paths.Key, requestedName))
+            ? matches[0]
+            : null;
     }
 
     private static VaultAttachmentResolution ResolveCandidate(string candidate, string rootPath)

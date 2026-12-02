@@ -218,7 +218,7 @@ public sealed class GitSynchronizationService(
         context.ReportStatus("Pushing Git changes…");
         var push = await RunLoggedAsync(
             context.VaultPath,
-            ["push"],
+            ["push", "--", refreshedState.UpstreamRemote, $"HEAD:{refreshedState.UpstreamRef}"],
             cancellationToken);
         if (!push.Succeeded)
         {
@@ -226,8 +226,8 @@ public sealed class GitSynchronizationService(
         }
 
         var success = stagedPaths.Count == 0
-            ? $"Git synchronization complete on {state.Branch}; no local changes were committed."
-            : $"Git synchronization complete on {state.Branch}; {stagedPaths.Count:N0} path(s) committed.";
+            ? $"Git synchronization complete on {refreshedState.Branch}; no local changes were committed."
+            : $"Git synchronization complete on {refreshedState.Branch}; {stagedPaths.Count:N0} path(s) committed.";
         GitSynchronizationIndicators.ReportSynced(context);
         await LogAndReportAsync(context, success, cancellationToken);
         return new GitSynchronizationResult(true, false, success, stagedPaths.Count);

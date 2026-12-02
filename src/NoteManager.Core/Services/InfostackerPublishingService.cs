@@ -421,7 +421,7 @@ public sealed partial class InfostackerPublishingService
     private static IEnumerable<string> EnumerateVaultFiles(string rootPath)
     {
         // Ignore inaccessible folders to match Markdown loading while retaining the root-bound search scope.
-        return Directory.EnumerateFiles(
+        return VaultFileDiscovery.EnumerateFiles(
             rootPath,
             "*",
             new EnumerationOptions

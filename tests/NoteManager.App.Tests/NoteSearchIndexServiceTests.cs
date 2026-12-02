@@ -401,6 +401,69 @@ public sealed class NoteSearchIndexServiceTests
         Assert.Equal(1, NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true).UpdatedFiles);
     }
 
+    [Theory]
+    [InlineData("Report.md", "report.md")]
+    [InlineData("Żółć.md", "żółć.md")]
+    public void UpdateIndex_CaseOnlyRenameReplacesBothSearchEntries(
+        string originalName,
+        string renamedName)
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote(originalName, "obsolete marker", modifiedDaysAgo: 1);
+        folder.UpdateIndex();
+        var original = Path.Combine(folder.Path, originalName);
+        var renamed = Path.Combine(folder.Path, renamedName);
+        var intermediate = Path.Combine(folder.Path, "rename.tmp");
+
+        File.Move(original, intermediate);
+        File.Move(intermediate, renamed);
+        folder.UpdateIndex();
+        Assert.Equal([renamedName], SearchPaths(folder.Path, "\"obsolete marker\""));
+
+        File.Move(renamed, intermediate);
+        File.Move(intermediate, original);
+        File.WriteAllText(original, "current marker");
+        folder.UpdateIndex();
+        Assert.Empty(SearchPaths(folder.Path, "obsolete"));
+        Assert.Empty(SearchPaths(folder.Path, "\"obsolete marker\""));
+        Assert.Equal([originalName], SearchPaths(folder.Path, "current"));
+
+        File.Delete(original);
+        folder.UpdateIndex();
+        Assert.Empty(SearchPaths(folder.Path, "current"));
+    }
+
+    [Fact]
+    public void ConversionStagingIsExcludedFromVaultAndSearch()
+    {
+        using var folder = new SearchTestFolder();
+        var stage = $".notemanager-doc2md-{Guid.NewGuid():N}";
+        folder.WriteNote($"{stage}/Private.md", "temporary pipeline marker", modifiedDaysAgo: 0);
+        File.WriteAllText(Path.Combine(folder.Path, stage, "Draft.pdf"), "temporary");
+        folder.WriteNote("Visible.MD", "![[Draft.pdf]]\npublished marker", modifiedDaysAgo: 0);
+        folder.WriteNote(".notemanager-doc2md-examples/example.md", "example note", modifiedDaysAgo: 0);
+
+        var loaded = MarkdownFolderService.LoadFolder(folder.Path);
+        Assert.DoesNotContain(loaded.Notes, note => note.FileName == "Private.md");
+        var visible = loaded.Notes.Single(note => note.FileName == "Visible.MD");
+        Assert.Equal("Draft.pdf", Assert.Single(visible.EmbeddedMediaReferences).ResolvedPath);
+
+        var discoveredFiles = VaultFileDiscovery.EnumerateFiles(
+            folder.Path,
+            "*",
+            new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            });
+        Assert.Contains(discoveredFiles, path => Path.GetFileName(path) == "example.md");
+        Assert.DoesNotContain(discoveredFiles, path => Path.GetFileName(path) == "Private.md");
+
+        folder.UpdateIndex();
+        Assert.Empty(SearchPaths(folder.Path, "pipeline"));
+        Assert.Equal(["Visible.MD"], SearchPaths(folder.Path, "published"));
+    }
+
     [Fact]
     public void UpdateIndex_RebuildsAnOlderDisposableSchema()
     {
@@ -409,10 +472,8 @@ public sealed class NoteSearchIndexServiceTests
             "Migrated.md",
             "schema migration needle",
             modifiedDaysAgo: 1);
+        folder.UpdateIndex();
         var databasePath = NoteSearchIndexService.GetDatabasePath(folder.Path);
-        Directory.CreateDirectory(
-            Path.GetDirectoryName(databasePath)
-            ?? throw new InvalidOperationException());
         using (var connection = new SqliteConnection(
                    new SqliteConnectionStringBuilder
                    {
@@ -424,8 +485,11 @@ public sealed class NoteSearchIndexServiceTests
             using var command = connection.CreateCommand();
             command.CommandText =
                 """
-                CREATE TABLE stale_search_marker (value TEXT);
-                PRAGMA user_version = 1;
+                INSERT INTO note_search (path, title, relative_path, tags, content)
+                    SELECT path, title, relative_path, tags, 'obsolete marker' FROM indexed_notes;
+                INSERT INTO note_literal_search (path, title, relative_path, tags, content)
+                    SELECT path, title, relative_path, tags, 'obsolete marker' FROM indexed_notes;
+                PRAGMA user_version = 4;
                 """;
             command.ExecuteNonQuery();
         }
@@ -451,16 +515,14 @@ public sealed class NoteSearchIndexServiceTests
         schemaCommand.CommandText =
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
 
-        // Schema version 3 stores a volume-aware primary-key collation for paths.
-        Assert.Equal(4L, (long)(versionCommand.ExecuteScalar() ?? -1L));
-        // The rebuilt index must persist the same identity semantics detected for this test volume.
+        Assert.Equal(5L, (long)(versionCommand.ExecuteScalar() ?? -1L));
         Assert.Contains(
-            FileSystemPathIdentity.GetComparer(folder.Path).Equals(StringComparer.OrdinalIgnoreCase)
-                ? "COLLATE NOCASE"
-                : "COLLATE BINARY",
+            "COLLATE BINARY",
             (string)(schemaCommand.ExecuteScalar() ?? string.Empty),
             StringComparison.OrdinalIgnoreCase);
         Assert.Equal(["Migrated.md"], result.Hits.Select(hit => hit.Name));
+        Assert.Empty(SearchPaths(folder.Path, "obsolete"));
+        Assert.Empty(SearchPaths(folder.Path, "\"obsolete marker\""));
     }
 
     private static string[] SearchPaths(string folderPath, string query)
