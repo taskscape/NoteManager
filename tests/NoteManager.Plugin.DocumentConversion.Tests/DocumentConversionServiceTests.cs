@@ -375,9 +375,10 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ConvertPendingAsync_RefreshesPublishedResultsAfterCancellation(bool throwsCancellation)
+    [InlineData("cancelled result")]
+    [InlineData("exception")]
+    [InlineData("successful result")]
+    public async Task ConvertPendingAsync_RefreshesPublishedResultsAfterCancellation(string runnerOutcome)
     {
         using var folder = new TemporaryFolder();
         using var cancellation = new CancellationTokenSource();
@@ -406,18 +407,19 @@ public sealed class DocumentConversionServiceTests
                 return SuccessResult();
             }
 
+            File.WriteAllText(stagingPath, "second document completed before cancellation");
             cancellation.Cancel();
-            if (throwsCancellation)
+            if (runnerOutcome == "exception")
             {
                 cancellation.Token.ThrowIfCancellationRequested();
             }
 
-            return CancelledResult();
+            return runnerOutcome == "successful result" ? SuccessResult() : CancelledResult();
         });
         var service = new DocumentConversionService(
             runner, new DocumentConversionLog(context.ConfigurationDirectory), new DocumentConversionOptions());
 
-        if (throwsCancellation)
+        if (runnerOutcome == "exception")
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => service.ConvertPendingAsync(context, cancellation.Token));
@@ -430,7 +432,53 @@ public sealed class DocumentConversionServiceTests
         }
 
         Assert.Equal(1, refreshCount);
+        Assert.False(File.Exists(secondOutput));
         Assert.Empty(Directory.EnumerateDirectories(folder.Path, ".notemanager-doc2md-*"));
+    }
+
+    [Theory]
+    [InlineData(".txt")]
+    [InlineData(".pdf")]
+    public async Task ConvertPendingAsync_RetriesWhenSourceContentChangesWithSameSizeAndTimestamp(string extension)
+    {
+        using var folder = new TemporaryFolder();
+        var source = Path.Combine(folder.Path, $"source{extension}");
+        var destination = Path.ChangeExtension(source, ".md");
+        const string originalContents = "original revision";
+        const string updatedContents = "modified revision";
+        File.WriteAllText(source, originalContents);
+        var originalTimestamp = File.GetLastWriteTimeUtc(source);
+        var changeSource = true;
+        var runner = new StubRunner((inputPath, stagedOutputPath) =>
+        {
+            File.WriteAllText(stagedOutputPath, File.ReadAllText(inputPath));
+            if (changeSource)
+            {
+                File.WriteAllText(source, updatedContents);
+                File.SetLastWriteTimeUtc(source, originalTimestamp);
+            }
+
+            return SuccessResult();
+        });
+        var context = CreateContext(folder.Path);
+        var service = new DocumentConversionService(
+            runner, new DocumentConversionLog(context.ConfigurationDirectory), new DocumentConversionOptions());
+
+        var firstScan = await service.ConvertPendingAsync(context);
+
+        Assert.Equal(originalContents.Length, new FileInfo(source).Length);
+        Assert.Equal(originalTimestamp, File.GetLastWriteTimeUtc(source));
+        Assert.Equal(1, firstScan.Failures);
+        Assert.Equal(0, firstScan.Converted);
+        Assert.False(File.Exists(destination));
+        Assert.Empty(Directory.EnumerateDirectories(folder.Path, ".notemanager-doc2md-*"));
+
+        changeSource = false;
+        var retry = await service.ConvertPendingAsync(context);
+
+        Assert.True(retry.Succeeded);
+        Assert.Equal(1, retry.Converted);
+        Assert.StartsWith(updatedContents, File.ReadAllText(destination), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -475,13 +523,14 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Theory]
-    [InlineData(".docx")]
-    [InlineData(".pdf")]
+    [InlineData("invoice.docx")]
+    [InlineData("invoice.pdf")]
+    [InlineData(" invoice.txt")]
     public async Task ConvertPendingAsync_ConvertedNoteRenamed_DoesNotRegenerateOriginalOutput(
-        string extension)
+        string sourceName)
     {
         using var folder = new TemporaryFolder();
-        var sourcePath = Path.Combine(folder.Path, $"invoice{extension}");
+        var sourcePath = Path.Combine(folder.Path, sourceName);
         var originalOutputPath = Path.ChangeExtension(sourcePath, ".md");
         var renamedOutputPath = Path.Combine(folder.Path, "paid.md");
         File.WriteAllText(sourcePath, "source");
@@ -510,11 +559,32 @@ public sealed class DocumentConversionServiceTests
         Assert.Contains(
             $"notemanager-conversion-source: {Uri.EscapeDataString(Path.GetFileName(sourcePath))}",
             File.ReadAllText(renamedOutputPath));
-        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+        if (Path.GetExtension(sourceName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
             // PDF output keeps its authored embed while the marker provides the scan-stable identity.
             Assert.Contains("![[invoice.pdf]]", File.ReadAllText(renamedOutputPath));
         }
+    }
+
+    [Theory]
+    [InlineData("\u0060\u0060\u0060markdown\n", "\n\u0060\u0060\u0060")]
+    [InlineData("~~~markdown\n", "\n~~~")]
+    [InlineData("    ", "")]
+    [InlineData("\u0060", "\u0060")]
+    public void FindPendingDocuments_IgnoresSourceMarkersInCodeExamples(string before, string after)
+    {
+        using var folder = new TemporaryFolder();
+        var exampleSource = Path.Combine(folder.Path, "example.txt");
+        File.WriteAllText(exampleSource, "still awaiting conversion");
+        File.WriteAllText(Path.Combine(folder.Path, "converted.txt"), "already converted");
+        File.WriteAllText(Path.Combine(folder.Path, "renamed.md"), "<!-- notemanager-conversion-source: converted.txt -->");
+        File.WriteAllText(
+            Path.Combine(folder.Path, "example-notes.md"),
+            before + "<!-- notemanager-conversion-source: example.txt -->" + after);
+
+        var pending = DocumentConversionService.FindPendingDocuments(folder.Path, recursive: true);
+
+        Assert.Equal(exampleSource, Assert.Single(pending).InputPath);
     }
 
     [Fact]

@@ -48,6 +48,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _gitStatusText = "GIT synced";
     private string _searchIndexStatus = string.Empty;
     private string _shareStatusText = string.Empty;
+    private string? _publishedPublicUrl;
+    private PublicationReview? _publicationReview;
     private NoteSortType _selectedSortType = NoteSortType.Updated;
     private EmbeddedMediaVaultIndex? _mediaIndex;
     // Tracks drafts whose authorized deletion is in flight so navigation cannot autosave them back to disk.
@@ -63,6 +65,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private long _refreshGeneration;
     private long _vaultContentsVersion;
     private HashSet<NoteItem>? _notesSavedDuringRefresh;
+    private bool _searchIndexNeedsUpdate;
 
     private const string AllNotesFilterKey = "*";
     private const string UntaggedFilterKey = "__untagged__";
@@ -391,6 +394,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         get => _shareStatusText;
         private set => SetProperty(ref _shareStatusText, value);
     }
+
+    public string? PublishedPublicUrl
+    {
+        get => _publishedPublicUrl;
+        private set
+        {
+            if (SetProperty(ref _publishedPublicUrl, value))
+            {
+                OnPropertyChanged(nameof(HasPublishedPublicUrl));
+            }
+        }
+    }
+
+    public bool HasPublishedPublicUrl => PublishedPublicUrl is not null;
 
     public string ShareActionText
         => IsPublishing
@@ -1328,25 +1345,100 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         => markdown.Contains(fileName, StringComparison.OrdinalIgnoreCase)
            || Uri.UnescapeDataString(markdown).Contains(fileName, StringComparison.OrdinalIgnoreCase);
 
-    public async Task<string?> PublishSelectedNoteAsync()
+    public sealed class PublicationReview
+    {
+        internal PublicationReview(
+            NoteOperationTarget target,
+            string markdown,
+            IReadOnlyList<PublicationAttachment> attachments)
+        {
+            Target = target;
+            Markdown = markdown;
+            Attachments = attachments;
+        }
+
+        internal NoteOperationTarget Target { get; }
+        internal string Markdown { get; }
+        internal IReadOnlyList<PublicationAttachment> Attachments { get; }
+        public string NotePath => Path.GetRelativePath(Target.VaultPath, Target.SourceFilePath);
+    }
+
+    public Task<string?> PublishSelectedNoteAsync()
+        => CreatePublicationReview() is { } review
+            ? PublishReviewedNoteAsync(review)
+            : Task.FromResult<string?>(null);
+
+    public PublicationReview? CreatePublicationReview()
     {
         var note = SelectedNote;
-        if (note is null
-            || !CanPublishSelectedNote)
+        if (note is null || !CanPublishSelectedNote || CreateSelectedNoteOperationTarget() is not { } target)
         {
             ShareStatusText =
                 "Select a Markdown note from the current folder before publishing.";
             return null;
         }
 
-        if (!TrySaveSelectedNote())
+        try
+        {
+            var markdown = note.PlainTextContent;
+            var attachments = _infostackerPublishingService.PreviewAttachments(
+                note, target.VaultPath, markdown).ToArray();
+            var review = new PublicationReview(target, markdown, attachments);
+            _publicationReview = review;
+            PublishedPublicUrl = null;
+            _publishAttachments.Clear();
+            foreach (var attachment in attachments)
+            {
+                _publishAttachments.Add(attachment);
+            }
+
+            NotifyPublishAttachmentPreviewChanged();
+            ShareStatusText = attachments.Any(attachment => attachment.IsPdf && !attachment.IsAvailable)
+                ? "A referenced PDF needs attention. Review its listed correction before publishing."
+                : PublishAttachmentSummary;
+            return review;
+        }
+        catch (Exception exception) when (
+            exception is IOException
+            or UnauthorizedAccessException
+            or ArgumentException)
+        {
+            ShareStatusText = $"Could not inspect attachments: {exception.Message}";
+            SetStatus(ShareStatusText);
+            return null;
+        }
+    }
+
+    public async Task<string?> PublishReviewedNoteAsync(PublicationReview review)
+    {
+        ArgumentNullException.ThrowIfNull(review);
+        if (!ReferenceEquals(review, _publicationReview) || IsPublishing || HasPublishedPublicUrl)
+        {
+            return null;
+        }
+
+        var target = review.Target;
+        var note = SelectedNote;
+        if (note is null
+            || !CanPublishSelectedNote
+            || target.VaultGeneration != _vaultGeneration
+            || !string.Equals(target.VaultPath, CurrentFolderPath, StringComparison.Ordinal)
+            || !string.Equals(target.SourceFilePath, note.SourceFilePath, StringComparison.Ordinal)
+            || !string.Equals(review.Markdown, note.PlainTextContent, StringComparison.Ordinal))
+        {
+            ShareStatusText = "The note changed. Close Share and review the note again before publishing.";
+            SetStatus(ShareStatusText);
+            return null;
+        }
+
+        // Saving can refresh the note list and change its selection. Continue to use the reviewed target.
+        if (!TrySaveNote(note, updateSearchIndex: true, allowConflictOverwrite: false))
         {
             ShareStatusText = StatusText;
             return null;
         }
 
-        RefreshPublishAttachmentPreview();
-        var missingPdfs = _publishAttachments
+        var missingPdfs = review.Attachments
             .Where(attachment => attachment.IsPdf && !attachment.IsAvailable)
             // Surface the resolver's correction rather than calling an ambiguous or external target merely missing.
             .Select(attachment => $"{attachment.FileName} — {attachment.Issue}")
@@ -1364,17 +1456,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var publishingCancellation = new CancellationTokenSource();
         _publishCancellation = publishingCancellation;
         var cancellationToken = publishingCancellation.Token;
-        var folderPath = CurrentFolderPath;
 
         IsPublishing = true;
         ShareStatusText = $"Publishing {note.FileName}…";
         try
         {
-            var publicUrl = await _infostackerPublishingService.PublishAsync(
-                note,
-                folderPath,
+            var publicUrl = await _infostackerPublishingService.PublishReviewedAsync(
+                target.SourceFilePath,
+                target.VaultPath,
+                review.Markdown,
+                review.Attachments,
                 cancellationToken);
+            PublishedPublicUrl = publicUrl;
             ShareStatusText = "Published. Copying public link…";
+            SetStatus($"Published note to Infostacker: {publicUrl}");
             return publicUrl;
         }
         catch (OperationCanceledException)
@@ -1403,55 +1498,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void ConfirmPublicLinkCopied(string publicUrl)
+    public async Task CopyPublishedPublicLinkAsync(
+        PublicationReview review,
+        Func<string, Task>? copyToClipboard)
     {
-        ShareStatusText = "Public link copied to the clipboard.";
-        SetStatus($"Published note to Infostacker: {publicUrl}");
-    }
-
-    /// <summary>
-    /// Resolves attachments from the current editor text before the share
-    /// dialog appears. The publisher validates again from the saved file.
-    /// </summary>
-    public void RefreshPublishAttachmentPreview()
-    {
-        _publishAttachments.Clear();
-        var note = SelectedNote;
-        if (note is null || !CanDeleteSelectedNote)
+        if (!ReferenceEquals(review, _publicationReview) || PublishedPublicUrl is not { } publicUrl)
         {
-            NotifyPublishAttachmentPreviewChanged();
+            return;
+        }
+
+        if (copyToClipboard is null)
+        {
+            ReportClipboardFailure("The system clipboard is unavailable.");
             return;
         }
 
         try
         {
-            foreach (var attachment in _infostackerPublishingService.PreviewAttachments(
-                         note,
-                         CurrentFolderPath,
-                         note.PlainTextContent))
+            await copyToClipboard(publicUrl);
+            if (ReferenceEquals(review, _publicationReview))
             {
-                _publishAttachments.Add(attachment);
+                ShareStatusText = "Public link copied to the clipboard.";
             }
-
-            ShareStatusText = _publishAttachments.Any(
-                attachment => attachment.IsPdf && !attachment.IsAvailable)
-                ? "A referenced PDF needs attention. Review its listed correction before publishing."
-                : PublishAttachmentSummary;
         }
-        catch (Exception exception) when (
-            exception is IOException
-            or UnauthorizedAccessException
-            or ArgumentException)
+        catch (Exception exception)
         {
-            ShareStatusText = $"Could not inspect attachments: {exception.Message}";
-        }
-        finally
-        {
-            NotifyPublishAttachmentPreviewChanged();
+            if (ReferenceEquals(review, _publicationReview))
+            {
+                ReportClipboardFailure(exception.Message, exception);
+            }
         }
     }
 
-    public void ReportClipboardFailure(string message, Exception? exception = null)
+    private void ReportClipboardFailure(string message, Exception? exception = null)
     {
         // Clipboard failures occur after publishing, so record them separately from upload failures.
         _activityLog.TryWriteOperationFailure(
@@ -1459,7 +1538,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             exception ?? new InvalidOperationException(message));
         ShareStatusText =
             $"The note was published, but the public link could not be copied: {message}";
-        SetStatus("Note published, but copying the public link failed");
     }
 
     /// <summary>
@@ -1804,6 +1882,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 AtomicNoteFile.Replace(note.SourceFilePath, note.PlainTextContent, matchesRevision);
             }
 
+            _searchIndexNeedsUpdate = true;
             note.MarkSaved();
             _notesSavedDuringRefresh?.Add(note);
             // A successful replacement becomes the new authoritative save baseline.
@@ -2030,20 +2109,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         // A later open supersedes every earlier request, even when the later request cannot begin.
         var loadGeneration = ++_folderLoadGeneration;
-        if (!TrySaveVaultDrafts())
-        {
-            // Stop exposing the old request as an active transition after its successor was rejected.
-            IsLoadingFolder = false;
-            return false;
-        }
-
-        CancelPublishing();
-        IsLoadingFolder = true;
-        SetStatus($"Loading Markdown notes from {folderPath}…");
-        var sortPreferenceWarning = string.Empty;
 
         try
         {
+            if (!TrySaveVaultDrafts())
+            {
+                return false;
+            }
+
+            CancelPublishing();
+            IsLoadingFolder = true;
+            SetStatus($"Loading Markdown notes from {folderPath}…");
+            var sortPreferenceWarning = string.Empty;
             var nextFolderPath = Path.GetFullPath(folderPath);
             var vaultChanged = !IsFolderMode
                 || !FileSystemPathIdentity.AreSameDirectoryPath(CurrentFolderPath, nextFolderPath);
@@ -2136,6 +2213,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (loadGeneration == _folderLoadGeneration)
             {
                 IsLoadingFolder = false;
+                if (_searchIndexNeedsUpdate && IsFolderMode)
+                {
+                    // A rejected transition can still have saved drafts in the active vault.
+                    StartBackgroundIndex(CurrentFolderPath, reportStatus: false);
+                }
             }
         }
     }
@@ -2270,6 +2352,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void StartBackgroundIndex(string folderPath, bool forceRebuild = false, bool reportStatus = true)
     {
+        _searchIndexNeedsUpdate = false;
         _indexCancellation?.Cancel();
         _indexCancellation?.Dispose();
         CancelQueuedSearch();

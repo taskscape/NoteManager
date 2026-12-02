@@ -67,13 +67,35 @@ public sealed partial class InfostackerPublishingService
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(note);
-        ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
+        if (!note.IsMarkdownFile)
+        {
+            throw new InfostackerPublishingException(
+                "Only a Markdown note inside the current folder can be published.");
+        }
 
-        var notePath = Path.GetFullPath(note.SourceFilePath);
+        return await PublishCoreAsync(note.SourceFilePath, vaultRoot, null, null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal Task<string> PublishReviewedAsync(
+        string notePath,
+        string vaultRoot,
+        string reviewedMarkdown,
+        IReadOnlyList<PublicationAttachment> reviewedAttachments,
+        CancellationToken cancellationToken)
+        => PublishCoreAsync(notePath, vaultRoot, reviewedMarkdown, reviewedAttachments, cancellationToken);
+
+    private async Task<string> PublishCoreAsync(
+        string sourcePath,
+        string vaultRoot,
+        string? reviewedMarkdown,
+        IReadOnlyList<PublicationAttachment>? reviewedAttachments,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
+        var notePath = Path.GetFullPath(sourcePath);
         var rootPath = Path.GetFullPath(vaultRoot);
-        if (!note.IsMarkdownFile
-            || !File.Exists(notePath)
-            || !IsPathInsideRoot(notePath, rootPath))
+        if (!File.Exists(notePath) || !VaultFilePath.IsUnlinkedDescendant(rootPath, notePath))
         {
             throw new InfostackerPublishingException(
                 "Only a Markdown note inside the current folder can be published.");
@@ -91,7 +113,19 @@ public sealed partial class InfostackerPublishingService
             var source = await File
                 .ReadAllTextAsync(notePath, operationToken)
                 .ConfigureAwait(false);
+            if (reviewedMarkdown is not null && !string.Equals(source, reviewedMarkdown, StringComparison.Ordinal))
+            {
+                throw new InfostackerPublishingException(
+                    "The saved note changed. Reload the folder, then review the note again in Share.");
+            }
+
             var publication = PreparePublication(notePath, rootPath, source);
+            if (reviewedAttachments is not null && !publication.Attachments.SequenceEqual(reviewedAttachments))
+            {
+                throw new InfostackerPublishingException(
+                    "The attachments changed. Close Share and review the note again before publishing.");
+            }
+
             EnsureReferencedPdfsAreAvailable(publication.Attachments);
             var title = Path.GetFileNameWithoutExtension(notePath);
             var publishedMarkdown = $"{title}\n\n{publication.Markdown}";
@@ -154,6 +188,7 @@ public sealed partial class InfostackerPublishingService
             request.Headers.Accept.Add(
                 new MediaTypeWithQualityHeaderValue("application/json"));
 
+            operationToken.ThrowIfCancellationRequested();
             using var response = await _httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -285,7 +320,7 @@ public sealed partial class InfostackerPublishingService
         var rootPath = Path.GetFullPath(vaultRoot);
         if (!note.IsMarkdownFile
             || !File.Exists(notePath)
-            || !IsPathInsideRoot(notePath, rootPath))
+            || !VaultFilePath.IsUnlinkedDescendant(rootPath, notePath))
         {
             return [];
         }
@@ -308,9 +343,22 @@ public sealed partial class InfostackerPublishingService
         var originalPdfPathSet = new HashSet<string>(
             originalPdfPaths,
             pathComparer);
+        var originalPdfEmbedMatches = new List<Match>();
+        var codeRanges = MarkdownCodeRanges.Find(source, out var unclosedFenceStart);
+        var nextCodeRange = 0;
 
         foreach (Match match in AttachmentEmbedRegex().Matches(source))
         {
+            while (nextCodeRange < codeRanges.Count && codeRanges[nextCodeRange].End <= match.Index)
+            {
+                nextCodeRange++;
+            }
+
+            if (nextCodeRange < codeRanges.Count && codeRanges[nextCodeRange].Start < match.Index + match.Length)
+            {
+                continue;
+            }
+
             var target = ObsidianEmbedTarget.GetLiteralPath(match.Groups["target"].Value);
             if (target.Length == 0)
             {
@@ -328,6 +376,11 @@ public sealed partial class InfostackerPublishingService
                 vaultFilePaths,
                 pathComparer);
             var resolvedPath = resolution.ResolvedPath;
+            if (resolvedPath is not null && originalPdfPathSet.Contains(resolvedPath))
+            {
+                originalPdfEmbedMatches.Add(match);
+            }
+
             if (resolvedPath is not null && resolvedPaths.Add(resolvedPath))
             {
                 attachments.Add(new PublicationAttachment(
@@ -370,35 +423,31 @@ public sealed partial class InfostackerPublishingService
                 originalPdfPath))}]]");
         }
 
-        var markdown = originalEmbeds.Count == 0
-            ? source
-            : $"{RemoveOriginalPdfEmbeds(source, notePath, rootPath, vaultFilePaths, originalPdfPathSet, pathComparer).TrimEnd()}\n\n{string.Join(Environment.NewLine, originalEmbeds)}";
-        return new PreparedPublication(markdown, attachments);
-    }
-
-    private static string RemoveOriginalPdfEmbeds(
-        string source,
-        string notePath,
-        string rootPath,
-        IEnumerable<string> vaultFilePaths,
-        HashSet<string> originalPdfPaths,
-        StringComparer pathComparer)
-    {
-        return AttachmentEmbedRegex().Replace(source, match =>
+        if (originalEmbeds.Count == 0)
         {
-            var target = ObsidianEmbedTarget.GetLiteralPath(match.Groups["target"].Value);
-            var resolvedPath = target.Length == 0
-                ? null
-                : VaultAttachmentResolutionPolicy.Resolve(
-                    target,
-                    notePath,
-                    rootPath,
-                    vaultFilePaths,
-                    pathComparer).ResolvedPath;
-            return resolvedPath is not null && originalPdfPaths.Contains(resolvedPath)
-                ? string.Empty
-                : match.Value;
-        });
+            return new PreparedPublication(source, attachments);
+        }
+
+        var markdown = new StringBuilder(source);
+        for (var index = originalPdfEmbedMatches.Count - 1; index >= 0; index--)
+        {
+            var embed = originalPdfEmbedMatches[index];
+            markdown.Remove(embed.Index, embed.Length);
+        }
+
+        var embedBlock = string.Join(Environment.NewLine, originalEmbeds);
+        if (unclosedFenceStart is { } fenceStart)
+        {
+            // Every removed embed precedes the trailing open fence.
+            var insertion = fenceStart - originalPdfEmbedMatches.Sum(embed => embed.Length);
+            markdown.Insert(insertion, (insertion == 0 ? string.Empty : "\n") + embedBlock + "\n\n");
+        }
+        else
+        {
+            markdown.Append("\n\n").Append(embedBlock);
+        }
+
+        return new PreparedPublication(markdown.ToString(), attachments);
     }
 
     private static void EnsureReferencedPdfsAreAvailable(
@@ -445,19 +494,9 @@ public sealed partial class InfostackerPublishingService
 
         return candidates
             .Select(Path.GetFullPath)
-            .Where(path => IsPathInsideRoot(path, rootPath) && File.Exists(path))
+            .Where(path => File.Exists(path) && VaultFilePath.IsUnlinkedDescendant(rootPath, path))
             // Case-distinct PDF companions are separate shareable attachments on sensitive volumes.
             .Distinct(pathComparer);
-    }
-
-    private static bool IsPathInsideRoot(string path, string rootPath)
-    {
-        var relativePath = Path.GetRelativePath(rootPath, path);
-        return !Path.IsPathRooted(relativePath)
-               && !relativePath.Equals("..", StringComparison.Ordinal)
-               && !relativePath.StartsWith(
-                   $"..{Path.DirectorySeparatorChar}",
-                   StringComparison.Ordinal);
     }
 
     private static Uri EnsureTrailingSlash(Uri uri)

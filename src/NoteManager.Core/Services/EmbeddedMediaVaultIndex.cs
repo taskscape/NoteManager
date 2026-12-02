@@ -11,6 +11,7 @@ public sealed class EmbeddedMediaVaultIndex
     private readonly IReadOnlyList<string> _vaultFilePaths;
     private readonly ILookup<string, string> _pathSpellings;
     private readonly IReadOnlyDictionary<string, string[]> _filesByFolder;
+    private readonly ILookup<string, string> _folderSpellings;
 
     private EmbeddedMediaVaultIndex(
         string rootFolder,
@@ -23,6 +24,7 @@ public sealed class EmbeddedMediaVaultIndex
         _vaultFilePaths = vaultFilePaths;
         _pathSpellings = vaultFilePaths.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
         _filesByFolder = filesByFolder;
+        _folderSpellings = filesByFolder.Keys.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
     }
 
     public static EmbeddedMediaVaultIndex Create(
@@ -42,11 +44,11 @@ public sealed class EmbeddedMediaVaultIndex
         var filesByFolder = allPaths
             .GroupBy(
                 path => Path.GetDirectoryName(path) ?? rootFolder,
-                pathComparer)
+                StringComparer.Ordinal)
             .ToDictionary(
                 group => group.Key,
                 group => group.ToArray(),
-                pathComparer);
+                StringComparer.Ordinal);
 
         return new EmbeddedMediaVaultIndex(
             rootFolder,
@@ -72,10 +74,8 @@ public sealed class EmbeddedMediaVaultIndex
         // Conversion metadata survives a Markdown rename, unlike implicit basename matching, and exposes non-media sources as attachments.
         var conversionSourceReferences = MarkdownMetadataParser
             .ParseDocumentConversionSourceReferences(markdown)
-            .Select(target => new EmbeddedMediaReference(
-                target,
-                Resolve(target, markdownFilePath),
-                GetKindOrDocument(target)));
+            .Select(target => ResolveConversionSource(target, markdownFilePath))
+            .OfType<EmbeddedMediaReference>();
 
         // Related documents follow explicit Markdown embeds so authored content
         // keeps its original order, while automatic attachments remain below it.
@@ -111,62 +111,82 @@ public sealed class EmbeddedMediaVaultIndex
     {
         var fullMarkdownPath = Path.GetFullPath(markdownFilePath);
         var noteFolder = Path.GetDirectoryName(fullMarkdownPath);
-        if (noteFolder is null
-            || !_filesByFolder.TryGetValue(noteFolder, out var siblingPaths))
+        if (noteFolder is null)
         {
             return [];
         }
 
+        if (!_filesByFolder.TryGetValue(noteFolder, out var siblingPaths))
+        {
+            var actualFolder = _folderSpellings[noteFolder].FirstOrDefault(
+                path => FileSystemPathIdentity.AreSameDirectoryPath(path, noteFolder));
+            if (actualFolder is null)
+            {
+                return [];
+            }
+
+            noteFolder = actualFolder;
+            siblingPaths = _filesByFolder[actualFolder];
+        }
+
         var markdownFileName = Path.GetFileName(fullMarkdownPath);
         var markdownStem = Path.GetFileNameWithoutExtension(markdownFileName);
+        var matches = new List<(string Path, string Extension, bool UsesMarkdownStem)>();
+        foreach (var path in siblingPaths)
+        {
+            var extension = Path.GetExtension(path);
+            if (extension.Equals(".md", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
 
-        return siblingPaths
-            .Where(path => !_pathComparer.Equals(path, fullMarkdownPath))
-            // Markdown siblings are notes in their own right and must not become
-            // reciprocal attachments of another Markdown note.
-            .Where(path => !Path.GetExtension(path).Equals(
-                ".md",
-                StringComparison.OrdinalIgnoreCase))
-            .Where(path => IsCorrespondingFile(
-                path,
-                markdownStem,
-                markdownFileName,
-                _pathComparer))
-            // Prefer note.ext before note.md.ext, then make the remaining order
-            // deterministic across platforms and directory enumeration order.
-            .OrderBy(path => Path.GetFileNameWithoutExtension(path).Equals(
-                markdownStem,
-                _pathComparer.Equals(StringComparer.OrdinalIgnoreCase)
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal)
-                ? 0
-                : 1)
-            .ThenBy(path => Path.GetFileName(path), _pathComparer)
-            .Select(path => new EmbeddedMediaReference(
-                Path.GetFileName(path),
-                Path.GetFullPath(path),
-                Path.GetExtension(path).Equals(
-                    ".pdf",
-                    StringComparison.OrdinalIgnoreCase)
-                    ? EmbeddedMediaKind.Pdf
-                    : EmbeddedMediaKind.Document))
+            var candidateStem = Path.GetFileNameWithoutExtension(path);
+            var usesMarkdownStem = MatchesSiblingName(path, noteFolder, candidateStem, markdownStem, extension);
+            if (usesMarkdownStem || MatchesSiblingName(path, noteFolder, candidateStem, markdownFileName, extension))
+            {
+                matches.Add((path, extension, usesMarkdownStem));
+            }
+        }
+
+        return matches
+            .OrderByDescending(match => match.UsesMarkdownStem)
+            .ThenBy(match => Path.GetFileName(match.Path), _pathComparer)
+            .Select(match => new EmbeddedMediaReference(
+                Path.GetFileName(match.Path),
+                Path.GetFullPath(match.Path),
+                match.Extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                    ? EmbeddedMediaKind.Pdf : EmbeddedMediaKind.Document))
             .ToArray();
     }
 
-    /// <summary>
-    /// Uses the candidate basename rather than a prefix comparison so similarly
-    /// named files such as note-backup.pdf are not attached to note.md.
-    /// </summary>
-    private static bool IsCorrespondingFile(
+    private static bool MatchesSiblingName(
         string candidatePath,
-        string markdownStem,
-        string markdownFileName,
-        StringComparer pathComparer)
+        string folder,
+        string candidateStem,
+        string expectedStem,
+        string extension)
+        => candidateStem.Equals(expectedStem, StringComparison.Ordinal)
+           || (candidateStem.Equals(expectedStem, StringComparison.OrdinalIgnoreCase)
+               && FileSystemPathIdentity.AreSameFilePath(
+                   candidatePath, Path.Combine(folder, expectedStem + extension)));
+
+    private EmbeddedMediaReference? ResolveConversionSource(string reference, string markdownFilePath)
     {
-        var candidateStem = Path.GetFileNameWithoutExtension(candidatePath);
-        // Related-document names are filesystem references, so they must not bind a different-cased sibling on sensitive volumes.
-        return pathComparer.Equals(candidateStem, markdownStem)
-               || pathComparer.Equals(candidateStem, markdownFileName);
+        try
+        {
+            var target = MarkdownMetadataParser.DecodeDocumentConversionSourceReference(reference)
+                .Replace('/', Path.DirectorySeparatorChar);
+            var noteFolder = Path.GetDirectoryName(Path.GetFullPath(markdownFilePath))!;
+            var path = Path.GetFullPath(target, noteFolder);
+            return VaultFilePath.IsUnlinkedDescendant(_rootFolder, path) && File.Exists(path)
+                ? new EmbeddedMediaReference(reference, path, GetKindOrDocument(path))
+                : null;
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException or UriFormatException)
+        {
+            return null;
+        }
     }
 
     private static EmbeddedMediaKind GetKind(string target)

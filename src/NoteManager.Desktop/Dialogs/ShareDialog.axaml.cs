@@ -8,15 +8,19 @@ namespace NoteManager.Desktop.Dialogs;
 
 public partial class ShareDialog : Window
 {
+    private readonly MainViewModel.PublicationReview? _review;
+
     public ShareDialog()
     {
         InitializeComponent();
     }
 
-    public ShareDialog(MainViewModel viewModel)
+    public ShareDialog(MainViewModel viewModel, MainViewModel.PublicationReview review)
         : this()
     {
+        _review = review;
         DataContext = viewModel;
+        SharedNotePath.Text = review.NotePath;
         Opened += (_, _) => PublishPublicLinkButton.Focus();
         Closing += ShareDialog_OnClosing;
         KeyDown += ShareDialog_OnKeyDown;
@@ -26,30 +30,16 @@ public partial class ShareDialog : Window
 
     private async void Publish_OnClick(object? sender, RoutedEventArgs e)
     {
+        if (_review is not { } review)
+        {
+            return;
+        }
+
         try
         {
-            var publicUrl = await ViewModel.PublishSelectedNoteAsync();
-            if (publicUrl is null)
+            if (await ViewModel.PublishReviewedNoteAsync(review) is not null)
             {
-                return;
-            }
-
-            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-            if (clipboard is null)
-            {
-                ViewModel.ReportClipboardFailure("The system clipboard is unavailable.");
-                return;
-            }
-
-            try
-            {
-                await clipboard.SetTextAsync(publicUrl);
-                ViewModel.ConfirmPublicLinkCopied(publicUrl);
-            }
-            catch (Exception exception)
-            {
-                // Pass the exception so the application log retains its complete clipboard failure details.
-                ViewModel.ReportClipboardFailure(exception.Message, exception);
+                await CopyPublishedLinkAsync(review);
             }
         }
         catch (Exception exception)
@@ -57,6 +47,21 @@ public partial class ShareDialog : Window
             // Async event handlers cannot return faults to their caller, so contain unexpected upload failures here.
             ViewModel.ReportUnexpectedPublishingFailure(exception);
         }
+    }
+
+    private async void CopyLink_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (_review is { } review)
+        {
+            await CopyPublishedLinkAsync(review);
+        }
+    }
+
+    private Task CopyPublishedLinkAsync(MainViewModel.PublicationReview review)
+    {
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        return ViewModel.CopyPublishedPublicLinkAsync(
+            review, clipboard is null ? null : clipboard.SetTextAsync);
     }
 
     private void Close_OnClick(object? sender, RoutedEventArgs e)

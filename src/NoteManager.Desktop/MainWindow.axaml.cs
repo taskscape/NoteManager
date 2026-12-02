@@ -558,8 +558,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        ViewModel.RefreshPublishAttachmentPreview();
-        var dialog = new ShareDialog(ViewModel);
+        if (ViewModel.CreatePublicationReview() is not { } review)
+        {
+            return;
+        }
+
+        var dialog = new ShareDialog(ViewModel, review);
         _shareDialog = dialog;
         ViewModel.IsSharePanelOpen = true;
         try

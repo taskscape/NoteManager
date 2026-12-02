@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using NoteManager.App.Models;
 
 namespace NoteManager.App.Services;
@@ -21,8 +22,8 @@ internal static class AtomicNoteFile
         Action? beforeCommit = null)
     {
         path = Path.GetFullPath(path);
-        var stagedPath = Stage(path, content);
-        var displacedPath = GetDisplacedPath(path, stagedPath);
+        string? stagedPath = null;
+        string displacedPath;
         var exchanged = false;
         try
         {
@@ -36,6 +37,8 @@ internal static class AtomicNoteFile
                     throw new NoteSaveConflictException(NoteSaveConflictKind.ExternalModification, current);
                 }
 
+                stagedPath = Stage(path, content, source.SafeFileHandle);
+                displacedPath = GetDisplacedPath(path, stagedPath);
                 beforeCommit?.Invoke();
                 Exchange(stagedPath, path, displacedPath);
                 exchanged = true;
@@ -54,7 +57,7 @@ internal static class AtomicNoteFile
         }
         finally
         {
-            if (!exchanged || displacedPath != stagedPath)
+            if (stagedPath is not null && (!exchanged || OperatingSystem.IsWindows()))
             {
                 TryDelete(stagedPath);
             }
@@ -194,16 +197,39 @@ internal static class AtomicNoteFile
         }
     }
 
-    private static string Stage(string path, string content)
+    private static string Stage(string path, string content, SafeFileHandle? original = null)
     {
         var stagedPath = CreateSiblingPath(path);
         try
         {
-            using var stream = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write,
-                FileShare.None, bufferSize: 4096, FileOptions.WriteThrough);
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.WriteThrough
+            };
+            var preserveUnixMetadata = original is not null && (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux());
+            if (preserveUnixMetadata && !OperatingSystem.IsWindows())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            using var stream = new FileStream(stagedPath, options);
+            if (original is not null && OperatingSystem.IsMacOS())
+            {
+                // Inherited macOS ACL entries can grant access even when the file mode is private.
+                UnixNoteFileMetadata.CopyMacAcl(original, stream.SafeFileHandle);
+            }
+
             using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
             writer.Write(content);
             writer.Flush();
+            if (preserveUnixMetadata && !OperatingSystem.IsWindows())
+            {
+                UnixNoteFileMetadata.Preserve(original!, stream.SafeFileHandle);
+            }
+
             stream.Flush(flushToDisk: true);
             return stagedPath;
         }

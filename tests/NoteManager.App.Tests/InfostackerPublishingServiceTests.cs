@@ -82,6 +82,49 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Equal(0, handler.RequestCount);
     }
 
+    [Theory]
+    [InlineData("```markdown\n![[missing.pdf]]\n![[Report.pdf]]  \n```")]
+    [InlineData("    ![[missing.pdf]]\n    ![[Report.pdf]]  ")]
+    [InlineData("Write `![[missing.pdf]]` or ``![[Report.pdf]]`` here.")]
+    public async Task PublishAsync_KeepsPdfExamplesAndUploadsTheRealCompanion(string example)
+    {
+        using var vault = new TestVault();
+        var source = $"# Examples\n\n{example}\n\nEnd of examples.";
+        var notePath = vault.Write("Report.md", source);
+        var companionPath = vault.Write("Report.pdf", "original pdf");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        var note = CreateNote(notePath);
+
+        var attachment = Assert.Single(service.PreviewAttachments(note, vault.Path, source));
+        Assert.Equal(companionPath, attachment.ResolvedPath);
+        Assert.True(attachment.IsImplicit);
+
+        await service.PublishAsync(note, vault.Path);
+        var published = Assert.IsType<string>(handler.RequestBody);
+        Assert.Contains(example, published);
+        Assert.Contains("End of examples.\n\n![[Report.pdf]]", published);
+        Assert.Contains("filename=Report.pdf", published);
+        Assert.Equal(source, File.ReadAllText(notePath));
+    }
+
+    [Fact]
+    public async Task PublishAsync_PutsTheCompanionBeforeATrailingUnclosedFence()
+    {
+        using var vault = new TestVault();
+        const string example = "```markdown\n![[missing.pdf]]  ";
+        var notePath = vault.Write("Report.md", "# Example\n\n" + example);
+        vault.Write("Report.pdf", "original pdf");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+
+        await service.PublishAsync(CreateNote(notePath), vault.Path);
+
+        Assert.Contains("![[Report.pdf]]\n\n" + example, handler.RequestBody);
+    }
+
     [Fact]
     public async Task PublishAsync_BarePdfWithUniqueVaultWideMatch_UploadsThePreviewedFile()
     {
@@ -407,6 +450,106 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Null(publicUrl);
         Assert.False(viewModel.IsPublishing);
         Assert.Equal("Publishing cancelled.", viewModel.ShareStatusText);
+    }
+
+    [Fact]
+    public async Task PublishReviewedNoteAsync_RefreshSelectsAnotherNote_RequiresNewReview()
+    {
+        using var vault = new TestVault();
+        var originalPath = vault.Write("A.md", "![[A.pdf]]");
+        vault.Write("A.pdf", "original attachment");
+        var fallbackPath = vault.Write("B.md", "replacement note content");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, originalPath);
+        await WaitForIndexAsync(viewModel);
+        var originalReview = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        Assert.Equal("A.md", originalReview.NotePath);
+        Assert.Equal("A.pdf", Assert.Single(viewModel.PublishAttachments).FileName);
+
+        File.Delete(originalPath);
+        await viewModel.RefreshMarkdownFolderAsync();
+        Assert.Equal(fallbackPath, viewModel.SelectedNote!.SourceFilePath);
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(originalReview));
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Contains("review the note again", viewModel.ShareStatusText);
+
+        var fallbackReview = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        Assert.Equal("B.md", fallbackReview.NotePath);
+        Assert.Empty(viewModel.PublishAttachments);
+        Assert.NotNull(await viewModel.PublishReviewedNoteAsync(fallbackReview));
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Contains("replacement note content", handler.RequestBody);
+        await WaitForIndexAsync(viewModel);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PublishReviewedNoteAsync_SavedTextOrAttachmentsChange_RequiresNewReview(bool changeText)
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "Reviewed");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+
+        if (changeText)
+        {
+            File.WriteAllText(notePath, "Externally updated");
+        }
+        else
+        {
+            vault.Write("Report.pdf", "An attachment that was never reviewed");
+        }
+
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Contains("review the note again", viewModel.ShareStatusText);
+    }
+
+    [Fact]
+    public async Task CopyPublishedPublicLinkAsync_KeepsTheLinkAfterClipboardFailureAndDoesNotUploadAgain()
+    {
+        using var vault = new TestVault();
+        var notePath = vault.Write("Report.md", "Contents");
+        var handler = new CapturingHandler();
+        using var client = new HttpClient(handler);
+        using var viewModel = new MainViewModel(
+            new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await viewModel.LoadMarkdownFolderAsync(vault.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(viewModel.CreatePublicationReview());
+        var publicUrl = Assert.IsType<string>(await viewModel.PublishReviewedNoteAsync(review));
+
+        await viewModel.CopyPublishedPublicLinkAsync(review, copyToClipboard: null);
+        Assert.Contains("clipboard is unavailable", viewModel.ShareStatusText);
+        Assert.Equal(publicUrl, viewModel.PublishedPublicUrl);
+        Assert.True(viewModel.HasPublishedPublicUrl);
+
+        await viewModel.CopyPublishedPublicLinkAsync(
+            review, _ => Task.FromException(new InvalidOperationException("Clipboard busy")));
+        Assert.Contains("Clipboard busy", viewModel.ShareStatusText);
+        Assert.Equal(publicUrl, viewModel.PublishedPublicUrl);
+        Assert.Contains(publicUrl, viewModel.StatusText);
+
+        await viewModel.CopyPublishedPublicLinkAsync(review, copiedUrl =>
+        {
+            Assert.Equal(publicUrl, copiedUrl);
+            return Task.CompletedTask;
+        });
+        Assert.Contains("copied to the clipboard", viewModel.ShareStatusText);
+        Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
+        Assert.Equal(1, handler.RequestCount);
     }
 
     private static NoteItem CreateNote(string path) => new()

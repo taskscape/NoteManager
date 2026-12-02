@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using NoteManager.App.Services;
@@ -113,26 +114,17 @@ public sealed class DocumentConversionService(
                 try
                 {
                     stagingOutput = CreateStagingOutput(document.OutputPath);
-                    var conversionInputPath = PrepareTextInput(document, stagingOutput.DirectoryPath);
+                    var input = await PrepareConversionInputAsync(
+                        document.InputPath, stagingOutput.DirectoryPath, cancellationToken);
 
                     var process = await runner.ConvertFileAsync(
-                        conversionInputPath,
+                        input.Path,
                         stagingOutput.OutputPath,
                         cancellationToken);
 
-                    if (process.WasCancelled)
+                    if (process.WasCancelled || cancellationToken.IsCancellationRequested)
                     {
-                        var message =
-                            $"Document conversion was cancelled after {converted:N0} successful conversion(s).";
-                        await LogAndReportAsync(context, message, CancellationToken.None);
-                        return new DocumentConversionResult(
-                            false,
-                            true,
-                            message,
-                            pendingDocuments.Count,
-                            converted,
-                            skipped,
-                            failures);
+                        return await CancelledResultAsync();
                     }
 
                     if (process.TimedOut)
@@ -178,6 +170,23 @@ public sealed class DocumentConversionService(
                         // Complete post-processing while the output is private so failures cannot affect a concurrent note.
                         AppendConversionSourceReference(document, stagingOutput.OutputPath);
                         AppendOriginalPdfEmbed(document, stagingOutput.OutputPath);
+                        using var currentSource = File.OpenRead(document.InputPath);
+                        var currentRevision = await SHA256.HashDataAsync(currentSource, cancellationToken);
+                        if (!currentRevision.AsSpan().SequenceEqual(input.Revision))
+                        {
+                            failures++;
+                            await LogItemFailureAsync(
+                                relativePath,
+                                "the source changed during conversion and will be retried on the next scan");
+                            continue;
+                        }
+
+                        // The file move commits the result. A later cancellation leaves that output published.
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return await CancelledResultAsync();
+                        }
+
                         if (!TryPublishStagedDocument(stagingOutput.OutputPath, document.OutputPath))
                         {
                             failures++;
@@ -226,6 +235,14 @@ public sealed class DocumentConversionService(
                 skipped,
                 failures);
             return result;
+
+            async Task<DocumentConversionResult> CancelledResultAsync()
+            {
+                var message = $"Document conversion was cancelled after {converted:N0} successful conversion(s).";
+                await LogAndReportAsync(context, message, CancellationToken.None);
+                return new DocumentConversionResult(
+                    false, true, message, pendingDocuments.Count, converted, skipped, failures);
+            }
         }
 
         async Task LogItemFailureAsync(string path, string detail)
@@ -337,7 +354,7 @@ public sealed class DocumentConversionService(
                 {
                     var sourcePath = Path.GetFullPath(Path.Combine(
                         markdownFolder,
-                        ObsidianEmbedTarget.GetLiteralPath(sourceReference)
+                        MarkdownMetadataParser.DecodeDocumentConversionSourceReference(sourceReference)
                             .Replace('/', Path.DirectorySeparatorChar)));
                     if (IsPathInsideVault(sourcePath, vaultPath))
                     {
@@ -380,24 +397,27 @@ public sealed class DocumentConversionService(
                || !Path.GetFileName(path).StartsWith("~", StringComparison.Ordinal);
     }
 
-    private static string PrepareTextInput(
-        PendingDocument document,
-        string stagingDirectory)
+    private static async Task<(string Path, byte[] Revision)> PrepareConversionInputAsync(
+        string inputPath,
+        string stagingDirectory,
+        CancellationToken cancellationToken)
     {
-        if (!IsPlainTextDocument(document.InputPath))
+        if (!IsPlainTextDocument(inputPath))
         {
-            return document.InputPath;
+            // DOC2MD reads and creates related files beside the original non-text source.
+            using var source = File.OpenRead(inputPath);
+            return (inputPath, await SHA256.HashDataAsync(source, cancellationToken));
         }
 
-        var stagingInputPath = Path.Combine(
-            stagingDirectory,
-            Path.GetFileName(document.InputPath));
+        var stagingInputPath = Path.Combine(stagingDirectory, Path.GetFileName(inputPath));
+        var originalBytes = await File.ReadAllBytesAsync(inputPath, cancellationToken);
         // MarkItDown treats no-BOM text as ASCII, so stage a UTF-8 BOM copy without modifying the source file.
-        File.WriteAllText(
+        await File.WriteAllTextAsync(
             stagingInputPath,
-            ReadPlainText(document.InputPath),
-            Utf8WithByteOrderMark);
-        return stagingInputPath;
+            ReadPlainText(originalBytes),
+            Utf8WithByteOrderMark,
+            cancellationToken);
+        return (stagingInputPath, SHA256.HashData(originalBytes));
     }
 
     private static bool IsPlainTextDocument(string path)
@@ -407,9 +427,8 @@ public sealed class DocumentConversionService(
                || extension.Equals(".text", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ReadPlainText(string path)
+    private static string ReadPlainText(byte[] bytes)
     {
-        var bytes = File.ReadAllBytes(path);
         try
         {
             return DecodePlainText(bytes);

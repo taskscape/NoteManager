@@ -73,6 +73,7 @@ public sealed class GitSynchronizationService(
             return new GitSynchronizationResult(false, true, state.Message);
         }
 
+        var branchRef = $"refs/heads/{state.Branch}";
         context.ReportStatus("Saving the active note before Git synchronization…");
         if (!await context.SaveActiveNoteAsync(cancellationToken))
         {
@@ -84,6 +85,12 @@ public sealed class GitSynchronizationService(
 
         GitSynchronizationIndicators.ReportPulling(context);
         context.ReportStatus("Pulling remote Git changes…");
+        var interruption = await CheckBranchAsync();
+        if (interruption is not null)
+        {
+            return interruption;
+        }
+
         var pull = await RunLoggedAsync(
             context.VaultPath,
             ["pull", "--rebase", "--autostash"],
@@ -111,6 +118,13 @@ public sealed class GitSynchronizationService(
             return new GitSynchronizationResult(false, false, refreshedState.Message);
         }
 
+        if (refreshedState.Branch != state.Branch || refreshedState.GitDirectory != state.GitDirectory
+            || refreshedState.UpstreamRemote != state.UpstreamRemote
+            || refreshedState.UpstreamRef != state.UpstreamRef)
+        {
+            return await InterruptAsync("the checked-out branch, worktree, or upstream changed during pull");
+        }
+
         context.ReportStatus("Staging local Git changes…");
         var trackedPathsResult = await RunLoggedAsync(
             context.VaultPath,
@@ -128,6 +142,12 @@ public sealed class GitSynchronizationService(
         var trackedPaths = new HashSet<string>(
             SplitNullDelimited(trackedPathsResult.StandardOutput),
             StringComparer.Ordinal);
+        interruption = await CheckBranchAsync();
+        if (interruption is not null)
+        {
+            return interruption;
+        }
+
         var updateTracked = await RunLoggedAsync(
             context.VaultPath,
             ["add", "-u", "--", "."],
@@ -139,6 +159,12 @@ public sealed class GitSynchronizationService(
                 "Git could not stage tracked path changes",
                 updateTracked,
                 cancellationToken);
+        }
+
+        interruption = await CheckBranchAsync();
+        if (interruption is not null)
+        {
+            return interruption;
         }
 
         var addUntracked = await RunLoggedAsync(
@@ -203,6 +229,12 @@ public sealed class GitSynchronizationService(
         if (hasChanges.ExitCode == 1)
         {
             context.ReportStatus($"Committing {stagedPaths.Count:N0} Git change(s)…");
+            interruption = await CheckBranchAsync();
+            if (interruption is not null)
+            {
+                return interruption;
+            }
+
             var message = $"{commitMessagePrefix} {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}";
             var commit = await RunLoggedAsync(
                 context.VaultPath,
@@ -214,11 +246,28 @@ public sealed class GitSynchronizationService(
             }
         }
 
+        var pushSource = await RunLoggedAsync(
+            context.VaultPath,
+            ["rev-parse", "--verify", $"{branchRef}^{{commit}}"],
+            cancellationToken);
+        if (!pushSource.Succeeded)
+        {
+            return await FailureAsync(context, "Git could not determine the commit to push", pushSource, cancellationToken);
+        }
+
         GitSynchronizationIndicators.ReportPushing(context);
         context.ReportStatus("Pushing Git changes…");
+        interruption = await CheckBranchAsync();
+        if (interruption is not null)
+        {
+            return interruption;
+        }
+
+        // A checkout after verification must still be unable to redirect the source of the push.
+        var commitId = pushSource.StandardOutput.TrimEnd('\r', '\n');
         var push = await RunLoggedAsync(
             context.VaultPath,
-            ["push", "--", refreshedState.UpstreamRemote, $"HEAD:{refreshedState.UpstreamRef}"],
+            ["push", "--", state.UpstreamRemote, $"{commitId}:{state.UpstreamRef}"],
             cancellationToken);
         if (!push.Succeeded)
         {
@@ -231,6 +280,30 @@ public sealed class GitSynchronizationService(
         GitSynchronizationIndicators.ReportSynced(context);
         await LogAndReportAsync(context, success, cancellationToken);
         return new GitSynchronizationResult(true, false, success, stagedPaths.Count);
+
+        async Task<GitSynchronizationResult?> CheckBranchAsync()
+        {
+            var branch = await runner.RunAsync(
+                context.VaultPath,
+                ["symbolic-ref", "--quiet", "HEAD"],
+                cancellationToken);
+            if (!branch.Succeeded && branch.ExitCode != 1)
+            {
+                return await FailureAsync(context, "Git could not verify the checked-out branch", branch, cancellationToken);
+            }
+
+            return branch.Succeeded && branch.StandardOutput.TrimEnd('\r', '\n') == branchRef
+                ? null
+                : await InterruptAsync($"the checked-out branch changed from '{state.Branch}'");
+        }
+
+        async Task<GitSynchronizationResult> InterruptAsync(string detail)
+        {
+            var message = $"Git synchronization interrupted because {detail}.";
+            GitSynchronizationIndicators.ReportError(context);
+            await LogAndReportAsync(context, message, cancellationToken);
+            return new GitSynchronizationResult(false, false, message);
+        }
     }
 
     private async Task<GitCommandResult> RunLoggedAsync(

@@ -35,18 +35,17 @@ public static class VaultAttachmentResolutionPolicy
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
         ArgumentNullException.ThrowIfNull(vaultFilePaths);
 
-        var target = literalTarget.Trim();
         var rootPath = Path.GetFullPath(vaultRoot);
         // Candidate paths represent files, unlike Markdown text, so resolve them with the vault volume's identity rules.
         var vaultPathComparer = pathComparer ?? FileSystemPathIdentity.GetComparer(rootPath);
         var notePath = Path.GetFullPath(markdownFilePath);
         var noteFolder = Path.GetDirectoryName(notePath)!;
-        var windowsTarget = target.Replace('/', Path.DirectorySeparatorChar);
-        var isExplicitRelative = target.StartsWith("./", StringComparison.Ordinal)
-                                 || target.StartsWith("../", StringComparison.Ordinal)
-                                 || target.StartsWith(@".\", StringComparison.Ordinal)
-                                 || target.StartsWith(@"..\", StringComparison.Ordinal);
-        var hasFolder = target.Contains('/') || target.Contains('\\');
+        var windowsTarget = literalTarget.Replace('/', Path.DirectorySeparatorChar);
+        var isExplicitRelative = literalTarget.StartsWith("./", StringComparison.Ordinal)
+                                 || literalTarget.StartsWith("../", StringComparison.Ordinal)
+                                 || literalTarget.StartsWith(@".\", StringComparison.Ordinal)
+                                 || literalTarget.StartsWith(@"..\", StringComparison.Ordinal);
+        var hasFolder = literalTarget.Contains('/') || literalTarget.Contains('\\');
 
         if (Path.IsPathRooted(windowsTarget))
         {

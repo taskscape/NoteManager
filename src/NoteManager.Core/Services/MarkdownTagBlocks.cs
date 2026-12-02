@@ -10,61 +10,26 @@ internal static partial class MarkdownTagBlocks
     {
         ArgumentNullException.ThrowIfNull(markdown);
         var blocks = new List<Block>();
-        unclosedFenceStart = null;
-        var fenceMarker = '\0';
-        var fenceLength = 0;
-        var fenceListIndent = 0;
+        var code = MarkdownCodeRanges.FindBlocks(markdown, out unclosedFenceStart);
+        var codeIndex = 0;
         var position = 0;
 
         while (position < markdown.Length)
         {
             var start = position;
-            var line = ReadLine(markdown, ref position);
-            var trimmed = line.TrimStart();
-            if (unclosedFenceStart is not null && !trimmed.IsEmpty
-                && line.Length - trimmed.Length < fenceListIndent)
+            while (codeIndex < code.Count && code[codeIndex].End <= start)
             {
-                unclosedFenceStart = null;
+                codeIndex++;
             }
 
-            var listIndent = 0;
-            if (unclosedFenceStart is null && !trimmed.IsEmpty
-                && trimmed[0] is '-' or '+' or '*' or >= '0' and <= '9')
+            if (codeIndex < code.Count && start >= code[codeIndex].Start)
             {
-                var listPrefix = ListFencePrefixRegex().EnumerateMatches(line);
-                if (listPrefix.MoveNext())
-                {
-                    listIndent = listPrefix.Current.Length;
-                    trimmed = line[listIndent..];
-                }
+                position = code[codeIndex].End;
+                continue;
             }
 
-            if (!trimmed.IsEmpty && trimmed[0] is '`' or '~')
-            {
-                var marker = trimmed[0];
-                var length = trimmed.Length - trimmed.TrimStart(marker).Length;
-                var suffix = trimmed[length..];
-                if (unclosedFenceStart is not null)
-                {
-                    if (marker == fenceMarker && length >= fenceLength && suffix.Trim().IsEmpty)
-                    {
-                        unclosedFenceStart = null;
-                    }
-
-                    continue;
-                }
-
-                if (length >= 3 && (marker == '~' || !suffix.Contains('`')))
-                {
-                    unclosedFenceStart = start;
-                    fenceMarker = marker;
-                    fenceLength = length;
-                    fenceListIndent = listIndent;
-                    continue;
-                }
-            }
-
-            if (unclosedFenceStart is not null || !TagHeaderRegex().IsMatch(line))
+            var line = MarkdownCodeRanges.ReadLine(markdown, ref position);
+            if (!TagHeaderRegex().IsMatch(line))
             {
                 continue;
             }
@@ -72,9 +37,10 @@ internal static partial class MarkdownTagBlocks
             var tags = new List<string>();
             var blockEnd = position;
             var scan = position;
-            while (scan < markdown.Length)
+            var scanEnd = codeIndex < code.Count ? code[codeIndex].Start : markdown.Length;
+            while (scan < scanEnd)
             {
-                var itemLine = ReadLine(markdown, ref scan);
+                var itemLine = MarkdownCodeRanges.ReadLine(markdown, ref scan);
                 if (itemLine.Trim().IsEmpty && tags.Count == 0)
                 {
                     continue;
@@ -95,25 +61,6 @@ internal static partial class MarkdownTagBlocks
         }
 
         return blocks;
-    }
-
-    private static ReadOnlySpan<char> ReadLine(string markdown, ref int position)
-    {
-        var remaining = markdown.AsSpan(position);
-        var length = remaining.IndexOfAny('\r', '\n');
-        if (length < 0)
-        {
-            position = markdown.Length;
-            return remaining;
-        }
-
-        position += length + 1;
-        if (remaining[length] == '\r' && position < markdown.Length && markdown[position] == '\n')
-        {
-            position++;
-        }
-
-        return remaining[..length];
     }
 
     private static string NormalizeTag(string value)
@@ -139,6 +86,4 @@ internal static partial class MarkdownTagBlocks
     [GeneratedRegex(@"^[\t ]*-[\t ]+(?<tag>.+?)[\t ]*$")]
     private static partial Regex TagItemRegex();
 
-    [GeneratedRegex(@"^ *(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=[`~]{3})")]
-    private static partial Regex ListFencePrefixRegex();
 }

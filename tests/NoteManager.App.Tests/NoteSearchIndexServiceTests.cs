@@ -126,6 +126,60 @@ public sealed class NoteSearchIndexServiceTests
         Assert.Contains("SQLite error", result.Error, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("note_search_data")]
+    [InlineData("note_search_content")]
+    public void RebuildIndex_RepairsFtsCorruptionWithoutKeepingStaleTerms(string damagedShadowTable)
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Updated.md", "oldneedle", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        var databasePath = NoteSearchIndexService.GetDatabasePath(folder.Path);
+        using (var connection = OpenTestIndex(databasePath))
+        using (var damage = connection.CreateCommand())
+        {
+            damage.CommandText = $"DELETE FROM {damagedShadowTable};";
+            damage.ExecuteNonQuery();
+        }
+
+        var failed = NoteSearchIndexService.Search(folder.Path, "oldneedle", 10, default);
+        Assert.False(failed.IsAvailable);
+        Assert.Contains("SQLite error 11", failed.Error, StringComparison.Ordinal);
+
+        folder.WriteNote("Updated.md", "newneedle", modifiedDaysAgo: 0);
+        var rebuild = NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true);
+
+        Assert.Equal(databasePath, rebuild.DatabasePath);
+        Assert.Equal(1, rebuild.UpdatedFiles);
+        var current = NoteSearchIndexService.Search(folder.Path, "newneedle", 10, default);
+        Assert.True(current.IsAvailable, current.Error);
+        Assert.Equal("Updated.md", Assert.Single(current.Hits).Name);
+        var stale = NoteSearchIndexService.Search(folder.Path, "oldneedle", 10, default);
+        Assert.True(stale.IsAvailable, stale.Error);
+        Assert.Empty(stale.Hits);
+    }
+
+    [Fact]
+    public void RebuildIndex_PublishesAllChangesWithoutInvalidatingAnOpenReadSnapshot()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Updated.md", "oldneedle", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        using var reader = OpenTestIndex(NoteSearchIndexService.GetDatabasePath(folder.Path));
+        using var snapshot = reader.BeginTransaction(deferred: true);
+        using var contents = reader.CreateCommand();
+        contents.Transaction = snapshot;
+        contents.CommandText = "SELECT content FROM note_search;";
+        Assert.Equal("oldneedle", contents.ExecuteScalar());
+
+        folder.WriteNote("Updated.md", "newneedle", modifiedDaysAgo: 0);
+        NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true);
+
+        Assert.Equal("oldneedle", contents.ExecuteScalar());
+        Assert.Equal(["Updated.md"], SearchPaths(folder.Path, "newneedle"));
+        Assert.Empty(SearchPaths(folder.Path, "oldneedle"));
+    }
+
     [Fact]
     public void Search_StrictMode_RequiresEveryTermAndOrdersByModificationTime()
     {
@@ -523,6 +577,17 @@ public sealed class NoteSearchIndexServiceTests
         Assert.Equal(["Migrated.md"], result.Hits.Select(hit => hit.Name));
         Assert.Empty(SearchPaths(folder.Path, "obsolete"));
         Assert.Empty(SearchPaths(folder.Path, "\"obsolete marker\""));
+    }
+
+    private static SqliteConnection OpenTestIndex(string databasePath)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        return connection;
     }
 
     private static string[] SearchPaths(string folderPath, string query)

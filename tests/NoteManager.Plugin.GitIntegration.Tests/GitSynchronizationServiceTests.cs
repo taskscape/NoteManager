@@ -52,6 +52,112 @@ public sealed class GitSynchronizationServiceTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SynchronizeAsync_StopsWhenCheckoutChangesTheBranch(bool switchBeforeStaging)
+    {
+        if (!GitIsAvailable())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        var notePath = Path.Combine(workingCopy, "note.md");
+        var originalBranch = RunGit(workingCopy, "symbolic-ref", "HEAD");
+        var originalTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        RunGit(workingCopy, "branch", "draft-branch");
+        File.WriteAllText(notePath, "note for the configured upstream");
+        var configuration = Path.Combine(workingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(
+            new GitProcessRunner("git", TimeSpan.FromSeconds(30)),
+            new GitSynchronizationLog(configuration));
+        var switchAt = switchBeforeStaging ? "Staging local Git changes" : "Pushing Git changes";
+        var draftTip = originalTip;
+        var switches = 0;
+        var indicators = new List<PluginIndicatorStatus>();
+        var context = new PluginHostContext(
+            workingCopy, configuration, _ => Task.FromResult(true), status =>
+            {
+                if (!status.StartsWith(switchAt, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                switches++;
+                RunGit(workingCopy, "switch", "draft-branch");
+                if (!switchBeforeStaging)
+                {
+                    File.WriteAllText(notePath, "draft commit for the other branch");
+                    RunGit(workingCopy, "add", "note.md");
+                    RunGit(workingCopy, "commit", "-m", "Unpublished draft");
+                    draftTip = RunGit(workingCopy, "rev-parse", "HEAD");
+                }
+
+                File.WriteAllText(notePath, "draft staged content");
+                RunGit(workingCopy, "add", "note.md");
+                File.WriteAllText(notePath, "draft unstaged content");
+            }, indicators.Add);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.Equal(1, switches);
+        Assert.False(result.Succeeded);
+        Assert.Contains("checked-out branch changed", result.Message, StringComparison.Ordinal);
+        Assert.Equal("GIT error", indicators.Last().Text);
+        Assert.Equal(originalTip, RunGit(repository.BareRemote, "rev-parse", originalBranch));
+        Assert.Equal("draft-branch", RunGit(workingCopy, "branch", "--show-current"));
+        Assert.Equal(draftTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal("draft staged content", RunGit(workingCopy, "show", ":note.md"));
+        Assert.Equal("draft unstaged content", File.ReadAllText(notePath));
+        Assert.Equal(
+            switchBeforeStaging ? "initial note" : "note for the configured upstream",
+            RunGit(workingCopy, "show", $"{originalBranch}:note.md"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_PushesThePinnedCommitWhenTheCurrentBranchAdvances()
+    {
+        if (!GitIsAvailable())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        var notePath = Path.Combine(workingCopy, "note.md");
+        var branchRef = RunGit(workingCopy, "symbolic-ref", "HEAD");
+        File.WriteAllText(notePath, "note included in this sync cycle");
+        var configuration = Path.Combine(workingCopy, ".note", "plugins", "git-integration");
+        var service = new GitSynchronizationService(
+            new GitProcessRunner("git", TimeSpan.FromSeconds(30)),
+            new GitSynchronizationLog(configuration));
+        string? intendedCommit = null;
+        var context = new PluginHostContext(
+            workingCopy, configuration, _ => Task.FromResult(true), status =>
+            {
+                if (!status.StartsWith("Pushing Git changes", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                intendedCommit = RunGit(workingCopy, "rev-parse", "HEAD");
+                File.WriteAllText(notePath, "external edit after the cycle selected its commit");
+                RunGit(workingCopy, "add", "note.md");
+                RunGit(workingCopy, "commit", "-m", "New external commit");
+            });
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.NotNull(intendedCommit);
+        Assert.Equal(intendedCommit, RunGit(repository.BareRemote, "rev-parse", branchRef));
+        Assert.NotEqual(intendedCommit, RunGit(workingCopy, "rev-parse", branchRef));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RunAsync_StopsWaitingForPipesHeldByAnExitedProcessChild(bool cancel)

@@ -21,18 +21,26 @@ public static class ObsidianEmbedTarget
             value = value[..syntaxIndex];
         }
 
-        return Uri.UnescapeDataString(value).Trim();
+        return Uri.UnescapeDataString(value.Trim());
     }
 
     /// <summary>
     /// Escapes filename characters that Obsidian would otherwise treat as embed syntax.
     /// </summary>
-    public static string EscapeLiteralPath(string relativePath) => relativePath
-        .Replace(Path.DirectorySeparatorChar, '/')
-        // Escape percent first so a literal percent-encoded-looking filename is decoded only once.
-        .Replace("%", "%25", StringComparison.Ordinal)
-        .Replace("#", "%23", StringComparison.Ordinal)
-        .Replace("|", "%7C", StringComparison.Ordinal)
-        .Replace("[", "%5B", StringComparison.Ordinal)
-        .Replace("]", "%5D", StringComparison.Ordinal);
+    public static string EscapeLiteralPath(string relativePath)
+    {
+        var target = relativePath
+            .Replace(Path.DirectorySeparatorChar, '/')
+            // Escape percent first so a literal percent-encoded-looking filename is decoded only once.
+            .Replace("%", "%25", StringComparison.Ordinal)
+            .Replace("#", "%23", StringComparison.Ordinal)
+            .Replace("|", "%7C", StringComparison.Ordinal)
+            .Replace("[", "%5B", StringComparison.Ordinal)
+            .Replace("]", "%5D", StringComparison.Ordinal);
+        var trimmedStart = target.TrimStart();
+        var trimmed = trimmedStart.TrimEnd();
+        var leadingLength = target.Length - trimmedStart.Length;
+        return Uri.EscapeDataString(target[..leadingLength]) + trimmed
+               + Uri.EscapeDataString(target[(leadingLength + trimmed.Length)..]);
+    }
 }

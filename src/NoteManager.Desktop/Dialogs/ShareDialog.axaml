@@ -38,7 +38,10 @@
                      FontWeight="SemiBold"
                      Text="Publish public link" />
           <TextBlock Classes="secondary"
-                     Text="Create a public link for the selected note and copy it to the clipboard."
+                     Text="Create a public link for this note and copy it to the clipboard."
+                     TextWrapping="Wrap" />
+          <TextBlock x:Name="SharedNotePath"
+                     FontWeight="SemiBold"
                      TextWrapping="Wrap" />
           <TextBlock Margin="0,6,0,0"
                      FontWeight="SemiBold"
@@ -66,6 +69,11 @@
                      Foreground="{DynamicResource AccentTextBrush}"
                      Text="{Binding ShareStatusText}"
                      TextWrapping="Wrap" />
+          <TextBox AutomationProperties.AutomationId="PublishedPublicUrl"
+                   AutomationProperties.Name="Public link"
+                   IsReadOnly="True"
+                   IsVisible="{Binding HasPublishedPublicUrl}"
+                   Text="{Binding PublishedPublicUrl, Mode=OneWay}" />
         </StackPanel>
       </Grid>
     </Border>
@@ -93,7 +101,12 @@
                 Classes="primary"
                 Click="Publish_OnClick"
                 Content="{Binding ShareActionText}"
+                IsVisible="{Binding HasPublishedPublicUrl, Converter={StaticResource NotBool}}"
                 IsEnabled="{Binding CanPublishSelectedNote}" />
+        <Button Classes="primary"
+                Click="CopyLink_OnClick"
+                Content="Copy link"
+                IsVisible="{Binding HasPublishedPublicUrl}" />
       </StackPanel>
     </Border>
   </Grid>

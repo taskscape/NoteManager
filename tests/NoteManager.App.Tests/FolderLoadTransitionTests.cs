@@ -14,6 +14,28 @@ namespace NoteManager.App.Tests;
 public sealed class FolderLoadTransitionTests
 {
     [Fact]
+    public async Task TryLoadMarkdownFolderAsync_WhenOpenFails_IndexesDraftSavedInTheRetainedVault()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("note.md", "oldneedle");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        Assert.Single(NoteSearchIndexService.Search(folder.Path, "oldneedle", 10, default).Hits);
+
+        viewModel.SelectedNote!.PlainTextContent = "newneedle";
+        Assert.False(await viewModel.TryLoadMarkdownFolderAsync(Path.Combine(folder.Path, "missing")));
+        await WaitForIndexAsync(viewModel);
+
+        Assert.Equal(folder.Path, viewModel.CurrentFolderPath);
+        Assert.Equal("newneedle", File.ReadAllText(notePath));
+        Assert.False(viewModel.SelectedNote.IsDirty);
+        Assert.Contains("Could not open folder", viewModel.StatusText);
+        Assert.Empty(NoteSearchIndexService.Search(folder.Path, "oldneedle", 10, default).Hits);
+        Assert.Equal(notePath, Assert.Single(NoteSearchIndexService.Search(folder.Path, "newneedle", 10, default).Hits).Path);
+    }
+
+    [Fact]
     public async Task LoadMarkdownFolderAsync_WhenLateDraftSaveFails_KeepsTheOldVaultAndDraftUsable()
     {
         using var firstFolder = new TemporaryNoteFolder();

@@ -8,6 +8,34 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Database")]
 public sealed class MarkdownTagSaveRefreshTests
 {
+    [Theory]
+    [InlineData("Example:\n\n", "    ")]
+    [InlineData("Example:\n\n", "\t")]
+    [InlineData("# Example\n", "    ")]
+    public async Task AssignTags_PreservesIndentedCodeWhenReplacingAndRemovingTags(string prefix, string indent)
+    {
+        using var folder = new TemporaryNoteFolder();
+        var example = $"{prefix}{indent}tags:\n{indent}  - codeexample\n\n";
+        var notePath = folder.WriteNote("Example.md", example + "tags:\n  - actual\n");
+        using var viewModel = new MainViewModel();
+
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(["actual"], viewModel.SelectedNote!.Tags);
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "codeexample");
+
+        Assert.True(viewModel.ApplyTagsToSelectedNote(["replacement"]));
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(example + "tags:\n  - replacement\n", File.ReadAllText(notePath));
+        Assert.Equal(["replacement"], viewModel.SelectedNote.Tags);
+
+        Assert.True(viewModel.ApplyTagsToSelectedNote([]));
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(example, File.ReadAllText(notePath));
+        Assert.Empty(viewModel.SelectedNote.Tags);
+        Assert.DoesNotContain(viewModel.NavigationItems, item => item.FilterKey == "codeexample");
+    }
+
     [Fact]
     public async Task RefreshMarkdownFolderAsync_WhenGitPullChangesFiles_RefreshesContentTagsAndSearchWithoutReplacingDraft()
     {

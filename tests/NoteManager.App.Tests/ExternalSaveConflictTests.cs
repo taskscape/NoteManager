@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Data.Sqlite;
 using NoteManager.App.Models;
 using NoteManager.App.Services;
@@ -198,6 +199,81 @@ public sealed class ExternalSaveConflictTests
         Assert.Equal("External update", File.ReadAllText(notePath));
         Assert.Empty(Directory.EnumerateFiles(folder.Path, "*.recovery"));
     }
+
+    [Theory]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead)]
+    public async Task TrySaveSelectedNote_PreservesUnixFilePermissions(UnixFileMode permissions)
+    {
+        if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()))
+        {
+            return;
+        }
+
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("note.md", "Before editing");
+        File.SetUnixFileMode(notePath, permissions);
+        if (OperatingSystem.IsMacOS())
+        {
+            File.SetCreationTimeUtc(notePath, DateTime.UnixEpoch.AddYears(30));
+        }
+
+        var originalCreationTime = File.GetCreationTimeUtc(notePath);
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, notePath);
+        await WaitForIndexAsync(viewModel);
+        viewModel.SelectedNote!.PlainTextContent = "After editing";
+
+        Assert.True(viewModel.TrySaveSelectedNote(), viewModel.StatusText);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal("After editing", File.ReadAllText(notePath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(permissions, File.GetUnixFileMode(notePath));
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Equal(originalCreationTime, File.GetCreationTimeUtc(notePath));
+        }
+    }
+
+    [Fact]
+    public void AtomicSave_OnLinux_PreservesAnExplicitAccessAcl()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        using var folder = new TemporaryNoteFolder();
+        var notePath = folder.WriteNote("note.md", "Before editing");
+        const string attributeName = "system.posix_acl_access";
+        // Linux's POSIX ACL xattr contains a v2 header followed by entries with
+        // a tag, permissions and an ID. The named-user read entry distinguishes it from mode bits.
+        byte[] accessAcl =
+        [
+            2, 0, 0, 0,
+            1, 0, 6, 0, 255, 255, 255, 255,
+            2, 0, 4, 0, 232, 3, 0, 0,
+            4, 0, 0, 0, 255, 255, 255, 255,
+            16, 0, 4, 0, 255, 255, 255, 255,
+            32, 0, 0, 0, 255, 255, 255, 255
+        ];
+        Assert.Equal(0, SetExtendedAttribute(notePath, attributeName, accessAcl, (nuint)accessAcl.Length, 0));
+
+        AtomicNoteFile.Replace(notePath, "After editing", content => content == "Before editing");
+
+        var savedAcl = new byte[accessAcl.Length];
+        Assert.Equal((nint)accessAcl.Length, GetExtendedAttribute(notePath, attributeName, savedAcl, (nuint)savedAcl.Length));
+        Assert.Equal(accessAcl, savedAcl);
+        Assert.Equal("After editing", File.ReadAllText(notePath));
+    }
+
+    [DllImport("libc", EntryPoint = "setxattr", SetLastError = true)]
+    private static extern int SetExtendedAttribute(string path, string name, byte[] value, nuint size, int flags);
+
+    [DllImport("libc", EntryPoint = "getxattr", SetLastError = true)]
+    private static extern nint GetExtendedAttribute(string path, string name, [Out] byte[] value, nuint size);
 
     private static async Task WaitForIndexAsync(MainViewModel viewModel)
     {

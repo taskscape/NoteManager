@@ -36,12 +36,12 @@ public sealed record NoteSearchQueryResult(
 public static class NoteSearchIndexService
 {
     private const int BatchSize = 200;
-    // Only these SQLite codes prove the file itself is unsafe to retain during an explicit rebuild.
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
     private const int SchemaVersion = 5;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
+    private static readonly SemaphoreSlim IndexWriter = new(1, 1);
 
     public static string GetDatabasePath(string folderPath)
         => Path.Combine(Path.GetFullPath(folderPath), IndexFolderName, DatabaseFileName);
@@ -69,15 +69,58 @@ public static class NoteSearchIndexService
         var indexFolder = Path.Combine(rootFolder, IndexFolderName);
         Directory.CreateDirectory(indexFolder);
         var databasePath = Path.Combine(indexFolder, DatabaseFileName);
-        var rootComparer = FileSystemPathIdentity.GetComparer(rootFolder);
-        var files = EnumerateMarkdownFiles(rootFolder, indexFolder, rootComparer, cancellationToken);
-        if (cancellationToken.IsCancellationRequested)
+        try
         {
-            return new NoteSearchIndexResult(0, 0, 0, 0, databasePath);
+            IndexWriter.Wait(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new(0, 0, 0, 0, databasePath);
         }
 
-        // A retry must recreate a corrupt database, not merely attempt another write against it.
-        using var connection = OpenOrRecreateIndex(databasePath);
+        try
+        {
+            var rootComparer = FileSystemPathIdentity.GetComparer(rootFolder);
+            var files = EnumerateMarkdownFiles(rootFolder, indexFolder, rootComparer, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return new(0, 0, 0, 0, databasePath);
+            }
+
+            if (!forceRebuild)
+            {
+                try
+                {
+                    return UpdateIndexFiles(rootFolder, databasePath, files, progress, cancellationToken);
+                }
+                catch (SqliteException exception) when (IsDatabaseCorruption(exception))
+                {
+                    // The damaged index is derived data. Recover from the notes themselves.
+                }
+            }
+
+            return RebuildIndex(rootFolder, databasePath, files, progress, cancellationToken);
+        }
+        finally
+        {
+            IndexWriter.Release();
+        }
+    }
+
+    private static NoteSearchIndexResult UpdateIndexFiles(
+        string rootFolder,
+        string databasePath,
+        string[] files,
+        IProgress<NoteSearchIndexProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(files.Length, 0, 0, 0, databasePath);
+        }
+
+        using var connection = OpenConnection(databasePath, readOnly: false);
+        InitializeDatabase(connection);
 
         var indexedFiles = ReadIndexedFiles(connection, cancellationToken);
         if (cancellationToken.IsCancellationRequested)
@@ -182,8 +225,7 @@ public static class NoteSearchIndexService
                 }
 
                 var contentHash = SHA256.HashData(MemoryMarshal.AsBytes(markdown.AsSpan()));
-                if (!forceRebuild
-                    && indexedFiles.TryGetValue(path, out var indexed)
+                if (indexedFiles.TryGetValue(path, out var indexed)
                     && indexed.ModifiedUtcTicks == file.ModifiedUtcTicks
                     && indexed.Length == file.Length
                     && contentHash.AsSpan().SequenceEqual(indexed.ContentHash))
@@ -229,6 +271,117 @@ public static class NoteSearchIndexService
             removedFiles,
             failedFiles,
             databasePath);
+    }
+
+    private static NoteSearchIndexResult RebuildIndex(
+        string rootFolder,
+        string databasePath,
+        string[] files,
+        IProgress<NoteSearchIndexProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var stagingPath = Path.Combine(
+            Path.GetDirectoryName(databasePath)!,
+            $".search-{Guid.NewGuid():N}.rebuild");
+        try
+        {
+            var result = UpdateIndexFiles(rootFolder, stagingPath, files, progress, cancellationToken)
+                with { DatabasePath = databasePath };
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return result;
+            }
+
+            if (result.FailedFiles > 0)
+            {
+                throw new IOException(
+                    $"The index could not be rebuilt because {result.FailedFiles:N0} Markdown file(s) could not be read.");
+            }
+
+            using (var staged = OpenConnection(stagingPath, readOnly: false))
+            using (var validate = staged.CreateCommand())
+            {
+                validate.CommandText = "PRAGMA quick_check;";
+                if (!string.Equals(validate.ExecuteScalar() as string, "ok", StringComparison.Ordinal))
+                {
+                    throw new IOException("The rebuilt search database did not pass SQLite's integrity check.");
+                }
+
+                validate.CommandText =
+                    """
+                    INSERT INTO note_search(note_search) VALUES('integrity-check');
+                    INSERT INTO note_literal_search(note_literal_search) VALUES('integrity-check');
+                    """;
+                validate.ExecuteNonQuery();
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                PublishRebuiltIndex(stagingPath, databasePath);
+            }
+
+            return result;
+        }
+        finally
+        {
+            foreach (var path in new[] { stagingPath, stagingPath + "-wal", stagingPath + "-shm", stagingPath + "-journal" })
+            {
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // A cleanup failure must leave the rebuild or publication result intact.
+                }
+            }
+        }
+    }
+
+    private static void PublishRebuiltIndex(string stagingPath, string databasePath)
+    {
+        if (!File.Exists(databasePath))
+        {
+            if (HasPendingSqliteJournal(databasePath))
+            {
+                throw new IOException("The missing search database still has a SQLite journal with possible changes.");
+            }
+
+            try
+            {
+                File.Move(stagingPath, databasePath);
+                return;
+            }
+            catch (IOException) when (File.Exists(databasePath))
+            {
+                // Another process created the destination after the existence check.
+            }
+        }
+
+        try
+        {
+            using var staged = OpenConnection(stagingPath, readOnly: true);
+            using var destination = OpenConnection(databasePath, readOnly: false);
+            // SQLite copies all rebuilt pages in one database transaction and coordinates with live readers.
+            staged.BackupDatabase(destination);
+        }
+        catch (SqliteException exception) when (IsDatabaseCorruption(exception)
+                                               && !HasPendingSqliteJournal(databasePath))
+        {
+            // A malformed database that SQLite cannot open has no usable journal to preserve.
+            File.Move(stagingPath, databasePath, overwrite: true);
+        }
+    }
+
+    private static bool IsDatabaseCorruption(SqliteException exception)
+        => exception.SqliteErrorCode is SqliteCorruptDatabaseErrorCode or SqliteNotADatabaseErrorCode;
+
+    private static bool HasPendingSqliteJournal(string path)
+    {
+        // A read-only connection can leave an empty WAL and shared-memory index behind.
+        // Keep those files for SQLite to manage. Only a journal that may contain pages blocks replacement.
+        var wal = new FileInfo(path + "-wal");
+        return (wal.Exists && wal.Length != 0) || File.Exists(path + "-journal");
     }
 
     public static NoteSearchQueryResult Search(
@@ -285,8 +438,9 @@ public static class NoteSearchIndexService
         try
         {
             using var connection = OpenConnection(databasePath, readOnly: true);
+            using var transaction = connection.BeginTransaction(deferred: true);
             var pathComparer = StringComparer.Ordinal;
-            var documents = ReadSearchDocuments(connection, pathComparer, cancellationToken);
+            var documents = ReadSearchDocuments(transaction, pathComparer, cancellationToken);
             if (documents is null)
             {
                 return CanceledSearchResult(query.Mode);
@@ -314,7 +468,7 @@ public static class NoteSearchIndexService
                         document => document.Path,
                         _ => new TermMatch(0),
                         pathComparer)
-                    : SearchTerm(connection, term, pathComparer, cancellationToken);
+                    : SearchTerm(transaction, term, pathComparer, cancellationToken);
                 if (matches is null)
                 {
                     return CanceledSearchResult(query.Mode);
@@ -451,48 +605,19 @@ public static class NoteSearchIndexService
         {
             DataSource = databasePath,
             Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Private,
             DefaultTimeout = readOnly ? 2 : 5,
             Pooling = false
         };
         var connection = new SqliteConnection(builder.ToString());
-        connection.Open();
-        return connection;
-    }
-
-    private static SqliteConnection OpenOrRecreateIndex(string databasePath)
-    {
-        SqliteConnection? connection = null;
         try
         {
-            connection = OpenConnection(databasePath, readOnly: false);
-            InitializeDatabase(connection);
+            connection.Open();
             return connection;
-        }
-        catch (SqliteException exception) when (
-            File.Exists(databasePath)
-            && exception.SqliteErrorCode is SqliteCorruptDatabaseErrorCode or SqliteNotADatabaseErrorCode)
-        {
-            connection?.Dispose();
-            // This non-pooled connection must close before a retry can replace a corrupt file on Windows.
-            File.Delete(databasePath);
-
-            var recreatedConnection = OpenConnection(databasePath, readOnly: false);
-            try
-            {
-                InitializeDatabase(recreatedConnection);
-                return recreatedConnection;
-            }
-            catch
-            {
-                recreatedConnection.Dispose();
-                throw;
-            }
         }
         catch
         {
-            // Do not leak a partially initialized non-pooled connection when recovery is not safe.
-            connection?.Dispose();
+            connection.Dispose();
             throw;
         }
     }
@@ -773,12 +898,11 @@ public static class NoteSearchIndexService
     }
 
     private static Dictionary<string, SearchDocument>? ReadSearchDocuments(
-        SqliteConnection connection,
+        SqliteTransaction transaction,
         StringComparer pathComparer,
         CancellationToken cancellationToken)
     {
-        using var command = connection.CreateCommand();
-        command.CommandTimeout = 2;
+        using var command = CreateSearchCommand(transaction);
         command.CommandText =
             """
             SELECT path, title, relative_path, modified_utc_ticks
@@ -808,22 +932,21 @@ public static class NoteSearchIndexService
     }
 
     private static IReadOnlyDictionary<string, TermMatch>? SearchTerm(
-        SqliteConnection connection,
+        SqliteTransaction transaction,
         NoteSearchTerm term,
         StringComparer pathComparer,
         CancellationToken cancellationToken)
         => !term.IsPhrase && NoteSearchQueryParser.IsWordTerm(term.Text)
-            ? SearchWordTerm(connection, term, pathComparer, cancellationToken)
-            : SearchLiteralTerm(connection, term, pathComparer, cancellationToken);
+            ? SearchWordTerm(transaction, term, pathComparer, cancellationToken)
+            : SearchLiteralTerm(transaction, term, pathComparer, cancellationToken);
 
     private static IReadOnlyDictionary<string, TermMatch>? SearchWordTerm(
-        SqliteConnection connection,
+        SqliteTransaction transaction,
         NoteSearchTerm term,
         StringComparer pathComparer,
         CancellationToken cancellationToken)
     {
-        using var command = connection.CreateCommand();
-        command.CommandTimeout = 2;
+        using var command = CreateSearchCommand(transaction);
         command.CommandText =
             """
             SELECT
@@ -860,13 +983,12 @@ public static class NoteSearchIndexService
     }
 
     private static IReadOnlyDictionary<string, TermMatch>? SearchLiteralTerm(
-        SqliteConnection connection,
+        SqliteTransaction transaction,
         NoteSearchTerm term,
         StringComparer pathComparer,
         CancellationToken cancellationToken)
     {
-        using var command = connection.CreateCommand();
-        command.CommandTimeout = 2;
+        using var command = CreateSearchCommand(transaction);
         var columns = GetColumnNames(term.Field);
         var canUseLike = !term.Text.Contains('%')
                          && !term.Text.Contains('_');
@@ -902,6 +1024,14 @@ public static class NoteSearchIndexService
         }
 
         return matches;
+    }
+
+    private static SqliteCommand CreateSearchCommand(SqliteTransaction transaction)
+    {
+        var command = transaction.Connection!.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandTimeout = 2;
+        return command;
     }
 
     private static string CreateWordFtsQuery(NoteSearchTerm term)

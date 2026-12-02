@@ -34,12 +34,24 @@ public static partial class MarkdownMetadataParser
     /// </summary>
     public static string[] ParseDocumentConversionSourceReferences(string markdown)
     {
-        var sources = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (Match match in DocumentConversionSourceRegex().Matches(markdown))
+        var matches = DocumentConversionSourceRegex().Matches(markdown);
+        if (matches.Count == 0)
         {
-            var target = match.Groups["target"].Value.Trim();
+            return [];
+        }
+
+        var code = MarkdownCodeRanges.Find(markdown);
+        var sources = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (Match match in matches)
+        {
+            if (code.Any(range => match.Index >= range.Start && match.Index < range.End))
+            {
+                continue;
+            }
+
+            var target = match.Groups["target"].Value;
             if (target.Length > 0 && seen.Add(target))
             {
                 sources.Add(target);
@@ -49,10 +61,14 @@ public static partial class MarkdownMetadataParser
         return sources.ToArray();
     }
 
+    internal static string DecodeDocumentConversionSourceReference(string reference)
+        => Uri.UnescapeDataString(reference);
+
     [GeneratedRegex(@"!\[\[\s*(?<target>[^\]\r\n|#]+?\.(?:pdf|png|jpe?g|bmp))(?:[|#][^\]\r\n]*)?\s*\]\]", RegexOptions.IgnoreCase)]
     private static partial Regex InlineEmbeddedMediaEmbedRegex();
 
     // The converter URI-escapes the target, keeping this single-line metadata marker safe for filenames with Markdown syntax.
-    [GeneratedRegex(@"<!--\s*notemanager-conversion-source:\s*(?<target>.*?)\s*-->", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^ {0,3}<!--[ \t]*notemanager-conversion-source:[ \t]*(?<target>[^\r\n]*?)[ \t]*-->[ \t]*\r?$",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline)]
     private static partial Regex DocumentConversionSourceRegex();
 }

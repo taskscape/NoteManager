@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using NoteManager.App.Models;
 using NoteManager.App.Services;
 using Xunit;
@@ -167,6 +168,9 @@ public sealed class EmbeddedMediaReferenceTests
     [Theory]
     [InlineData("invoice.docx", EmbeddedMediaKind.Document)]
     [InlineData("invoice.pdf", EmbeddedMediaKind.Pdf)]
+    [InlineData(" invoice.docx", EmbeddedMediaKind.Document)]
+    [InlineData(" invoice.pdf", EmbeddedMediaKind.Pdf)]
+    [InlineData("%20invoice.docx", EmbeddedMediaKind.Document)]
     public void LoadFolder_ConversionSourceMetadata_ResolvesRenamedNoteAttachment(
         string sourceFileName,
         EmbeddedMediaKind expectedKind)
@@ -178,16 +182,90 @@ public sealed class EmbeddedMediaReferenceTests
         try
         {
             File.WriteAllText(Path.Combine(root, sourceFileName), "source");
+            if (sourceFileName.StartsWith(' '))
+            {
+                File.WriteAllText(Path.Combine(root, sourceFileName.TrimStart()), "different source");
+            }
             // The durable marker represents a converted note after it has been renamed from invoice.md to paid.md.
-            File.WriteAllText(
-                Path.Combine(root, "paid.md"),
-                $"<!-- notemanager-conversion-source: {Uri.EscapeDataString(sourceFileName)} -->");
+            var sourceMarker = $"<!-- notemanager-conversion-source: {Uri.EscapeDataString(sourceFileName)} -->";
+            var inlineEmbed = expectedKind == EmbeddedMediaKind.Pdf
+                ? $"\n\n![[{ObsidianEmbedTarget.EscapeLiteralPath(sourceFileName)}]]"
+                : string.Empty;
+            File.WriteAllText(Path.Combine(root, "paid.md"), sourceMarker + inlineEmbed);
 
             var note = Assert.Single(MarkdownFolderService.LoadFolder(root).Notes);
 
             var attachment = Assert.Single(note.EmbeddedMediaReferences);
             Assert.Equal(sourceFileName, attachment.FileName);
             Assert.Equal(expectedKind, attachment.Kind);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadFolder_InfersAttachmentsUsingEachNotesDirectoryIdentity()
+    {
+        var root = Directory.CreateTempSubdirectory("NoteManager.MixedCaseMedia").FullName;
+        try
+        {
+            var mixed = Directory.CreateDirectory(Path.Combine(root, "mixed")).FullName;
+            if (OperatingSystem.IsWindows())
+            {
+                using var enableCaseSensitive = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "fsutil.exe",
+                    ArgumentList = { "file", "SetCaseSensitiveInfo", mixed, "enable" },
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+                if (enableCaseSensitive is null || !enableCaseSensitive.WaitForExit(5000)
+                    || enableCaseSensitive.ExitCode != 0)
+                {
+                    return;
+                }
+            }
+
+            File.WriteAllText(Path.Combine(mixed, "Report.md"), "Uppercase note");
+            var lowerNote = Path.Combine(mixed, "report.md");
+            if (File.Exists(lowerNote))
+            {
+                return; // The test requires a directory capable of storing both names.
+            }
+
+            File.WriteAllText(lowerNote, "Lowercase note");
+            var upperPdf = Path.Combine(mixed, "Report.pdf");
+            var lowerPdf = Path.Combine(mixed, "report.pdf");
+            File.WriteAllText(upperPdf, "Uppercase attachment");
+            File.WriteAllText(lowerPdf, "Lowercase attachment");
+
+            var upperFolder = Directory.CreateDirectory(Path.Combine(mixed, "Case")).FullName;
+            var lowerFolder = Directory.CreateDirectory(Path.Combine(mixed, "case")).FullName;
+            File.WriteAllText(Path.Combine(upperFolder, "Other.md"), "Unattached note");
+            File.WriteAllText(Path.Combine(lowerFolder, "Other.pdf"), "Unrelated attachment");
+
+            var rootUsesCaseAliases = FileSystemPathIdentity.GetComparer(root) == StringComparer.OrdinalIgnoreCase;
+            if (rootUsesCaseAliases)
+            {
+                File.WriteAllText(Path.Combine(root, "Cover.md"), "Case-insensitive note");
+                File.WriteAllText(Path.Combine(root, "cover.pdf"), "Case-insensitive attachment");
+            }
+
+            var notes = MarkdownFolderService.LoadFolder(root).Notes;
+            Assert.Equal(upperPdf, ResolveOnlyAttachment("Report.md"));
+            Assert.Equal(lowerPdf, ResolveOnlyAttachment("report.md"));
+            Assert.Empty(notes.Single(note => note.FileName == "Other.md").EmbeddedMediaReferences);
+            if (rootUsesCaseAliases)
+            {
+                Assert.Equal(Path.Combine(root, "cover.pdf"), ResolveOnlyAttachment("Cover.md"));
+            }
+
+            string ResolveOnlyAttachment(string noteName) => Assert.Single(
+                notes.Single(note => note.FileName == noteName).EmbeddedMediaReferences).ResolvedPath;
         }
         finally
         {
