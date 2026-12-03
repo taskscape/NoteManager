@@ -17,6 +17,13 @@
     <x:Double x:Key="NoteTitleFontSize">18</x:Double>
     <x:Double x:Key="NoteContentFontSize">14</x:Double>
   </Window.Resources>
+  <Window.Styles>
+    <!-- The editor and the conflict pane both show raw Markdown. -->
+    <Style Selector="TextBox.markdownSource">
+      <Setter Property="FontFamily" Value="{DynamicResource MarkdownFontFamily}" />
+      <Setter Property="FontSize" Value="{DynamicResource MarkdownFontSize}" />
+    </Style>
+  </Window.Styles>
 
   <Grid RowDefinitions="Auto,Auto,*,Auto">
     <Menu Background="{DynamicResource PanelBackgroundBrush}">
@@ -46,7 +53,10 @@
         <MenuItem Header="_Delete"
                   Click="Delete_OnClick" />
       </MenuItem>
-      <MenuItem Header="_Tools">
+      <MenuItem Header="_Tools" AutomationProperties.AutomationId="ToolsMenu">
+        <MenuItem Header="_Preferences"
+                  AutomationProperties.AutomationId="PreferencesMenuItem"
+                  Click="Preferences_OnClick" />
         <MenuItem Header="_Plugins…"
                   Click="Plugins_OnClick" />
       </MenuItem>
@@ -423,7 +433,8 @@
                                IsVisible="{Binding CanAcceptExternalDeletion}"
                                Text="The file was deleted outside NoteManager. Discard your draft to accept the deletion, or recreate the file from your draft."
                                TextWrapping="Wrap" />
-                    <TextBox MaxHeight="120"
+                    <TextBox Classes="markdownSource"
+                             MaxHeight="120"
                              AcceptsReturn="True"
                              IsReadOnly="True"
                              IsVisible="{Binding HasExternalRevision}"
@@ -499,15 +510,13 @@
                       </StackPanel>
                     </Button>
                     <TextBox x:Name="MarkdownEditor"
+                             Classes="markdownSource"
                              MinHeight="430"
                              Padding="11,8"
                              AcceptsReturn="True"
                              Background="{DynamicResource PanelBackgroundBrush}"
                              BorderBrush="{DynamicResource BorderBrush}"
                              CornerRadius="7"
-                             FontFamily="avares://Avalonia.Fonts.Inter/Assets#Inter"
-                             FontSize="{StaticResource NoteContentFontSize}"
-                             LineHeight="19"
                              AutomationProperties.AutomationId="MarkdownEditor"
                              IsEnabled="{Binding CanEditSelectedNote}"
                              TextWrapping="Wrap"

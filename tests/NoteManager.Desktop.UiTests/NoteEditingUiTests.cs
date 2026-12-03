@@ -13,6 +13,29 @@ namespace NoteManager.Desktop.UiTests;
 internal sealed class NoteEditingUiTests : UiTestBase
 {
     [Test]
+    public void MarkdownOpensInViewAndSwitchingModesKeepsTheDraft()
+    {
+        const string fileName = "03 Invoice.md";
+        const string draftHeading = "Updated invoice";
+        const string draft = "# " + draftHeading;
+        var app = Launch();
+        app.SelectNote(fileName);
+        app.WaitForSelectedTitle(fileName);
+        WaitForMarkdownPreview(app, "Invoice");
+
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
+        var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
+        Assert.That(editor.Text, Does.StartWith("# Invoice"));
+        editor.Text = draft;
+
+        app.WaitForByAutomationId("NoteViewButton").AsButton().Invoke();
+        WaitForMarkdownPreview(app, draftHeading);
+
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
+        Assert.That(app.WaitForByAutomationId("MarkdownEditor").AsTextBox().Text, Is.EqualTo(draft));
+    }
+
+    [Test]
     public void UndoAfterSwitchingBetweenIdenticalEditorTexts_CannotChangeTheSecondNote()
     {
         const string firstName = "03 Invoice.md";
@@ -25,6 +48,7 @@ internal sealed class NoteEditingUiTests : UiTestBase
         var app = Launch();
         app.SelectNote(firstName);
         app.WaitForSelectedTitle(firstName);
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
         app.MainWindow.Focus();
         var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
         editor.Focus();
@@ -60,6 +84,7 @@ internal sealed class NoteEditingUiTests : UiTestBase
         var app = Launch();
         app.SelectNote(firstName);
         app.WaitForSelectedTitle(firstName);
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
         var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
         editor.Text = draft;
         var firstPath = Path.Combine(Vault.RootPath, firstName);
@@ -96,6 +121,7 @@ internal sealed class NoteEditingUiTests : UiTestBase
         {
             app.SelectNote(fileName);
             app.WaitForSelectedTitle(fileName);
+            app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
             UiWait.Until(
                 () => !app.WaitForByAutomationId("MarkdownEditor").IsEnabled,
                 "the Markdown editor to be disabled while the note is unreadable");
@@ -108,5 +134,15 @@ internal sealed class NoteEditingUiTests : UiTestBase
             "the Markdown editor to be enabled after a successful retry");
         Assert.That(app.WaitForByAutomationId("MarkdownEditor").AsTextBox().Text,
             Does.Contain("This invoice is paid."));
+    }
+
+    private static void WaitForMarkdownPreview(NoteManagerAppSession app, string heading)
+    {
+        var preview = app.WaitForByAutomationId("NoteMarkdownPreview");
+        UiWait.Until(
+            () => preview.FindFirstDescendant(factory => factory.ByName(heading)) is not null,
+            $"the Markdown preview to render the heading '{heading}'");
+        var editor = app.MainWindow.FindFirstDescendant(factory => factory.ByAutomationId("MarkdownEditor"));
+        Assert.That(editor is null || editor.IsOffscreen, Is.True);
     }
 }

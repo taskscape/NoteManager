@@ -2,6 +2,7 @@ using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using NoteManager.App.Infrastructure;
@@ -34,6 +35,9 @@ public partial class MainWindow : Window
     private readonly LastOpenedFolderService _lastOpenedFolderService = new();
     private readonly ApplicationActivityLog _activityLog = new();
     private readonly PluginManager _pluginManager;
+    private readonly MarkdownFontPreferenceStore markdownFontStore = new();
+    private readonly string[] markdownFontFamilies;
+    private MarkdownFontPreferences markdownFont = MarkdownFontPreferences.PlatformDefault;
     private UiAutomationServer? _automationServer;
     private bool _started;
     private bool _storagePickerOpen;
@@ -52,6 +56,8 @@ public partial class MainWindow : Window
     {
         _options = options;
         InitializeComponent();
+        markdownFontFamilies = GetMarkdownFontFamilies();
+        ApplyMarkdownFont(LoadMarkdownFont());
         DataContext = new MainViewModel(
             new InfostackerPublishingService(baseUri: options.InfostackerBaseUri));
         ViewModel.PropertyChanged += ViewModel_OnPropertyChanged;
@@ -541,6 +547,50 @@ public partial class MainWindow : Window
     {
         var dialog = new PluginsDialog(_pluginManager, ViewModel.CurrentFolderPath);
         return dialog.ShowDialog(this);
+    }
+
+    private async void Preferences_OnClick(object? sender, RoutedEventArgs e)
+    {
+        // The modal returns settings only after it has saved them successfully.
+        var dialog = new PreferencesDialog(markdownFontFamilies, markdownFont, markdownFontStore, _activityLog);
+        if (await dialog.ShowDialog<MarkdownFontPreferences?>(this) is { } savedFont)
+        {
+            ApplyMarkdownFont(savedFont);
+        }
+    }
+
+    private static string[] GetMarkdownFontFamilies()
+    {
+        // Query the regular face's metrics so every option preserves column alignment.
+        var fontManager = FontManager.Current;
+        return fontManager.SystemFonts
+            .Where(family => fontManager.TryGetGlyphTypeface(new Typeface(family), out var glyphTypeface)
+                && glyphTypeface.Metrics.IsFixedPitch)
+            .Select(family => family.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+    }
+
+    private MarkdownFontPreferences LoadMarkdownFont()
+    {
+        var platformDefault = MarkdownFontPreferences.PlatformDefault;
+        var storedFont = markdownFontStore.Load() ?? platformDefault;
+
+        // If a saved face was removed, keep its size and use an available fixed-width face.
+        var family = markdownFontFamilies.FirstOrDefault(name => name.Equals(storedFont.FontFamily, StringComparison.OrdinalIgnoreCase))
+            ?? markdownFontFamilies.FirstOrDefault(name => name.Equals(platformDefault.FontFamily, StringComparison.OrdinalIgnoreCase))
+            ?? markdownFontFamilies.FirstOrDefault()
+            ?? platformDefault.FontFamily;
+        return storedFont with { FontFamily = family };
+    }
+
+    private void ApplyMarkdownFont(MarkdownFontPreferences preferences)
+    {
+        // Avalonia measures font size in 1/96-inch units. Preferences use 1/72-inch points.
+        markdownFont = preferences;
+        Resources["MarkdownFontFamily"] = new FontFamily(preferences.FontFamily);
+        Resources["MarkdownFontSize"] = (double)preferences.SizeInPoints * (96d / 72d);
     }
 
     private async void Delete_OnClick(object? sender, RoutedEventArgs e)
