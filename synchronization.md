@@ -8,6 +8,7 @@
 > analysis below records the safety requirements that guided the implementation;
 > references to a future implementation, WPF dispatching, or application-folder
 > logs describe the earlier design and are superseded by the plugin host.
+> The current conflict policy is recorded in [ADR 0001](docs/adr/0001-git-conflict-resolution.md).
 
 ## Purpose
 
@@ -23,7 +24,8 @@ Synchronization is intentionally repository-scoped:
 - the current branch must have an upstream remote;
 - authentication and `user.name` / `user.email` must already be configured;
 - NoteManager must never create a repository, select a remote, create
-  credentials, change `safe.directory`, or resolve conflicts automatically.
+  credentials, change `safe.directory`, or take over a Git operation that is
+  already in progress.
 
 If the selected folder is not a Git work tree, NoteManager remains idle. It
 must not create `.git`, stage files, display repeated errors, or attempt pull
@@ -34,12 +36,12 @@ or push operations.
 When a Git-backed folder is open, NoteManager should:
 
 1. wait for the configured synchronization interval;
-2. pull remote changes in a background task;
-3. stop the cycle and write a detailed log if pull fails or produces a
-   conflict;
-4. after a successful pull, stage all eligible additions, changes, renames,
-   and deletions;
-5. commit staged changes when any exist;
+2. fetch and pin remote changes in a background task;
+3. check for local file collisions and save recoverable snapshots of local
+   versions that staging could replace;
+4. stage and commit eligible additions, changes, renames, and deletions;
+5. integrate the pinned revision and apply the newest-version policy to
+   eligible conflicts, or stop with a detailed log if integration fails;
 6. push the current branch to its already configured upstream;
 7. wait for the full configured interval after the final Git command in the
    cycle has exited before beginning another cycle.
@@ -274,39 +276,43 @@ output.
 If a conflict already exists, log the conflicted paths and stop. Do not stage,
 commit, push, reset, checkout, or resolve files.
 
-### 2. Pull before committing local changes
+### 2. Integrate the fetched upstream
 
 The repository can contain unstaged or staged changes. Check for prohibited
 staged additions before starting integration, then fetch the configured upstream
 into a temporary ref and pin its commit. Compare paths that Git will write with
 local untracked paths, including ignored files and file/directory collisions.
-Include staged removals in the check because autostash temporarily restores
-those paths from the current commit.
-For a fast-forward, integrate with `git merge --ff-only --no-overwrite-ignore --autostash`.
-When histories diverge, check files that could reappear during replay and use
-`git rebase --autostash` against the pinned commit. Autostash temporarily
-protects tracked working-tree changes.
+
+Capture distinct index and tracked working-copy content in reachable Git
+snapshots before staging can replace it. Stage and commit eligible local changes.
+Fast-forward when possible. When histories diverge, prepare a merge of the local
+tip and the pinned upstream tip away from the working tree, then apply the merge
+with a normal fast-forward. Retaining both merge parents keeps earlier merge-only
+work in the branch history.
 
 Important limitations:
 
-- a local untracked path that collides with an incoming change stops integration
-  and is reported to the user;
-- a rebase or autostash reapply can produce conflicts;
+- a matching local regular file that is eligible for staging can be committed
+  and resolved as a same-path addition. An ignored, excluded, or structural
+  collision stops integration and is reported to the user;
+- integrating the local and fetched histories can produce conflicts;
 - repository configuration and hooks can still reject the operation.
 
-Any non-zero exit code is a failed pull. Capture stdout, stderr, exit code,
-duration, current branch state, and:
+Capture stdout, stderr, exit code, duration, current branch state, and any
+unmerged paths:
 
 ```text
 git diff --name-only --diff-filter=U -z
 ```
 
-If conflicts exist, log each path and stop the cycle. Leave the repository in
-Git's conflict state for manual inspection; do not guess a resolution or run a
-destructive reset. Later cycles should detect the unfinished operation and
-remain idle until the user resolves or aborts it.
+For eligible conflicts created by the cycle, apply the newest whole revision
+from the competing sides and keep every original version in Git. Log the
+selected revision and recovery references for each affected path. If recovery
+storage fails or a conflict is outside the policy, stop for manual investigation.
+Later cycles should detect any unfinished operation and remain idle until the
+user resolves or aborts it. [Git conflict resolution decision](docs/adr/0001-git-conflict-resolution.md)
 
-No staging, commit, or push may occur unless pull completed successfully.
+Push only after successful integration.
 
 ### 3. Enforce exclusions
 
@@ -413,7 +419,7 @@ git push -- <upstream-remote> HEAD:<upstream-branch-ref>
 
 Do not guess a remote or run `--set-upstream`. A rejected push, authorization
 failure, hook failure, network error, or timeout is logged. The local commit is
-preserved; the next successful pull/rebase cycle should retry the push.
+preserved for the next successful integration cycle to retry the push.
 
 After push, record a concise success summary containing the branch, commit
 identifier, number of committed paths, and elapsed time. Do not log complete
@@ -427,8 +433,10 @@ note contents.
 | Selected folder is not a repository | Remain idle; do not create or modify repository data |
 | Selected folder is below a larger Git root | Skip synchronization to prevent out-of-scope commits |
 | Repository has no upstream or is detached | Log actionable details; do not pull, commit, or push |
-| Pull fails | Log command/result and stop before staging |
-| Pull/rebase/autostash conflict | Log conflicted paths and stop; never auto-resolve |
+| Fetch fails | Log command/result and stop before staging |
+| Integration fails | Log command/result, preserve any local commit, and skip the push |
+| Eligible conflict created by the sync cycle | Preserve each revision in Git, choose the newest whole version, and log the recovery refs |
+| Pre-existing or unsupported conflict | Log affected paths and stop for manual resolution |
 | Commit has no changes | Treat as normal and still attempt push of existing local commits |
 | Commit fails | Log and stop before push |
 | Push fails | Log; preserve local commits for retry |
@@ -537,7 +545,8 @@ replace fixing the required application-directory log permissions.
 - [ ] Implement preflight and an explicit state machine for pull, exclusion,
   stage, commit, and push.
 - [ ] Pin the fetched upstream and check untracked paths before integrating it.
-- [ ] Detect and log pull/rebase/autostash conflicts.
+- [ ] Resolve eligible synchronization conflicts according to ADR 0001 and log
+  the chosen versions and recovery refs.
 - [ ] Stop immediately after any failed prerequisite or command.
 - [ ] Stage all eligible additions, changes, renames, and deletions.
 - [ ] Commit only when the index differs.
@@ -584,8 +593,10 @@ replace fixing the required application-directory log permissions.
 - [ ] Prove no command runs for a non-repository folder.
 - [ ] Prove missing Git, missing upstream, missing author identity, rejected
   authentication, pull failure, commit failure, and push failure are logged.
-- [ ] Create a real two-clone content conflict and prove it is logged without
-  automatic resolution or push.
+- [ ] Create a real two-clone content conflict and prove the newer whole revision
+  is pushed while both competing versions remain recoverable in Git.
+- [ ] Verify that existing Git operations and unsupported conflicts still stop
+  the cycle for manual resolution.
 - [ ] Prove a failed push's local commit is pushed by a later successful cycle.
 - [ ] Prove a long command never causes overlapping cycles.
 - [ ] Prove the next cycle begins only after the full interval following the
@@ -620,10 +631,12 @@ The feature is ready when all of the following are true:
    commit.
 5. Previously tracked excluded content remains tracked, and subsequent changes
    or deletions are committed and pushed normally.
-6. Pull always succeeds before NoteManager stages, commits, or pushes current
-   working-tree changes.
-7. Conflicts and every Git command failure stop the cycle, preserve user data,
-   and produce an actionable daily text log.
+6. NoteManager fetches the upstream and checks for collisions before staging.
+   It protects current index and working-tree versions before staging can modify
+   them and integrates both histories before pushing.
+7. Eligible conflicts choose the newest whole revision and preserve every
+   competing version in Git. Unsupported conflicts and Git command failures stop
+   the cycle and produce an actionable daily text log.
 8. Daily logs are writable in the installed application log directory and only
    the most recent calendar month is retained.
 9. A failed push preserves its local commit and a later cycle can recover.

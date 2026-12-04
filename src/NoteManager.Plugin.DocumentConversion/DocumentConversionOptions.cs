@@ -28,20 +28,40 @@ public sealed class DocumentConversionOptions
     {
         Directory.CreateDirectory(configurationDirectory);
         var path = Path.Combine(configurationDirectory, "settings.json");
-        if (!File.Exists(path))
+        try
+        {
+            return ReadOptions(path);
+        }
+        catch (FileNotFoundException)
         {
             var defaults = new DocumentConversionOptions();
-            File.WriteAllText(path, JsonSerializer.Serialize(defaults, JsonOptions));
-            return defaults;
+            var temporaryPath = Path.Combine(configurationDirectory, $".settings-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(temporaryPath, JsonSerializer.Serialize(defaults, JsonOptions));
+                try
+                {
+                    File.Move(temporaryPath, path);
+                    return defaults;
+                }
+                catch (IOException) when (File.Exists(path))
+                {
+                    // A concurrent creator owns the settings. Honor the file it published.
+                    return ReadOptions(path);
+                }
+            }
+            finally
+            {
+                File.Delete(temporaryPath);
+            }
         }
+    }
 
-        var json = File.ReadAllText(path);
-        var options = JsonSerializer.Deserialize<DocumentConversionOptions>(
-                          json,
-                          JsonOptions)
+    private static DocumentConversionOptions ReadOptions(string path)
+    {
+        var options = JsonSerializer.Deserialize<DocumentConversionOptions>(File.ReadAllText(path), JsonOptions)
                       ?? new DocumentConversionOptions();
         options.Validate();
-        RemoveLegacyExecutableOverrides(path, json, options);
         return options;
     }
 
@@ -74,24 +94,4 @@ public sealed class DocumentConversionOptions
         }
     }
 
-    private static void RemoveLegacyExecutableOverrides(
-        string path,
-        string json,
-        DocumentConversionOptions options)
-    {
-        using var document = JsonDocument.Parse(json);
-        var legacyNames = new[]
-        {
-            "CliExecutablePath",
-            "MarkItDownCommandPath",
-            "LibreOfficeExecutablePath",
-            "TessdataPath"
-        };
-        if (legacyNames.Any(name => document.RootElement.TryGetProperty(name, out _)))
-        {
-            // DOC2MD owns its installed dependencies, so vault settings no
-            // longer retain paths into a source checkout or plugin bundle.
-            File.WriteAllText(path, JsonSerializer.Serialize(options, JsonOptions));
-        }
-    }
 }

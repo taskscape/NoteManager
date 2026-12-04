@@ -98,6 +98,37 @@ public sealed class PdfDropImportServiceTests
     }
 
     [Fact]
+    public void Import_BindsSameFolderPdfAndEscapesApostropheInItsName()
+    {
+        var vault = CreateTestRoot();
+        try
+        {
+            var noteFolder = Directory.CreateDirectory(Path.Combine(vault, "notes")).FullName;
+            var notePath = Path.Combine(noteFolder, "note.md");
+            var intended = Path.Combine(noteFolder, "'report.pdf");
+            File.WriteAllText(intended, "the intended file");
+            File.WriteAllText(Path.Combine(vault, "'report.pdf"), "an unrelated file");
+            var imported = PdfDropImportService.Import(intended, vault, notePath);
+            File.WriteAllText(notePath, imported.MarkdownEmbed);
+            Assert.Equal("![[./%27report.pdf]]", imported.MarkdownEmbed);
+            var sharing = new InfostackerPublishingService();
+            var note = Assert.Single(MarkdownFolderService.LoadFolder(vault).Notes);
+            Assert.Equal(intended, Assert.Single(note.EmbeddedMediaReferences).ResolvedPath);
+            Assert.Equal(intended, Assert.Single(sharing.PreviewAttachments(note, vault, imported.MarkdownEmbed)).ResolvedPath);
+
+            File.Delete(intended);
+
+            var refreshed = Assert.Single(MarkdownFolderService.LoadFolder(vault).Notes);
+            Assert.Null(Assert.Single(refreshed.EmbeddedMediaReferences).ResolvedPath);
+            Assert.False(Assert.Single(sharing.PreviewAttachments(note, vault, imported.MarkdownEmbed)).IsAvailable);
+        }
+        finally
+        {
+            Directory.Delete(vault, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Import_ReservedFilename_EscapesLiteralCharactersForEmbed()
     {
         var testRoot = CreateTestRoot();
@@ -187,9 +218,8 @@ public sealed class PdfDropImportServiceTests
             insertionIndex: 6);
 
         Assert.Equal(
-            $"Before{Environment.NewLine}{Environment.NewLine}"
-            + $"![[file.pdf]]{Environment.NewLine}![[file (1).pdf]]"
-            + $"{Environment.NewLine}{Environment.NewLine}After",
+            $"BeforeAfter{Environment.NewLine}{Environment.NewLine}"
+            + $"![[file.pdf]]{Environment.NewLine}![[file (1).pdf]]",
             updated);
     }
 
@@ -201,8 +231,29 @@ public sealed class PdfDropImportServiceTests
             ["![[file.pdf]]"],
             insertionIndex: 5);
 
-        Assert.Equal("First\n\n![[file.pdf]]\nSecond", updated);
+        Assert.Equal("First\nSecond\n\n![[file.pdf]]", updated);
         Assert.DoesNotContain('\r', updated);
+    }
+
+    [Theory]
+    [InlineData("---\ntitle: Original title\n---\n\n# Body", "Original", "---\ntitle: Original title\n---\n\n![[file.pdf]]\n\n# Body")]
+    [InlineData("```text\nsource code\n```\n", "source", "```text\nsource code\n```\n\n![[file.pdf]]")]
+    [InlineData("# Body\n\n```text\nsource code", "source", "# Body\n\n![[file.pdf]]\n\n```text\nsource code")]
+    [InlineData("# Body\n\ntags:\n  - actual\n\n# Next", "tags", "# Body\n\ntags:\n  - actual\n\n![[file.pdf]]\n\n# Next")]
+    public void InsertMarkdownEmbeds_PreservesWholeMetadataAndCodeBlocks(string markdown, string caretText, string expected)
+    {
+        var index = markdown.IndexOf(caretText, StringComparison.Ordinal) + 2;
+        Assert.Equal(expected, PdfDropImportService.InsertMarkdownEmbeds(markdown, ["![[file.pdf]]"], index));
+    }
+
+    [Fact]
+    public void InsertMarkdownEmbeds_AppendsOutsideAnUnclosedHtmlComment()
+    {
+        const string markdown = "# Body\n\n<!-- temporary notes\n";
+
+        var updated = PdfDropImportService.InsertMarkdownEmbeds(markdown, ["![[file.pdf]]"]);
+
+        Assert.Equal("# Body\n\n![[file.pdf]]\n\n<!-- temporary notes\n", updated);
     }
 
     private static string CreateTestRoot()

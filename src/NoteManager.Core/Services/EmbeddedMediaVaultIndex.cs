@@ -7,9 +7,8 @@ public sealed class EmbeddedMediaVaultIndex
     private readonly string _rootFolder;
     // The media snapshot must retain the same file identity semantics as the active vault.
     private readonly StringComparer _pathComparer;
-    // Keep every vault file so conversion-source metadata can resolve DOCX and other non-previewable documents.
-    private readonly IReadOnlyList<string> _vaultFilePaths;
     private readonly ILookup<string, string> _pathSpellings;
+    private readonly ILookup<string, string> _filesByName;
     private readonly IReadOnlyDictionary<string, string[]> _filesByFolder;
     private readonly ILookup<string, string> _folderSpellings;
 
@@ -21,8 +20,8 @@ public sealed class EmbeddedMediaVaultIndex
     {
         _rootFolder = rootFolder;
         _pathComparer = pathComparer;
-        _vaultFilePaths = vaultFilePaths;
         _pathSpellings = vaultFilePaths.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
+        _filesByName = vaultFilePaths.ToLookup(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase);
         _filesByFolder = filesByFolder;
         _folderSpellings = filesByFolder.Keys.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
     }
@@ -67,7 +66,8 @@ public sealed class EmbeddedMediaVaultIndex
             .Select(target =>
             {
                 var resolution = ResolveAttachment(target, markdownFilePath);
-                return new EmbeddedMediaReference(target, resolution.ResolvedPath, GetKindOrDocument(target))
+                return new EmbeddedMediaReference(target, resolution.ResolvedPath,
+                    GetKindOrDocument(ObsidianEmbedTarget.GetLiteralPath(target)))
                 {
                     Issue = resolution.Issue
                 };
@@ -93,27 +93,19 @@ public sealed class EmbeddedMediaVaultIndex
             => reference.ResolvedPath is not { } path || resolvedPaths.Add(GetPathIdentity(path));
     }
 
-    private string GetPathIdentity(string resolvedPath)
+    internal string GetPathIdentity(string resolvedPath)
     {
-        // A spelling shared by distinct paths in the snapshot is ambiguous, including in sensitive children of insensitive vaults.
-        var spellings = _pathSpellings[resolvedPath];
-        using var paths = spellings.GetEnumerator();
-        if (!paths.MoveNext())
-        {
-            return resolvedPath;
-        }
-
-        var onlyPath = paths.Current;
-        return !paths.MoveNext() && FileSystemPathIdentity.AreSameFilePath(resolvedPath, onlyPath)
-            ? onlyPath
-            : resolvedPath;
+        // A root-wide case comparer can collapse real files in a case-sensitive child. Only
+        // canonicalize casing when the filesystem confirms the spellings identify the same file.
+        return _pathSpellings[resolvedPath].FirstOrDefault(
+            path => FileSystemPathIdentity.AreSameFilePath(resolvedPath, path)) ?? resolvedPath;
     }
 
     /// <summary>
     /// Finds corresponding files beside a Markdown note, including PDF Markdown
     /// companions such as note.pdf.md for note.md.
     /// </summary>
-    private EmbeddedMediaReference[] ResolveRelatedDocuments(
+    internal EmbeddedMediaReference[] ResolveRelatedDocuments(
         string markdownFilePath)
     {
         var fullMarkdownPath = Path.GetFullPath(markdownFilePath);
@@ -185,7 +177,7 @@ public sealed class EmbeddedMediaVaultIndex
                && FileSystemPathIdentity.AreSameFilePath(
                    candidatePath, Path.Combine(folder, expectedStem + extension)));
 
-    private EmbeddedMediaReference? ResolveConversionSource(string reference, string markdownFilePath)
+    internal EmbeddedMediaReference? ResolveConversionSource(string reference, string markdownFilePath)
     {
         try
         {
@@ -213,14 +205,17 @@ public sealed class EmbeddedMediaVaultIndex
         => ResolveAttachment(rawTarget, markdownFilePath).ResolvedPath;
 
     private VaultAttachmentResolution ResolveAttachment(string rawTarget, string markdownFilePath)
+        => ResolveLiteralAttachment(ObsidianEmbedTarget.GetLiteralPath(rawTarget), markdownFilePath);
+
+    internal VaultAttachmentResolution ResolveLiteralAttachment(string target, string markdownFilePath)
     {
         try
         {
             return VaultAttachmentResolutionPolicy.Resolve(
-                ObsidianEmbedTarget.GetLiteralPath(rawTarget),
+                target,
                 markdownFilePath,
                 _rootFolder,
-                _vaultFilePaths,
+                fileName => _filesByName[fileName],
                 _pathComparer);
         }
         catch (Exception exception) when (

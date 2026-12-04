@@ -420,12 +420,14 @@ then reactivate it to load the changes. DOC2MD owns its MarkItDown,
 LibreOffice, and Tesseract dependencies.
 
 The NoteManager Windows installer downloads the latest published DOC2MD release,
-verifies its SHA-256 digest, and installs it silently. Manual or non-Windows
-NoteManager installations must provide the DOC2MD CLI at:
+verifies its SHA-256 digest, and installs it silently. Manual Windows
+installations must provide the DOC2MD CLI at the following path.
 
 ```text
 C:\Program Files\Taskscape\DOC2MD\DOC2MD.Cli.exe
 ```
+
+Document Conversion is available in Windows builds. macOS packages omit the plugin.
 
 Plugin initialization fails with installation guidance when that executable is
 missing. NoteManager publishes only the plugin assembly under
@@ -455,13 +457,19 @@ folder to already be the exact root of a configured repository. The current
 branch must have an upstream, `user.name` and `user.email` must be configured,
 and credentials must work without an interactive terminal prompt. NoteManager
 does not initialize repositories, configure remotes or credentials, change
-`safe.directory`, or resolve conflicts.
+`safe.directory`, or take over Git operations already in progress.
 
-Each non-overlapping cycle saves the active note and fetches the configured
-upstream. It checks for local file collisions before integrating the fetched
-commit, then stages eligible changes, commits when required, and pushes to the
-configured upstream. Pull or conflict failures stop the cycle before further
-mutations. A folder that is not a repository remains idle.
+Each non-overlapping cycle saves the active note, fetches the configured
+upstream, and checks for local file collisions. It protects staged and working
+versions in Git before committing eligible local changes. It then integrates
+the fetched revision and pushes to the configured upstream. For conflicts it
+can resolve safely, NoteManager keeps the newest whole file revision and retains
+the other versions in Git for manual recovery. Committed versions remain in the
+merged history. Recovery refs for uncommitted versions remain local. The sync log
+identifies the paths and recovery revisions. Git failures or unsupported
+conflicts stop the cycle. Diverged branches require Git with
+`merge-tree --write-tree` support. A folder that is not a repository remains idle.
+[Git conflict resolution decision](docs/adr/0001-git-conflict-resolution.md)
 
 New, untracked files or folders whose names begin with a dot are excluded at
 every depth, including `.note`, `.env`, `.obsidian`, and `.github`. If a dot-
@@ -469,6 +477,9 @@ prefixed file or a file below a dot-prefixed folder is already tracked, it stays
 tracked: modifications and deletions are staged, committed, and pushed normally.
 Normal `.gitignore` rules are also respected for untracked content without
 preventing updates to files already in the repository.
+Git sync accepts intentionally registered submodules. An unregistered nested
+repository stops synchronization before its files can become an unregistered
+gitlink. A staged `.gitmodules` file is eligible when it registers the gitlinks.
 
 The separately buildable plugin project is
 `src/NoteManager.Plugin.GitIntegration/NoteManager.Plugin.GitIntegration.csproj`.
@@ -512,22 +523,30 @@ The current Avalonia UI suite creates its own disposable vaults and runs through
 
 ## Infostacker public links
 
-The Share panel does not display collaborators or an access list. It has one operation: **Publish and copy public link**.
+Use **Publish and copy public link** to send the note and its reviewed attachments to Infostacker. Referenced PDFs are required. Share preselects optional files that fit after the required PDFs and lets you change that selection. Suggested matching PDFs and conversion sources start unchecked.
 
 Following the [`taskscape/InfostackerPlugin`](https://github.com/taskscape/InfostackerPlugin) implementation, NoteManager:
 
 1. Reads the selected Markdown file and prefixes it with the filename without `.md`.
-2. Resolves files referenced by Obsidian `![[...]]` embeds from the selected vault.
+2. Resolves files referenced by active Obsidian `![[...]]` embeds from the selected vault. Embeds shown as code or stored in HTML comments do not publish files.
 3. Sends a multipart `POST` to `https://shr.infostacker.com/sharing/uploadmarkdownwithfiles` using the `markdown` field and repeated `files` fields.
 4. Reads the returned post `id`, constructs `https://shr.infostacker.com/sharing/{id}`, and copies it to the platform clipboard.
 
-The request is made only after the user presses the publish button. The note and combined attachments are checked against the plugin's 100 MB limit before upload. An unreadable attachment is skipped, matching the plugin behavior, while an unavailable service or rejected request is reported inside the Share panel.
+The request is made only after the user presses the publish button. The note and combined attachments are checked against the plugin's 100 MB limit before upload. Share lists optional files that cannot be read or fit within the limit and skips them. A required PDF that cannot be included blocks publishing and shows the reason beside the file. A DNS failure or refused connection before sending the request body allows a retry. If the upload outcome is uncertain, check Infostacker before sharing that version again.
 
 ## Automatic note saving
 
 The Markdown editor updates the selected note model on every text change. A dirty note is written immediately before NoteManager changes the selected note, tag/view, or folder; it is also written before Infostacker publishing and during application shutdown.
 
-Saves use a write-through temporary file in the note's own directory followed by an overwrite move, preventing an interrupted write from truncating the original. If a save fails, the requested navigation or shutdown is cancelled and the current editor remains open with its unsaved text.
+Saves use a write-through temporary file in the note's own directory and check for external changes before replacing the original. If a save fails, the requested navigation or shutdown is cancelled and the current editor remains open with its unsaved text. A note with multiple hard links requires a separate file before editing can be saved safely.
+
+While you edit, NoteManager checkpoints the open draft under your local application data. After an interrupted session, opening the vault restores the latest recoverable draft. If the disk revision changed or disappeared, NoteManager opens the recovered draft with a save conflict so you can review it before writing.
+
+Markdown files up to 8 MiB can be edited and indexed. Larger files remain listed with a diagnostic when selected, and the rest of the vault remains searchable.
+
+While a note remains open, NoteManager checkpoints edits in local application data. Reopening its vault can restore a draft after an interrupted session. If the saved file changed in the meantime, the draft opens as a save conflict so you can review both versions.
+
+Markdown files larger than 8 MiB remain listed with a size diagnostic and are skipped by the full-text index. Saving refuses to replace a file with multiple hard links because that would silently separate its filenames.
 
 ## Markdown metadata and embedded media
 

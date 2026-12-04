@@ -51,7 +51,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-for command_name in dotnet ditto codesign shasum; do
+for command_name in dotnet git ditto codesign shasum; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "Required command is not available: $command_name" >&2
     exit 1
@@ -62,15 +62,15 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/macos/stage-bundle-metadata.sh"
 repo_root="$(cd "$script_dir/.." && pwd)"
 project="$repo_root/src/NoteManager.Desktop/NoteManager.Desktop.csproj"
-solution="$repo_root/NoteManager.sln"
 output_dir="$script_dir/Output"
 
 mac_archive="$output_dir/NoteManager-$version-$mac_runtime.zip"
 windows_archive="$output_dir/NoteManager-$version-$windows_runtime.zip"
 checksum_file="$output_dir/NoteManager-$version-SHA256SUMS.txt"
 
-for output_path in "$mac_archive" "$windows_archive" "$checksum_file"; do
-  if [[ -e "$output_path" ]]; then
+output_paths=("$mac_archive" "$windows_archive" "$checksum_file")
+for output_path in "${output_paths[@]}"; do
+  if [[ -e "$output_path" || -L "$output_path" ]]; then
     echo "Output already exists: $output_path" >&2
     echo "Use a new release version or move the existing artifact before packaging." >&2
     exit 1
@@ -78,10 +78,26 @@ for output_path in "$mac_archive" "$windows_archive" "$checksum_file"; do
 done
 
 staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/notemanager-release.XXXXXX")"
+archive_stage=''
+release_published=false
 cleanup() {
+  if [[ -n "$archive_stage" ]]; then
+    if [[ "$release_published" == false ]]; then
+      for output_path in "${output_paths[@]}"; do
+        staged_path="$archive_stage/$(basename "$output_path")"
+        if [[ "$output_path" -ef "$staged_path" ]]; then
+          rm -f -- "$output_path"
+        fi
+      done
+    fi
+    rm -rf -- "$archive_stage"
+  fi
   rm -rf "$staging_dir"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mac_publish_dir="$staging_dir/publish-$mac_runtime"
 windows_publish_dir="$staging_dir/publish-$windows_runtime"
@@ -116,8 +132,10 @@ publish_application() {
     -p:Deterministic=true
 }
 
-echo "Running release tests..."
-dotnet test "$solution" -c Release --nologo
+echo "Running portable release tests..."
+for suite in NoteManager.App.Tests NoteManager.Plugin.DocumentConversion.Tests NoteManager.Plugin.GitIntegration.Tests; do
+  dotnet test "$repo_root/tests/$suite/$suite.csproj" -c Release --nologo
+done
 
 echo
 echo "Publishing NoteManager for $mac_runtime..."
@@ -147,18 +165,26 @@ fi
 mkdir -p "$windows_folder"
 cp -R "$windows_publish_dir/." "$windows_folder/"
 mkdir -p "$output_dir"
+archive_stage="$(mktemp -d "$output_dir/.notemanager-release.XXXXXX")"
 
 echo
 echo "Creating team-sharing archives..."
-ditto -c -k --sequesterRsrc --keepParent "$mac_app" "$mac_archive"
-ditto -c -k --norsrc --keepParent "$windows_folder" "$windows_archive"
+ditto -c -k --sequesterRsrc --keepParent "$mac_app" "$archive_stage/$(basename "$mac_archive")"
+ditto -c -k --norsrc --keepParent "$windows_folder" "$archive_stage/$(basename "$windows_archive")"
 
 (
-  cd "$output_dir"
+  cd "$archive_stage"
   shasum -a 256 \
     "$(basename "$mac_archive")" \
     "$(basename "$windows_archive")" > "$(basename "$checksum_file")"
 )
+
+# Final names are published only after both archives and their checksum exist.
+# Hard links publish complete files without replacing a concurrent output.
+for output_path in "${output_paths[@]}"; do
+  ln "$archive_stage/$(basename "$output_path")" "$output_path"
+done
+release_published=true
 
 echo
 echo "Release package created successfully:"

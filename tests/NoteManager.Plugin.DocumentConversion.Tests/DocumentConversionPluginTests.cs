@@ -150,8 +150,25 @@ public sealed class DocumentConversionPluginTests
     public void DefaultCliExecutablePath_UsesTheDOC2MDInstallerLocation()
     {
         Assert.Equal(
-            @"C:\Program Files\Taskscape\DOC2MD\DOC2MD.Cli.exe",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Taskscape", "DOC2MD", "DOC2MD.Cli.exe"),
             DocumentConversionPlugin.DefaultCliExecutablePath);
+    }
+
+    [Fact]
+    public async Task StartAsync_UsesDoc2MdBeneathTheResolvedProgramFilesFolder()
+    {
+        using var folder = new TemporaryFolder();
+        var programFiles = Path.Combine(folder.Path, "Alternate Program Files");
+        var executable = DocumentConversionPlugin.GetCliExecutablePath(programFiles);
+        Assert.Equal(Path.Combine(programFiles, "Taskscape", "DOC2MD", "DOC2MD.Cli.exe"), executable);
+        Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+        File.WriteAllText(executable, string.Empty);
+        await using var plugin = new DocumentConversionPlugin(executable);
+
+        await plugin.StartAsync(new PluginHostContext(folder.Path, Path.Combine(folder.Path, ".note", "converter"),
+            _ => Task.FromResult(true), _ => { }));
+
+        Assert.Null(plugin.InactiveReason);
     }
 
     private sealed class TemporaryFolder : IDisposable

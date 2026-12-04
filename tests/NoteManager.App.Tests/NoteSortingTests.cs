@@ -23,12 +23,53 @@ public sealed class NoteSortingTests
         Assert.Equal(
             ["Newer.md", "Older.md"],
             viewModel.NotesView.Select(note => note.Title));
-        using var settings = JsonDocument.Parse(
-            File.ReadAllText(
-                NoteSortPreferenceService.GetSettingsPath(folder.Path)));
-        Assert.Equal(
-            "Updated",
-            settings.RootElement.GetProperty("sortType").GetString());
+        Assert.False(File.Exists(NoteSortPreferenceService.GetSettingsPath(folder.Path)));
+    }
+
+    [Fact]
+    public async Task OpeningVaultAndChangingSortPreserveExistingSettings()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("note.md", "note", 0, 0);
+        var path = NoteSortPreferenceService.GetSettingsPath(folder.Path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        const string original = "{\"SortType\":\"Created\",\"future\":{\"enabled\":true}}";
+        File.WriteAllText(path, original);
+
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(NoteSortType.Created, viewModel.SelectedSortType);
+        Assert.Equal(original, File.ReadAllText(path));
+
+        viewModel.SetSortType(NoteSortType.Title);
+
+        using var settings = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.Equal("Title", settings.RootElement.GetProperty("sortType").GetString());
+        Assert.True(settings.RootElement.GetProperty("future").GetProperty("enabled").GetBoolean());
+    }
+
+    [Fact]
+    public async Task MalformedSettingsArePreservedEvenAfterChangingSort()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("note.md", "note", 0, 0);
+        var path = NoteSortPreferenceService.GetSettingsPath(folder.Path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        const string original = "{incomplete";
+        File.WriteAllText(path, original);
+
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal(NoteSortType.Updated, viewModel.SelectedSortType);
+        Assert.Equal(original, File.ReadAllText(path));
+
+        viewModel.SetSortType(NoteSortType.Title);
+
+        Assert.Equal(NoteSortType.Title, viewModel.SelectedSortType);
+        Assert.Contains("invalid JSON", viewModel.StatusText);
+        Assert.Equal(original, File.ReadAllText(path));
     }
 
     [Fact]

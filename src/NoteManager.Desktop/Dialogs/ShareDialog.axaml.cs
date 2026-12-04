@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 
 namespace NoteManager.Desktop.Dialogs;
@@ -9,6 +10,7 @@ namespace NoteManager.Desktop.Dialogs;
 public partial class ShareDialog : Window
 {
     private readonly MainViewModel.PublicationReview? _review;
+    private readonly AttachmentRow[] _attachmentRows = [];
 
     public ShareDialog()
     {
@@ -20,6 +22,8 @@ public partial class ShareDialog : Window
     {
         _review = review;
         DataContext = viewModel;
+        _attachmentRows = viewModel.PublishAttachments.Select(attachment => new AttachmentRow(attachment, viewModel.CurrentFolderPath)).ToArray();
+        ReviewAttachments.ItemsSource = _attachmentRows;
         SharedNotePath.Text = review.NotePath;
         Opened += (_, _) => PublishPublicLinkButton.Focus();
         Closing += ShareDialog_OnClosing;
@@ -37,7 +41,15 @@ public partial class ShareDialog : Window
 
         try
         {
-            if (await ViewModel.PublishReviewedNoteAsync(review) is not null)
+            var approvedSuggestions = _attachmentRows
+                .Where(row => row.Attachment.IsImplicit && row.CanChoose && row.Include)
+                .Select(row => row.Attachment.ResolvedPath!)
+                .ToArray();
+            var omittedOptionalAttachments = _attachmentRows
+                .Where(row => !row.Attachment.IsImplicit && row.CanChoose && !row.Include)
+                .Select(row => row.Attachment.ResolvedPath!)
+                .ToArray();
+            if (await ViewModel.PublishReviewedNoteAsync(review, approvedSuggestions, omittedOptionalAttachments) is not null)
             {
                 await CopyPublishedLinkAsync(review);
             }
@@ -96,5 +108,15 @@ public partial class ShareDialog : Window
             // Escape closes the dialog during publishing; its Closing handler cancels the active operation first.
             Close();
         }
+    }
+
+    private sealed class AttachmentRow(PublicationAttachment attachment, string vaultRoot)
+    {
+        public PublicationAttachment Attachment { get; } = attachment;
+        public bool CanChoose => !Attachment.IsRequired && Attachment.IsAvailable;
+        public string Description { get; } = attachment.ResolvedPath is { } path
+            ? Path.GetRelativePath(vaultRoot, path) + attachment.DisplayText[attachment.FileName.Length..]
+            : attachment.DisplayText;
+        public bool Include { get; set; } = attachment.IncludedByDefault;
     }
 }

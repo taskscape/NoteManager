@@ -455,7 +455,7 @@
                                Text="Your draft remains in the editor. Copy or merge the disk text below, reload it, or explicitly overwrite it." />
                     <TextBlock Classes="secondary"
                                IsVisible="{Binding CanAcceptExternalDeletion}"
-                               Text="The file was deleted outside NoteManager. Discard your draft to accept the deletion, or recreate the file from your draft."
+                               Text="{Binding ExternalDeletionGuidance}"
                                TextWrapping="Wrap" />
                     <TextBox Classes="markdownSource"
                              MaxHeight="120"
@@ -578,6 +578,7 @@
                              MinHeight="430"
                              Padding="20,14"
                              AcceptsReturn="True"
+                             NewLine="{Binding SelectedNote.EditorNewLine}"
                              Background="{DynamicResource PanelBackgroundBrush}"
                              BorderBrush="{DynamicResource BorderBrush}"
                              CornerRadius="7"

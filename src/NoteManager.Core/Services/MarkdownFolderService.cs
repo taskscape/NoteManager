@@ -22,14 +22,7 @@ public static class MarkdownFolderService
             throw new DirectoryNotFoundException($"Folder not found: {normalizedFolder}");
         }
 
-        var options = new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            MatchCasing = MatchCasing.CaseInsensitive,
-            ReturnSpecialDirectories = false
-        };
-        options.AttributesToSkip |= FileAttributes.ReparsePoint;
+        var options = VaultFileDiscovery.CreateVaultEnumerationOptions();
 
         var files = VaultFileDiscovery
             .EnumerateFiles(normalizedFolder, "*.md", options)
@@ -70,7 +63,7 @@ public static class MarkdownFolderService
         {
             markdown = MarkdownFileRevision.ReadContent(file.FullName);
         }
-        catch (InvalidMarkdownEncodingException)
+        catch (Exception exception) when (exception is InvalidMarkdownEncodingException or MarkdownFileTooLargeException)
         {
             // Keep the row so the editor can explain the read failure and offer a retry.
             markdown = null;

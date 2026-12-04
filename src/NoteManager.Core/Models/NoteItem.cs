@@ -25,6 +25,7 @@ public sealed class NoteItem : ObservableObject
     private string _size = string.Empty;
     private string _modifiedAt = "26.07.2026 14:18";
     private string _plainTextContent = string.Empty;
+    private string _editorNewLine = Environment.NewLine;
     private EmbeddedMediaReference[] _embeddedMediaReferences = [];
     private string[] _tags = [];
     private DateTime _updatedAt;
@@ -34,6 +35,7 @@ public sealed class NoteItem : ObservableObject
     private bool _isContentLoaded;
     private bool _isDirty;
     internal MarkdownFileRevision? FileRevision { get; set; }
+    internal object RevisionLineage { get; private set; } = new();
 
     public required string Title
     {
@@ -99,6 +101,12 @@ public sealed class NoteItem : ObservableObject
         }
     }
 
+    public string EditorNewLine
+    {
+        get => _editorNewLine;
+        private set => SetProperty(ref _editorNewLine, value);
+    }
+
     public bool IsContentLoaded
     {
         get => _isContentLoaded;
@@ -143,7 +151,15 @@ public sealed class NoteItem : ObservableObject
     internal void LoadMarkdownRevision(MarkdownFileRevision revision)
     {
         FileRevision = revision;
+        RevisionLineage = new object();
         var content = revision.Content;
+        // Use the first existing newline in mixed files without rewriting untouched text.
+        var breakIndex = content.AsSpan().IndexOfAny('\r', '\n');
+        EditorNewLine = breakIndex < 0
+            ? Environment.NewLine
+            : content[breakIndex] == '\n'
+                ? "\n"
+                : breakIndex + 1 < content.Length && content[breakIndex + 1] == '\n' ? "\r\n" : "\r";
         if (!_plainTextContent.Equals(content, StringComparison.Ordinal))
         {
             _plainTextContent = content;
@@ -173,6 +189,8 @@ public sealed class NoteItem : ObservableObject
     public bool HasFileRevisionBaseline => FileRevision is not null;
 
     public void MarkSaved() => IsDirty = false;
+
+    internal void KeepDraft() => IsDirty = true;
 
     public void UpdateFileIdentity(string fileName, string sourceFilePath)
     {

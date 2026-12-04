@@ -71,6 +71,9 @@ public sealed class ExternalSaveConflictTests
         Assert.True(viewModel.TrySaveSelectedNote(updateSearchIndex: false));
         viewModel.SelectedNote = first;
         Assert.Equal("external replacement", viewModel.PendingSaveConflict?.ExternalContent);
+        Assert.False(await viewModel.DeleteSelectedNoteAsync());
+        Assert.Equal("external replacement", File.ReadAllText(firstPath));
+        Assert.True(viewModel.TryReloadSelectedNoteAfterSaveConflict());
         Assert.True(await viewModel.DeleteSelectedNoteAsync());
         await WaitForIndexAsync(viewModel);
 
@@ -122,6 +125,108 @@ public sealed class ExternalSaveConflictTests
         Assert.Equal("original + local edit", viewModel.SelectedNote.PlainTextContent);
         Assert.True(viewModel.SelectedNote.IsDirty);
         Assert.Equal(NoteSaveConflictKind.ExternalDeletion, viewModel.PendingSaveConflict!.Kind);
+    }
+
+    [Fact]
+    public async Task DeleteNote_WhenExternalBytesChangedBeforeConfirmation_RequiresReview()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "reviewed");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        File.WriteAllText(path, "unseen version");
+
+        Assert.Null(viewModel.CreateSelectedNoteDeletionTarget());
+        Assert.Equal("unseen version", File.ReadAllText(path));
+        Assert.Equal("reviewed", viewModel.SelectedNote!.PlainTextContent);
+        Assert.Equal("unseen version", viewModel.PendingSaveConflict?.ExternalContent);
+
+        Assert.True(viewModel.TryReloadSelectedNoteAfterSaveConflict());
+        Assert.True(await viewModel.DeleteSelectedNoteAsync());
+        await WaitForIndexAsync(viewModel);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task Save_WhenFileDisappearsAsCleanStateIsPublished_KeepsDraftForRecreate()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "original");
+        folder.WriteNote("other.md", "other");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote!;
+        note.PlainTextContent = "local draft";
+        note.PropertyChanged += DeleteOnFirstCleanState;
+
+        Assert.False(viewModel.TrySaveSelectedNote());
+        Assert.False(File.Exists(path));
+        Assert.True(note.IsDirty);
+        Assert.Equal(NoteSaveConflictKind.ExternalDeletion, viewModel.PendingSaveConflict!.Kind);
+        var other = viewModel.NotesView.Single(candidate => candidate.FileName == "other.md");
+        viewModel.SelectedNote = other;
+        Assert.Same(note, viewModel.SelectedNote);
+
+        Assert.True(viewModel.TryOverwriteSelectedNoteAfterSaveConflict(), viewModel.StatusText);
+        await WaitForIndexAsync(viewModel);
+        Assert.Equal("local draft", File.ReadAllText(path));
+        Assert.False(note.IsDirty);
+        Assert.Null(viewModel.PendingSaveConflict);
+
+        void DeleteOnFirstCleanState(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(NoteItem.IsDirty) && !note.IsDirty)
+            {
+                note.PropertyChanged -= DeleteOnFirstCleanState;
+                File.Delete(path);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Recreate_WhenOriginalFolderWasMoved_RequiresRestorationAndNeverOverwrites(bool fileReappears)
+    {
+        using var folder = new TemporaryNoteFolder();
+        var original = Directory.CreateDirectory(Path.Combine(folder.Path, "original")).FullName;
+        var moved = Path.Combine(folder.Path, "moved");
+        var path = Path.Combine(original, "note.md");
+        File.WriteAllText(path, "external copy");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
+        await WaitForIndexAsync(viewModel);
+        var note = viewModel.SelectedNote!;
+        note.PlainTextContent = "local draft";
+        Directory.Move(original, moved);
+
+        Assert.False(viewModel.TrySaveSelectedNote());
+        Assert.False(viewModel.TryPrepareSaveConflictWrite());
+        Assert.Contains(original, viewModel.ExternalDeletionGuidance);
+        Assert.False(viewModel.TryOverwriteSelectedNoteAfterSaveConflict());
+        Assert.Contains(original, viewModel.StatusText);
+        Assert.True(note.IsDirty);
+        Assert.Equal("local draft", note.PlainTextContent);
+
+        Directory.CreateDirectory(original);
+        Assert.True(viewModel.TryPrepareSaveConflictWrite());
+        if (fileReappears)
+        {
+            File.WriteAllText(path, "reappeared version");
+            Assert.False(viewModel.TryOverwriteSelectedNoteAfterSaveConflict());
+            Assert.True(note.IsDirty);
+            Assert.Equal("reappeared version", File.ReadAllText(path));
+        }
+        else
+        {
+            Assert.True(viewModel.TryOverwriteSelectedNoteAfterSaveConflict(), viewModel.StatusText);
+            await WaitForIndexAsync(viewModel);
+            Assert.Equal("local draft", File.ReadAllText(path));
+        }
+
+        Assert.Equal("external copy", File.ReadAllText(Path.Combine(moved, "note.md")));
     }
 
     [Theory]
@@ -337,6 +442,45 @@ public sealed class ExternalSaveConflictTests
         Assert.Equal(accessAcl, savedAcl);
         Assert.Equal("After editing", File.ReadAllText(notePath));
     }
+
+    [MacFact]
+    public void AtomicSave_OnMacOS_PreservesBinaryAndEmptyExtendedAttributes()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var path = folder.WriteNote("note.md", "Before editing");
+        const string dataName = "com.notemanager.integration.binary";
+        const string emptyName = "com.notemanager.integration.empty";
+        byte[] binary = [0, 0xFF, 0xC0, 0, 0x11];
+        Assert.Equal(0, SetMacExtendedAttribute(path, dataName, binary, (nuint)binary.Length, 0, 0));
+        Assert.Equal(0, SetMacExtendedAttribute(path, emptyName, [], 0, 0, 0));
+
+        AtomicNoteFile.Replace(path, "After editing", MarkdownFileRevision.Read(path));
+
+        var retained = new byte[binary.Length];
+        Assert.Equal(binary.Length, GetMacExtendedAttribute(path, dataName, retained, (nuint)retained.Length, 0, 0));
+        Assert.Equal(binary, retained);
+        Assert.Equal(0, GetMacExtendedAttribute(path, emptyName, null, 0, 0, 0));
+        Assert.Equal("After editing", File.ReadAllText(path));
+    }
+
+    private sealed class MacFactAttribute : FactAttribute
+    {
+        public MacFactAttribute()
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                Skip = "Extended-attribute preservation requires macOS.";
+            }
+        }
+    }
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "setxattr", SetLastError = true)]
+    private static extern int SetMacExtendedAttribute(string path, string name, byte[] value, nuint size,
+        uint position, int flags);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "getxattr", SetLastError = true)]
+    private static extern nint GetMacExtendedAttribute(string path, string name, [Out] byte[]? value, nuint size,
+        uint position, int flags);
 
     [DllImport("libc", EntryPoint = "setxattr", SetLastError = true)]
     private static extern int SetExtendedAttribute(string path, string name, byte[] value, nuint size, int flags);

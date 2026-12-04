@@ -54,6 +54,38 @@ jobs:
             throw "Installer artifact was not created: '$env:INSTALLER_PATH'."
           }
 
+          $buildCommit = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $buildCommit -ne $env:GITHUB_SHA) {
+            throw "The installer checkout does not match the workflow commit '$env:GITHUB_SHA'."
+          }
+
+          $tagRef = "refs/tags/$env:RELEASE_TAG"
+          $peeledTagRef = "${tagRef}^{}"
+          $tagLines = git ls-remote --tags origin $tagRef $peeledTagRef
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not verify release tag '$env:RELEASE_TAG'."
+          }
+
+          $tagObjects = @{}
+          foreach ($line in $tagLines) {
+            $objectId, $reference = $line -split "`t", 2
+            $tagObjects[$reference] = $objectId
+          }
+          $tagCommit = if ($tagObjects.ContainsKey($peeledTagRef)) {
+            $tagObjects[$peeledTagRef]
+          } else {
+            $tagObjects[$tagRef]
+          }
+          if ($tagCommit -and $tagCommit -ne $buildCommit) {
+            throw "Release tag '$env:RELEASE_TAG' identifies '$tagCommit', but the installer was built from '$buildCommit'."
+          }
+          if (-not $tagCommit) {
+            git push origin "${buildCommit}:${tagRef}"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not create release tag '$env:RELEASE_TAG' for '$buildCommit'."
+            }
+          }
+
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           $releaseExists = $LASTEXITCODE -eq 0
 
@@ -64,6 +96,7 @@ jobs:
             gh release create $env:RELEASE_TAG $env:INSTALLER_PATH `
               --title "NoteManager $env:RELEASE_VERSION" `
               --generate-notes `
+              --verify-tag `
               --repo $env:GITHUB_REPOSITORY
           }
 

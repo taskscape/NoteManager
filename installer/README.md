@@ -6,6 +6,7 @@ Windows and macOS.
 ## Prerequisites
 
 - The .NET 10 SDK selected by the repository `global.json`.
+- Git 2.38 or newer for the portable Git integration tests.
 - macOS, including the built-in `ditto`, `codesign`, and `shasum` tools, to
   create the cross-platform team-sharing archives.
 - Inno Setup 6 or 7. The script searches `PATH` and the standard 32-bit and
@@ -26,7 +27,7 @@ From the repository root on macOS, pass the release version:
 ./installer/package-release.sh 1.2.0
 ```
 
-The script tests the solution, cross-publishes self-contained macOS ARM64 and
+The script runs the portable test projects, cross-publishes self-contained macOS ARM64 and
 Windows x64 payloads, creates versioned ZIP archives, and writes a SHA-256
 checksum manifest under `installer/Output`. Existing artifacts are never
 overwritten.

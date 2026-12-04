@@ -32,14 +32,19 @@ public sealed record NoteSearchQueryResult(
     NoteSearchMode Mode,
     bool IsAvailable,
     string? Error = null,
-    bool IsCanceled = false);
+    bool IsCanceled = false)
+{
+    public bool IsTemporarilyUnavailable { get; init; }
+}
 
 public static class NoteSearchIndexService
 {
     private const int BatchSize = 200;
+    private const int SqliteBusyErrorCode = 5;
+    private const int SqliteLockedErrorCode = 6;
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
-    private const int SchemaVersion = 6;
+    private const int SchemaVersion = 7;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
     private static readonly SemaphoreSlim IndexWriter = new(1, 1);
@@ -81,8 +86,8 @@ public static class NoteSearchIndexService
 
         try
         {
-            var rootComparer = FileSystemPathIdentity.GetComparer(rootFolder);
-            var files = EnumerateMarkdownFiles(rootFolder, indexFolder, rootComparer, cancellationToken);
+            var files = VaultFileDiscovery.EnumerateFiles(rootFolder, "*.md", VaultFileDiscovery.CreateVaultEnumerationOptions())
+                .TakeWhile(_ => !cancellationToken.IsCancellationRequested).ToArray();
             if (cancellationToken.IsCancellationRequested)
             {
                 return new(0, 0, 0, 0, databasePath);
@@ -92,7 +97,10 @@ public static class NoteSearchIndexService
             {
                 try
                 {
-                    return UpdateIndexFiles(rootFolder, databasePath, files, progress, cancellationToken);
+                    if (!File.Exists(databasePath) || IndexIsConsistent(databasePath))
+                    {
+                        return UpdateIndexFiles(rootFolder, databasePath, files, progress, cancellationToken, out _);
+                    }
                 }
                 catch (SqliteException exception) when (IsDatabaseCorruption(exception))
                 {
@@ -113,8 +121,10 @@ public static class NoteSearchIndexService
         string databasePath,
         string[] files,
         IProgress<NoteSearchIndexProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        out int temporaryFailures)
     {
+        temporaryFailures = 0;
         if (cancellationToken.IsCancellationRequested)
         {
             return new(files.Length, 0, 0, 0, databasePath);
@@ -216,13 +226,24 @@ public static class NoteSearchIndexService
                         info.Name,
                         info.LastWriteTimeUtc.Ticks,
                         info.Length);
-                    using var reader = new StreamReader(VaultRegularFile.OpenRead(path));
-                    markdown = reader.ReadToEnd();
+                    markdown = MarkdownFileRevision.ReadContent(path);
+                }
+                catch (IOException exception) when (exception is InvalidMarkdownEncodingException or MarkdownFileTooLargeException)
+                {
+                    failedFiles++;
+                    if (indexedFiles.ContainsKey(path))
+                    {
+                        DeleteIndexedNote(deleteSearch, deleteMetadata, path);
+                        removedFiles++;
+                    }
+
+                    continue;
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     // Retain the last successful result if the existing file is temporarily unreadable.
                     failedFiles++;
+                    temporaryFailures++;
                     continue;
                 }
 
@@ -287,17 +308,18 @@ public static class NoteSearchIndexService
             $".search-{Guid.NewGuid():N}.rebuild");
         try
         {
-            var result = UpdateIndexFiles(rootFolder, stagingPath, files, progress, cancellationToken)
+            var result = UpdateIndexFiles(rootFolder, stagingPath, files, progress, cancellationToken,
+                    out var temporaryFailures)
                 with { DatabasePath = databasePath };
             if (cancellationToken.IsCancellationRequested)
             {
                 return result;
             }
 
-            if (result.FailedFiles > 0)
+            if (temporaryFailures > 0)
             {
                 throw new IOException(
-                    $"The index could not be rebuilt because {result.FailedFiles:N0} Markdown file(s) could not be read.");
+                    $"The index could not be rebuilt because {temporaryFailures:N0} Markdown file(s) could not be read.");
             }
 
             using (var staged = OpenConnection(stagingPath, readOnly: false))
@@ -555,12 +577,19 @@ public static class NoteSearchIndexService
         }
         catch (SqliteException exception)
         {
-            // SQLite failures are recoverable through an index rebuild, but the error code remains valuable for support.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return CanceledSearchResult(query.Mode);
+            }
+
             return new NoteSearchQueryResult(
                 [],
                 query.Mode,
                 IsAvailable: false,
-                Error: $"SQLite error {exception.SqliteErrorCode}: {exception.Message}");
+                Error: $"SQLite error {exception.SqliteErrorCode}: {exception.Message}")
+            {
+                IsTemporarilyUnavailable = exception.SqliteErrorCode is SqliteBusyErrorCode or SqliteLockedErrorCode
+            };
         }
     }
 
@@ -571,41 +600,43 @@ public static class NoteSearchIndexService
             IsAvailable: true,
             IsCanceled: true);
 
-    private static string[] EnumerateMarkdownFiles(
-        string rootFolder,
-        string indexFolder,
-        StringComparer pathComparer,
-        CancellationToken cancellationToken)
+    private static bool IndexIsConsistent(string databasePath)
     {
-        var options = new EnumerationOptions
+        using var connection = OpenConnection(databasePath, readOnly: true);
+        using var snapshot = connection.BeginTransaction(deferred: true);
+        using var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        command.CommandText = "PRAGMA user_version;";
+        if (Convert.ToInt32(command.ExecuteScalar()) != SchemaVersion)
         {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            MatchCasing = MatchCasing.CaseInsensitive,
-            ReturnSpecialDirectories = false
-        };
-        options.AttributesToSkip |= FileAttributes.ReparsePoint;
-        var indexPrefix = Path.GetFullPath(indexFolder)
-                          + Path.DirectorySeparatorChar;
-
-        var files = new List<string>();
-        foreach (var path in VaultFileDiscovery.EnumerateFiles(rootFolder, "*.md", options))
-        {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-
-            var fullPath = Path.GetFullPath(path);
-            if (FileSystemPathIdentity.StartsWith(fullPath, indexPrefix, pathComparer))
-            {
-                continue;
-            }
-
-            files.Add(fullPath);
+            return false;
         }
 
-        return files.ToArray();
+        command.CommandText = """
+            SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND
+                (name = 'indexed_notes' OR
+                 (name IN ('note_search', 'note_literal_search') AND sql LIKE '%USING fts5(%'));
+            """;
+        if (Convert.ToInt32(command.ExecuteScalar()) != 3)
+        {
+            return false;
+        }
+
+        command.CommandText = """
+            SELECT (SELECT COUNT(*) FROM indexed_notes) = (SELECT COUNT(*) FROM note_search)
+               AND (SELECT COUNT(*) FROM indexed_notes) = (SELECT COUNT(*) FROM note_literal_search)
+               AND NOT EXISTS (SELECT path FROM indexed_notes EXCEPT SELECT path FROM note_search)
+               AND NOT EXISTS (SELECT path FROM indexed_notes EXCEPT SELECT path FROM note_literal_search);
+            """;
+        try
+        {
+            return Convert.ToInt32(command.ExecuteScalar()) == 1;
+        }
+        catch (SqliteException exception) when (exception.SqliteErrorCode == 1)
+        {
+            // A malformed derived table may have the expected name but lack the required columns.
+            return false;
+        }
     }
 
     private static SqliteConnection OpenConnection(string databasePath, bool readOnly)

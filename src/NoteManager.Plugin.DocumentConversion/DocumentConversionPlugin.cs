@@ -4,13 +4,16 @@ namespace NoteManager.Plugin.DocumentConversion;
 
 public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerPluginState, IDocumentConversionTrigger
 {
-    public const string DefaultCliExecutablePath =
-        @"C:\Program Files\Taskscape\DOC2MD\DOC2MD.Cli.exe";
+    public static string DefaultCliExecutablePath
+        => GetCliExecutablePath(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+
+    internal static string GetCliExecutablePath(string programFilesDirectory)
+        => Path.Combine(programFilesDirectory, "Taskscape", "DOC2MD", "DOC2MD.Cli.exe");
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _conversionLock = new(1, 1);
     private readonly HashSet<Task> _manualConversions = [];
-    private readonly string _cliExecutablePath;
+    private readonly string? _cliExecutablePath;
     private readonly IDoc2MdProcessRunner? _processRunner;
     private CancellationTokenSource? _cancellation;
     private Task? _scheduler;
@@ -19,8 +22,11 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
     private DocumentConversionLog? _log;
 
     public DocumentConversionPlugin()
-        : this(DefaultCliExecutablePath)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            _cliExecutablePath = DefaultCliExecutablePath;
+        }
     }
 
     internal DocumentConversionPlugin(string cliExecutablePath, IDoc2MdProcessRunner? processRunner = null)
@@ -47,6 +53,12 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
         {
             await StopCoreAsync(cancellationToken);
             InactiveReason = null;
+            if (_cliExecutablePath is null)
+            {
+                InactiveReason = "Document Conversion requires the Windows DOC2MD application";
+                return;
+            }
+
             var options = DocumentConversionOptions.LoadOrCreate(
                 context.ConfigurationDirectory);
             if (!options.Enabled)

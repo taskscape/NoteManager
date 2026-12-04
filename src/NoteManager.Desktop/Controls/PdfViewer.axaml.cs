@@ -12,6 +12,7 @@ namespace NoteManager.Desktop.Controls;
 public partial class PdfViewer : UserControl
 {
     private const string NoteScrollMessageType = "note-scroll";
+    private long _navigationGeneration;
 
     private const string NoteScrollBridgeScript = """
         (() => {
@@ -62,14 +63,15 @@ public partial class PdfViewer : UserControl
         base.OnPropertyChanged(change);
         if (change.Property == PdfPathProperty)
         {
-            Navigate(change.NewValue as string);
+            _ = NavigateAsync(change.NewValue as string);
         }
     }
 
-    private void Navigate(string? path)
+    private async Task NavigateAsync(string? path)
     {
+        var navigation = ++_navigationGeneration;
         FileNameText.Text = Path.GetFileName(path);
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             StatusText.Text = $"PDF not found: {path}";
             return;
@@ -78,20 +80,21 @@ public partial class PdfViewer : UserControl
         StatusText.Text = "Loading interactive PDF…";
         try
         {
-            WebView.Source = new Uri(Path.GetFullPath(path));
+            await AttachmentFileLauncher.CheckRegularFileAsync(path);
+            if (navigation == _navigationGeneration)
+            {
+                WebView.Source = AttachmentFileLauncher.CreatePreviewUri(path);
+            }
         }
-        catch (Exception exception) when (
-            exception is InvalidOperationException
-            or NotSupportedException
-            or COMException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or UriFormatException)
+        catch (Exception exception) when (AttachmentFileLauncher.IsFileLaunchFailure(exception))
         {
-            new ApplicationActivityLog().TryWriteUnhandledException(
+            new ApplicationActivityLog().TryWriteOperationFailure(
                 "PdfViewer.Navigate",
                 exception);
-            StatusText.Text = $"The PDF could not be displayed: {exception.Message}";
+            if (navigation == _navigationGeneration)
+            {
+                StatusText.Text = $"The PDF could not be displayed: {exception.Message}";
+            }
         }
     }
 
@@ -167,7 +170,7 @@ public partial class PdfViewer : UserControl
         }
     }
 
-    private static bool TryReadNoteScrollMessage(
+    internal static bool TryReadNoteScrollMessage(
         string? body,
         out double deltaY,
         out ScrollDeltaMode deltaMode)
@@ -184,12 +187,17 @@ public partial class PdfViewer : UserControl
 
             using var document = JsonDocument.Parse(body);
             var root = document.RootElement;
-            if (!root.TryGetProperty("type", out var type)
+            // A WebView can send messages outside the scroll bridge's object contract.
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String
                 || type.GetString() != NoteScrollMessageType
                 || !root.TryGetProperty("deltaY", out var delta)
+                || delta.ValueKind != JsonValueKind.Number
                 || !delta.TryGetDouble(out deltaY)
                 || !double.IsFinite(deltaY)
                 || !root.TryGetProperty("deltaMode", out var mode)
+                || mode.ValueKind != JsonValueKind.Number
                 || !mode.TryGetInt32(out var modeValue)
                 || !Enum.IsDefined((ScrollDeltaMode)modeValue))
             {
@@ -207,16 +215,11 @@ public partial class PdfViewer : UserControl
 
     private async void OpenExternally_OnClick(object? sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(PdfPath) || !File.Exists(PdfPath))
+        var path = PdfPath;
+        var error = await AttachmentFileLauncher.OpenExternallyAsync(TopLevel.GetTopLevel(this), path, "PDF");
+        if (error is not null && path == PdfPath)
         {
-            StatusText.Text = $"PDF not found: {PdfPath}";
-            return;
-        }
-
-        var launcher = TopLevel.GetTopLevel(this)?.Launcher;
-        if (launcher is null || !await launcher.LaunchUriAsync(new Uri(Path.GetFullPath(PdfPath))))
-        {
-            StatusText.Text = "The operating system could not open this PDF";
+            StatusText.Text = error;
         }
     }
 }

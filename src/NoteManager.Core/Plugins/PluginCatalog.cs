@@ -69,9 +69,11 @@ public sealed class PluginCatalog
             }
         }
 
-        foreach (var assemblyPath in candidates.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+        var acceptedPlugins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var assemblyPath in candidates.OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(path => path, StringComparer.Ordinal))
         {
-            DiscoverAssembly(assemblyPath, plugins);
+            DiscoverAssembly(assemblyPath, plugins, acceptedPlugins);
         }
 
         return plugins;
@@ -79,7 +81,8 @@ public sealed class PluginCatalog
 
     private static void DiscoverAssembly(
         string assemblyPath,
-        ICollection<DiscoveredPlugin> plugins)
+        ICollection<DiscoveredPlugin> plugins,
+        Dictionary<string, string> acceptedPlugins)
     {
         try
         {
@@ -108,8 +111,18 @@ public sealed class PluginCatalog
                                    as INoteManagerPlugin
                                    ?? throw new InvalidOperationException(
                                        $"Could not create {pluginType.FullName}.");
-                    ValidateMetadata(instance.Metadata);
-                    plugins.Add(new DiscoveredPlugin(assemblyPath, instance, null));
+                    var metadata = instance.Metadata;
+                    ValidateMetadata(metadata);
+                    if (acceptedPlugins.TryAdd(metadata.Id, assemblyPath))
+                    {
+                        plugins.Add(new DiscoveredPlugin(assemblyPath, instance, null));
+                    }
+                    else
+                    {
+                        plugins.Add(new DiscoveredPlugin(
+                            assemblyPath, null,
+                            $"Duplicate plugin ID '{metadata.Id}'; using '{acceptedPlugins[metadata.Id]}'."));
+                    }
                 }
                 catch (Exception exception)
                 {

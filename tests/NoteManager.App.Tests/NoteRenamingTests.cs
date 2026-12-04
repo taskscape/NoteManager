@@ -1,3 +1,4 @@
+using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using Xunit;
 
@@ -20,6 +21,21 @@ public sealed class NoteRenamingTests
 
         Assert.True(File.Exists(Path.Combine(folder.Path, "Untitled note (1).md")));
         Assert.Equal("Untitled note (1).md", viewModel.SelectedNote!.FileName);
+    }
+
+    [Fact]
+    public async Task CreateNewNote_WhenDirectoryUsesDefaultName_UsesNumberedSuffix()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var occupied = Directory.CreateDirectory(Path.Combine(folder.Path, "Untitled note.md")).FullName;
+        folder.WriteNote("Untitled note (1).md", "already a note");
+        using var viewModel = new MainViewModel();
+        await viewModel.LoadMarkdownFolderAsync(folder.Path);
+
+        await viewModel.CreateNewNoteAsync();
+
+        Assert.Equal("Untitled note (2).md", viewModel.SelectedNote!.FileName);
+        Assert.True(Directory.Exists(occupied));
     }
 
     [Fact]
@@ -72,7 +88,7 @@ public sealed class NoteRenamingTests
         using var folder = new TemporaryNoteFolder();
         var originalPath = folder.WriteNote("Untitled note.md", "draft");
         folder.WriteNote("filename.md", "existing");
-        folder.WriteNote("filename (1).md", "existing numbered");
+        var numberedDirectory = Directory.CreateDirectory(Path.Combine(folder.Path, "filename (1).md")).FullName;
 
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(folder.Path, originalPath);
@@ -81,7 +97,35 @@ public sealed class NoteRenamingTests
 
         Assert.True(renamed);
         Assert.True(File.Exists(Path.Combine(folder.Path, "filename (2).md")));
+        Assert.True(Directory.Exists(numberedDirectory));
         Assert.Equal("filename (2).md", viewModel.SelectedNote!.FileName);
+    }
+
+    [Fact]
+    public void NumberedClaim_SkipsAFileAndDirectoryCreatedAfterTheCheck()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var source = folder.WriteNote("source.tmp", "original bytes");
+        var calls = 0;
+
+        var claimed = NumberedFileName.Claim(folder.Path, "same.md", path =>
+        {
+            if (++calls == 1)
+            {
+                Directory.CreateDirectory(path);
+            }
+            else if (calls == 2)
+            {
+                File.WriteAllText(path, "another writer");
+            }
+
+            AtomicNoteFile.MoveWithoutReplacement(source, path);
+        });
+
+        Assert.Equal("same (2).md", Path.GetFileName(claimed));
+        Assert.Equal("original bytes", File.ReadAllText(claimed));
+        Assert.Equal("another writer", File.ReadAllText(Path.Combine(folder.Path, "same (1).md")));
+        Assert.True(Directory.Exists(Path.Combine(folder.Path, "same.md")));
     }
 
     [Theory]

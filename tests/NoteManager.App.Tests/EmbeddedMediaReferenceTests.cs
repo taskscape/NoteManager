@@ -31,6 +31,16 @@ public sealed class EmbeddedMediaReferenceTests
     }
 
     [Fact]
+    public void ParseInlineEmbeddedMediaEmbeds_IgnoresLiteralMarkdownAndPreservesAnActiveDuplicate()
+    {
+        const string markdown = "---\ntitle: '![[yaml.pdf]]'\n---\n\n<!--\n```\n![[comment.pdf]]\n-->"
+            + "\n\n```\n![[chapter.pdf]]\n```\n\n`![[inline.pdf]]`\n\n    ![[indented.pdf]]"
+            + "\n\n\\![[escaped.pdf]]\n\n![[chapter.pdf]]";
+
+        Assert.Equal(["chapter.pdf"], MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(markdown));
+    }
+
+    [Fact]
     public void LoadFolder_EquivalentEmbedPathsShowOnePreview()
     {
         var root = Directory.CreateTempSubdirectory("NoteManager.PdfPreview").FullName;
@@ -334,6 +344,11 @@ public sealed class EmbeddedMediaReferenceTests
             var notes = MarkdownFolderService.LoadFolder(root).Notes;
             Assert.Equal(upperPdf, ResolveOnlyAttachment("Report.md"));
             Assert.Equal(lowerPdf, ResolveOnlyAttachment("report.md"));
+            const string shareMarkdown = "![[./Report.pdf]]\n\n![[./report.pdf]]";
+            var sharing = new InfostackerPublishingService();
+            var upperCase = notes.Single(note => note.FileName == "Report.md");
+            Assert.Equal([upperPdf, lowerPdf], sharing.PreviewAttachments(upperCase, root, shareMarkdown)
+                .Select(attachment => attachment.ResolvedPath));
             Assert.Empty(notes.Single(note => note.FileName == "Other.md").EmbeddedMediaReferences);
             if (rootUsesCaseAliases)
             {

@@ -14,6 +14,57 @@ namespace NoteManager.App.Tests;
 public sealed class FolderLoadTransitionTests
 {
     [Fact]
+    public async Task TryLoadMarkdownFolderAsync_WhenCancelledDuringScan_DiscardsTheLateSnapshot()
+    {
+        using var activeFolder = new TemporaryNoteFolder();
+        using var requestedFolder = new TemporaryNoteFolder();
+        var oldNotePath = activeFolder.WriteNote("active.md", "active note");
+        requestedFolder.WriteNote("requested.md", "requested note");
+        using var scanStarted = new ManualResetEventSlim();
+        using var releaseScan = new ManualResetEventSlim();
+        var scanFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var viewModel = new MainViewModel(path =>
+        {
+            var snapshot = MarkdownFolderService.LoadFolder(path);
+            if (path == requestedFolder.Path)
+            {
+                scanStarted.Set();
+                if (!releaseScan.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The test did not release the requested folder scan.");
+                }
+                scanFinished.SetResult();
+            }
+
+            return snapshot;
+        });
+        await viewModel.LoadMarkdownFolderAsync(activeFolder.Path, oldNotePath);
+        await WaitForIndexAsync(viewModel);
+        var originalSelection = viewModel.SelectedNote;
+
+        using var cancellation = new CancellationTokenSource();
+        var switching = viewModel.TryLoadMarkdownFolderAsync(
+            requestedFolder.Path, cancellationToken: cancellation.Token);
+        try
+        {
+            await WaitForSetAsync(scanStarted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => switching.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(viewModel.IsLoadingFolder);
+        }
+        finally
+        {
+            releaseScan.Set();
+        }
+
+        await scanFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(activeFolder.Path, viewModel.CurrentFolderPath);
+        Assert.Same(originalSelection, viewModel.SelectedNote);
+        Assert.Equal(oldNotePath, Assert.Single(viewModel.NotesView).SourceFilePath);
+    }
+
+    [Fact]
     public async Task ReopeningSameVault_RescansTagsSavedAfterItsFirstSnapshot()
     {
         using var folder = new TemporaryNoteFolder();

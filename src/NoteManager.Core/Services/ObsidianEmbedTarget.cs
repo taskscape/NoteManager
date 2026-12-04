@@ -13,15 +13,25 @@ public static class ObsidianEmbedTarget
     {
         ArgumentNullException.ThrowIfNull(target);
 
-        var value = target.Trim().Trim('<', '>', '"', '\'');
-        var syntaxIndex = value.IndexOfAny(['|', '#']);
+        var value = GetRawPath(target);
+        if (value.Length >= 2 && (value[0], value[^1]) is ('<', '>') or ('"', '"') or ('\'', '\''))
+        {
+            value = value[1..^1];
+        }
+
+        return Uri.UnescapeDataString(value);
+    }
+
+    internal static string GetRawPath(string target)
+    {
+        var syntaxIndex = target.IndexOfAny(['|', '#']);
         if (syntaxIndex >= 0)
         {
             // Only unescaped delimiters introduce markup; encoded delimiters remain part of the filename.
-            value = value[..syntaxIndex];
+            target = target[..syntaxIndex];
         }
 
-        return Uri.UnescapeDataString(value.Trim());
+        return target.Trim();
     }
 
     /// <summary>
@@ -36,7 +46,13 @@ public static class ObsidianEmbedTarget
             .Replace("#", "%23", StringComparison.Ordinal)
             .Replace("|", "%7C", StringComparison.Ordinal)
             .Replace("[", "%5B", StringComparison.Ordinal)
-            .Replace("]", "%5D", StringComparison.Ordinal);
+            .Replace("]", "%5D", StringComparison.Ordinal)
+            .Replace("'", "%27", StringComparison.Ordinal)
+            .Replace("\"", "%22", StringComparison.Ordinal)
+            .Replace("<", "%3C", StringComparison.Ordinal)
+            .Replace(">", "%3E", StringComparison.Ordinal)
+            .Replace("\r", "%0D", StringComparison.Ordinal)
+            .Replace("\n", "%0A", StringComparison.Ordinal);
         var trimmedStart = target.TrimStart();
         var trimmed = trimmedStart.TrimEnd();
         var leadingLength = target.Length - trimmedStart.Length;

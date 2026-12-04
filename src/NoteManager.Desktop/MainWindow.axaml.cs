@@ -314,6 +314,9 @@ public partial class MainWindow : Window
     }
 
     private async void OpenFolder_OnClick(object? sender, RoutedEventArgs e)
+        => await OpenPickedFolderAsync();
+
+    private async Task OpenPickedFolderAsync()
     {
         try
         {
@@ -325,44 +328,90 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            ReportUnhandled("MainWindow.OpenFolder", exception);
+            ReportPickerFailure("Open notes folder", "Could not open the notes folder", exception);
         }
     }
 
-    private async Task LoadFolderAsync(
+    private async Task<bool> LoadFolderAsync(
         string folder,
-        FolderOpenSource source = FolderOpenSource.Other)
+        FolderOpenSource source = FolderOpenSource.Other,
+        CancellationToken cancellationToken = default)
     {
         if (_shutdownInProgress || _shutdownCompleted)
         {
-            return;
+            ViewModel.StatusText = "The notes folder cannot change while NoteManager is closing.";
+            return false;
         }
 
         try
         {
             // The old vault and its plugins stay active if the requested load fails.
-            if (await ViewModel.TryLoadMarkdownFolderAsync(folder)
-                && ViewModel.IsOpenVault(folder)
-                && !_shutdownInProgress)
+            if (!await ViewModel.TryLoadMarkdownFolderAsync(folder, cancellationToken: cancellationToken))
             {
-                _lastOpenedFolderService.TrySave(ViewModel.CurrentFolderPath);
-                if (source == FolderOpenSource.UserSelection)
-                {
-                    _activityLog.TryWriteFolderSelected(ViewModel.CurrentFolderPath);
-                }
-                else if (source == FolderOpenSource.PreviousSession)
-                {
-                    _activityLog.TryWriteFolderRestoredFromPreviousSession(
-                        ViewModel.CurrentFolderPath);
-                }
-                ViewModel.GitStatusText = "GIT pending";
-                await _pluginManager.SetVaultAsync(ViewModel.CurrentFolderPath);
+                return false;
             }
+
+            if (!ViewModel.IsOpenVault(folder) || _shutdownInProgress || _shutdownCompleted)
+            {
+                ViewModel.StatusText = "The requested folder is no longer active.";
+                return false;
+            }
+
+            _lastOpenedFolderService.TrySave(ViewModel.CurrentFolderPath);
+            if (source == FolderOpenSource.UserSelection)
+            {
+                _activityLog.TryWriteFolderSelected(ViewModel.CurrentFolderPath);
+            }
+            else if (source == FolderOpenSource.PreviousSession)
+            {
+                _activityLog.TryWriteFolderRestoredFromPreviousSession(ViewModel.CurrentFolderPath);
+            }
+
+            ViewModel.GitStatusText = "GIT pending";
+            var startPlugins = StartVaultPluginsAsync(ViewModel.CurrentFolderPath, ViewModel.VaultGeneration);
+            if (!cancellationToken.CanBeCanceled)
+            {
+                await startPlugins;
+            }
+
+            return ViewModel.IsOpenVault(folder) && !_shutdownInProgress && !_shutdownCompleted;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception exception)
         {
             ReportUnhandled("folder open", exception);
+            return false;
         }
+    }
+
+    private async Task StartVaultPluginsAsync(string vaultPath, long vaultGeneration)
+    {
+        try
+        {
+            await _pluginManager.SetVaultAsync(vaultPath);
+        }
+        catch (Exception exception)
+        {
+            _activityLog.TryWriteOperationFailure("Starting vault plugins", exception);
+            if (ViewModel.IsCurrentVault(vaultPath, vaultGeneration))
+            {
+                ViewModel.StatusText = $"The notes folder opened, but its plugins could not start: {exception.Message}";
+            }
+        }
+    }
+
+    private void ReportPickerFailure(string operation, string message, Exception exception)
+    {
+        if (exception is OperationCanceledException)
+        {
+            return;
+        }
+
+        _activityLog.TryWriteOperationFailure(operation, exception);
+        ViewModel.StatusText = $"{message}: {exception.Message}";
     }
 
     private void ReportUnhandled(string source, Exception exception)
@@ -395,17 +444,19 @@ public partial class MainWindow : Window
             return;
         }
 
-        var contentAtPickerOpen = note.PlainTextContent;
-        var caret = ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : contentAtPickerOpen.Length;
-        var paths = await PickLocalPathsAsync("Import attachments", AttachmentFileType);
-
-        if (paths.Length > 0)
+        try
         {
-            await ViewModel.ImportPickedAttachmentsAsync(
-                target,
-                paths,
-                caret,
-                contentAtPickerOpen);
+            var contentAtPickerOpen = note.PlainTextContent;
+            var caret = ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : contentAtPickerOpen.Length;
+            var paths = await PickLocalPathsAsync("Import attachments", AttachmentFileType);
+            if (paths.Length > 0)
+            {
+                await ViewModel.ImportPickedAttachmentsAsync(target, paths, caret, contentAtPickerOpen);
+            }
+        }
+        catch (Exception exception)
+        {
+            ReportPickerFailure("Import attachments", "Could not import attachments", exception);
         }
     }
 
@@ -419,15 +470,28 @@ public partial class MainWindow : Window
 
         try
         {
+            var vaultPath = ViewModel.CurrentFolderPath;
+            var vaultGeneration = ViewModel.VaultGeneration;
             var paths = await PickLocalPathsAsync("Import PDF documents", PdfFileType);
-            if (paths.Length > 0)
+            if (paths.Length == 0)
             {
-                await ImportPdfDocumentsAsync(paths);
+                return;
             }
+
+            if (_shutdownInProgress || _shutdownCompleted || !ViewModel.IsCurrentVault(vaultPath, vaultGeneration))
+            {
+                if (!_shutdownCompleted)
+                {
+                    ViewModel.StatusText = "PDF import cancelled because the notes folder is no longer active.";
+                }
+                return;
+            }
+
+            await ImportPdfDocumentsAsync(paths);
         }
         catch (Exception exception)
         {
-            ReportUnhandled("PDF document picker", exception);
+            ReportPickerFailure("Import PDF documents", "Could not import PDF documents", exception);
         }
     }
 
@@ -463,15 +527,18 @@ public partial class MainWindow : Window
     private async Task ImportPdfDocumentsAsync(IReadOnlyList<string> paths)
     {
         var vaultPath = ViewModel.CurrentFolderPath;
+        var vaultGeneration = ViewModel.VaultGeneration;
         try
         {
             var importedPdfs = await ViewModel.ImportPdfDocumentsAsync(paths);
-            if (importedPdfs.Length == 0 || _shutdownInProgress || _shutdownCompleted || !ViewModel.IsOpenVault(vaultPath))
+            if (importedPdfs.Length == 0 || _shutdownInProgress || _shutdownCompleted
+                || !ViewModel.IsCurrentVault(vaultPath, vaultGeneration))
             {
                 return;
             }
 
-            if (!await _pluginManager.TriggerDocumentConversionAsync(vaultPath) && ViewModel.IsOpenVault(vaultPath))
+            if (!await _pluginManager.TriggerDocumentConversionAsync(vaultPath)
+                && ViewModel.IsCurrentVault(vaultPath, vaultGeneration))
             {
                 ViewModel.StatusText =
                     "PDF documents were imported. Enable Document Conversion to create their Markdown notes.";
@@ -484,7 +551,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _activityLog.TryWriteUnhandledException("PDF document import", exception);
-            if (ViewModel.IsOpenVault(vaultPath))
+            if (ViewModel.IsCurrentVault(vaultPath, vaultGeneration))
             {
                 ViewModel.StatusText = $"Could not import or convert PDFs: {exception.Message}";
             }
@@ -691,7 +758,7 @@ public partial class MainWindow : Window
     private async void OverwriteConflictNote_OnClick(object? sender, RoutedEventArgs e)
     {
         var conflict = ViewModel.PendingSaveConflict;
-        if (conflict is null || !ViewModel.CanResolveSaveConflictByWriting)
+        if (conflict is null || !ViewModel.TryPrepareSaveConflictWrite())
         {
             return;
         }
@@ -796,11 +863,7 @@ public partial class MainWindow : Window
                 break;
             case Key.O:
                 e.Handled = true;
-                var folder = await PickFolderAsync();
-                if (!string.IsNullOrWhiteSpace(folder))
-                {
-                    await LoadFolderAsync(folder, FolderOpenSource.UserSelection);
-                }
+                await OpenPickedFolderAsync();
                 break;
         }
     }
@@ -855,9 +918,20 @@ public partial class MainWindow : Window
         IsEnabled = false;
         try
         {
-            await ViewModel.PauseAndWaitForPdfImportsAsync();
+            var imports = ViewModel.PauseAndWaitForPdfImportsAsync();
             if (!ViewModel.TrySaveVaultDrafts())
             {
+                return;
+            }
+
+            ViewModel.CancelPendingPdfImports();
+            try
+            {
+                await imports.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            catch (TimeoutException)
+            {
+                ViewModel.StatusText = "Drafts saved. An attachment is still stopping. Check its drive or connection, then try closing again.";
                 return;
             }
 
@@ -907,7 +981,13 @@ public partial class MainWindow : Window
         _automationServer = new UiAutomationServer(
             _options.AutomationPipeName,
             (folder, cancellationToken) => RunOnUiThreadAsync(
-                () => LoadFolderAsync(folder),
+                async () =>
+                {
+                    if (!await LoadFolderAsync(folder, cancellationToken: cancellationToken))
+                    {
+                        throw new InvalidOperationException(ViewModel.StatusText);
+                    }
+                },
                 cancellationToken),
             (pdfPath, cancellationToken) => RunOnUiThreadAsync(
                 async () =>
@@ -915,10 +995,13 @@ public partial class MainWindow : Window
                     var note = ViewModel.SelectedNote
                         ?? throw new InvalidOperationException(
                             "Select a Markdown note before importing a PDF.");
-                    await ViewModel.ImportPdfFilesAsync(
+                    if (!await ViewModel.TryImportPdfFilesAsync(
                         note,
                         [pdfPath],
-                        ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : null);
+                        ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : null))
+                    {
+                        throw new InvalidOperationException(ViewModel.StatusText);
+                    }
                 },
                 cancellationToken),
             cancellationToken => RunOnUiThreadAsync(

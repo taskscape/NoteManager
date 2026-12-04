@@ -9,12 +9,14 @@ namespace NoteManager.App.Tests;
 public sealed class MarkdownTagSaveRefreshTests
 {
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AssignTags_AfterVaultRefreshChecksTheTagsReviewedInTheDialog(bool tagsChanged)
+    [InlineData("unchanged")]
+    [InlineData("body")]
+    [InlineData("tags")]
+    public async Task AssignTags_AfterVaultRefreshChecksTheRevisionReviewedInTheDialog(string revision)
     {
         using var folder = new TemporaryNoteFolder();
-        var path = folder.WriteNote("Plan.md", "Original body\n\ntags:\n  - original\n");
+        const string baseline = "Original body\n\ntags:\n  - original\n";
+        var path = folder.WriteNote("Plan.md", baseline);
         using var viewModel = new MainViewModel();
         await viewModel.LoadMarkdownFolderAsync(folder.Path, path);
         await WaitForIndexAsync(viewModel);
@@ -22,16 +24,21 @@ public sealed class MarkdownTagSaveRefreshTests
         var context = viewModel.CreateTagAssignmentContext()!;
         Assert.Equal(["original"], context.SelectedTags);
 
-        var external = "Updated body\n\ntags:\n  - original\n" + (tagsChanged ? "  - external\n" : string.Empty);
+        var external = revision switch
+        {
+            "body" => "Updated body\n\ntags:\n  - original\n",
+            "tags" => baseline + "  - external\n",
+            _ => baseline
+        };
         File.WriteAllText(path, external);
         await viewModel.RefreshMarkdownFolderAsync();
         await WaitForIndexAsync(viewModel);
 
-        Assert.Equal(!tagsChanged, viewModel.ApplyTagsToNote(target, ["original", "local"], context.SelectedTags));
-        if (tagsChanged)
+        Assert.Equal(revision == "unchanged", viewModel.ApplyTagsToNote(target, ["original", "local"], context.SelectedTags));
+        if (revision != "unchanged")
         {
             Assert.Equal(external, File.ReadAllText(path));
-            Assert.Contains("Open Tags again", viewModel.StatusText);
+            Assert.Contains("Review the current revision and try again", viewModel.StatusText);
             Assert.False(viewModel.SelectedNote!.IsDirty);
         }
         else

@@ -6,6 +6,14 @@ internal static class VaultFileDiscovery
 {
     internal const string ConversionStagingPrefix = ".notemanager-doc2md-";
 
+    internal static EnumerationOptions CreateVaultEnumerationOptions() => new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        MatchCasing = MatchCasing.CaseInsensitive,
+        AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
+    };
+
     public static IEnumerable<string> EnumerateFiles(
         string folderPath,
         string pattern,
@@ -28,17 +36,22 @@ internal static class VaultFileDiscovery
             ShouldRecursePredicate = (ref FileSystemEntry entry) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return !IsConversionStage(entry.FileName);
+                return !IsConversionStage(entry.FileName) && !IsInfrastructure(entry.FileName);
             },
             ShouldIncludePredicate = (ref FileSystemEntry entry) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return !entry.IsDirectory && (useWin32Pattern
+                return !entry.IsDirectory && !IsInfrastructure(entry.FileName) && (useWin32Pattern
                     ? FileSystemName.MatchesWin32Expression(expression, entry.FileName, ignoreCase)
                     : FileSystemName.MatchesSimpleExpression(expression, entry.FileName, ignoreCase));
             }
         };
     }
+
+    private static bool IsInfrastructure(ReadOnlySpan<char> name)
+        => name.Equals(".git", StringComparison.OrdinalIgnoreCase)
+           || name.Equals(".note", StringComparison.OrdinalIgnoreCase)
+           || name.Equals(".notes", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsConversionStage(ReadOnlySpan<char> name)
         => name.StartsWith(ConversionStagingPrefix, StringComparison.OrdinalIgnoreCase)

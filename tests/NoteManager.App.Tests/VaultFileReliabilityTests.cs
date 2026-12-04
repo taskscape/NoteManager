@@ -85,6 +85,27 @@ public sealed class VaultFileReliabilityTests
         Assert.Equal(normal, Assert.Single(search.Hits).Path);
     }
 
+    [UnixFact]
+    [Trait("Category", "Unit")]
+    public async Task AttachmentImport_RejectsPipesBeforeCopyOrReuse()
+    {
+        using var root = new TestDirectory();
+        var vault = Directory.CreateDirectory(Path.Combine(root.Path, "Vault")).FullName;
+        var note = Path.Combine(vault, "Plan.md");
+        File.WriteAllText(note, "Note");
+
+        foreach (var sourceFolder in new[] { root.Path, vault })
+        {
+            var pipe = Path.Combine(sourceFolder, "Waiting.pdf");
+            var status = OperatingSystem.IsMacOS() ? MkfifoMac(pipe, 0x180) : MkfifoLinux(pipe, 0x180);
+            Assert.Equal(0, status);
+
+            var import = Task.Run(() => AttachmentDropImportService.Import(pipe, vault, note, pdfOnly: true));
+            await Assert.ThrowsAsync<IOException>(() => CompleteWithoutPipeWriter(import, pipe));
+            Assert.DoesNotContain(Directory.EnumerateFiles(vault), path => path.EndsWith(".tmp", StringComparison.Ordinal));
+        }
+    }
+
     private static async Task<T> CompleteWithoutPipeWriter<T>(Task<T> action, string pipe)
     {
         try

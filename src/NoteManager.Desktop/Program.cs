@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Threading;
+using NoteManager.App.Infrastructure;
 using NoteManager.App.Services;
 
 namespace NoteManager.Desktop;
@@ -9,14 +10,36 @@ internal static class Program
     private static readonly ApplicationActivityLog ActivityLog = new();
 
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
         try
         {
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            ApplicationOptions options;
+            try
+            {
+                options = ApplicationOptions.Parse(args);
+            }
+            catch (ArgumentException exception)
+            {
+                var message = $"{exception.Message}{Environment.NewLine}{ApplicationOptions.Usage}";
+                if (ReferenceEquals(Console.OpenStandardError(), Stream.Null))
+                {
+                    ConfigureAvalonia(AppBuilder.Configure(() => new App { StartupError = message }))
+                        .StartWithClassicDesktopLifetime([]);
+                }
+                else
+                {
+                    Console.Error.WriteLine(message);
+                }
+
+                return 2;
+            }
+
+            return ConfigureAvalonia(AppBuilder.Configure(() => new App { Options = options }))
+                .StartWithClassicDesktopLifetime(args);
         }
         catch (Exception exception)
         {
@@ -26,8 +49,10 @@ internal static class Program
     }
 
     public static AppBuilder BuildAvaloniaApp()
-        => AppBuilder.Configure<App>()
-            .UsePlatformDetect()
+        => ConfigureAvalonia(AppBuilder.Configure<App>());
+
+    private static AppBuilder ConfigureAvalonia(AppBuilder builder)
+        => builder.UsePlatformDetect()
             .WithInterFont()
 #if DEBUG
             .WithDeveloperTools()

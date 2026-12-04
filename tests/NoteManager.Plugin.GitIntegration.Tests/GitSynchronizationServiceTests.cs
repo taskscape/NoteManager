@@ -510,7 +510,7 @@ public sealed class GitSynchronizationServiceTests
     }
 
     [Fact]
-    public async Task SynchronizeAsync_PreservesAnIgnoredFileAtAnIntermediateRebasePath()
+    public async Task SynchronizeAsync_PreservesAnIgnoredFileAtAPathOnlyInIntermediateHistory()
     {
         using var repository = new DisposableGitRepository();
         repository.Initialize();
@@ -518,7 +518,7 @@ public sealed class GitSynchronizationServiceTests
         var workingCopy = repository.WorkingCopy;
         const string relativePath = "previous.md";
         var path = Path.Combine(workingCopy, relativePath);
-        File.WriteAllText(path, "old version that would reappear during rebase");
+        File.WriteAllText(path, "old committed version");
         RunGit(workingCopy, "add", relativePath);
         RunGit(workingCopy, "commit", "-m", "Add temporary tracked file");
         RunGit(workingCopy, "rm", relativePath);
@@ -531,10 +531,10 @@ public sealed class GitSynchronizationServiceTests
 
         var result = await service.SynchronizeAsync(context);
 
-        Assert.False(result.Succeeded);
-        Assert.Contains($"overwrite local untracked path '{relativePath}'", result.Message);
+        Assert.True(result.Succeeded, result.Message);
         Assert.Equal("new ignored local bytes", File.ReadAllText(path));
-        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Empty(RunGit(repository.BareRemote, "ls-tree", "HEAD", "--", relativePath));
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", localTip, "HEAD");
     }
 
     [Fact]
@@ -577,6 +577,244 @@ public sealed class GitSynchronizationServiceTests
         Assert.Equal("The selected folder is not a Git work tree.", result.Message);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => inspector.InspectAsync(repository.Root, new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_ReportsAnOrdinaryFolderAsQuietlyInactive()
+    {
+        using var repository = new DisposableGitRepository();
+        var (service, context) = CreateSynchronization(repository.Root);
+        var status = new List<string>();
+        var indicators = new List<string>();
+        context = context with { ReportStatus = status.Add, ReportIndicatorStatus = update => indicators.Add(update.Text) };
+
+        Assert.True((await service.SynchronizeAsync(context)).Skipped);
+        Assert.True((await service.SynchronizeAsync(context)).Skipped);
+        Assert.Empty(status);
+        Assert.Equal(["GIT idle", "GIT idle"], indicators);
+        Assert.False(Directory.Exists(Path.Combine(context.ConfigurationDirectory, "logs")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SynchronizeAsync_RefusesUnregisteredNestedRepositoriesWithoutChangingTheIndex(bool alreadyStaged)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        RunGit(workingCopy, "clone", repository.BareRemote, "nested");
+        if (alreadyStaged)
+        {
+            RunGit(workingCopy, "add", "nested");
+        }
+
+        var index = RunGit(workingCopy, "write-tree");
+        var (service, context) = CreateSynchronization(workingCopy);
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("without a submodule registration", result.Message);
+        Assert.Equal(index, RunGit(workingCopy, "write-tree"));
+        Assert.True(File.Exists(Path.Combine(workingCopy, "nested", "note.md")));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_PublishesAnExplicitlyRegisteredSubmodule()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        RunGit(workingCopy, "-c", "protocol.file.allow=always", "submodule", "add", repository.BareRemote, "nested");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Contains("160000 commit", RunGit(repository.BareRemote, "ls-tree", "HEAD", "nested"));
+        Assert.Contains("path = nested", RunGit(repository.BareRemote, "show", "HEAD:.gitmodules"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_DoesNotRevertAnIncomingUpdateToAnInitializedSubmodule()
+    {
+        using var repository = new DisposableGitRepository();
+        using var child = new DisposableGitRepository();
+        repository.Initialize();
+        child.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        RunGit(workingCopy, "-c", "protocol.file.allow=always", "submodule", "add", child.BareRemote, "nested");
+        RunGit(workingCopy, "commit", "-m", "Register child");
+        RunGit(workingCopy, "push");
+        repository.CloneForRemoteChanges();
+        RunGit(repository.RemoteWorkingCopy, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+        var localChild = Path.Combine(workingCopy, "nested");
+        var oldChildTip = RunGit(localChild, "rev-parse", "HEAD");
+        File.WriteAllText(Path.Combine(child.WorkingCopy, "note.md"), "updated child");
+        RunGit(child.WorkingCopy, "commit", "-am", "Update child");
+        RunGit(child.WorkingCopy, "push");
+        var newChildTip = RunGit(child.WorkingCopy, "rev-parse", "HEAD");
+        RunGit(repository.RemoteWorkingCopy, "-c", "protocol.file.allow=always", "submodule", "update", "--remote");
+        RunGit(repository.RemoteWorkingCopy, "commit", "-am", "Publish incoming gitlink");
+        RunGit(repository.RemoteWorkingCopy, "push");
+        var upstreamTip = RunGit(repository.BareRemote, "rev-parse", "HEAD");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var firstCycle = await service.SynchronizeAsync(context);
+        Assert.True(firstCycle.Succeeded, firstCycle.Message);
+        Assert.Equal(oldChildTip, RunGit(localChild, "rev-parse", "HEAD"));
+        var secondCycle = await service.SynchronizeAsync(context);
+
+        Assert.False(secondCycle.Succeeded);
+        Assert.Contains("submodule 'nested' differs from its indexed commit", secondCycle.Message);
+        Assert.Equal(upstreamTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.Equal(newChildTip, RunGit(workingCopy, "rev-parse", ":nested"));
+        RunGit(workingCopy, "-c", "protocol.file.allow=always", "submodule", "update");
+        Assert.True((await service.SynchronizeAsync(context)).Succeeded);
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_RefusesToPushARegisteredSubmoduleCommitMissingFromItsRemote()
+    {
+        using var repository = new DisposableGitRepository();
+        using var child = new DisposableGitRepository();
+        repository.Initialize();
+        child.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        RunGit(workingCopy, "-c", "protocol.file.allow=always", "submodule", "add", child.BareRemote, "nested");
+        RunGit(workingCopy, "commit", "-m", "Register child");
+        RunGit(workingCopy, "push");
+        var childCheckout = Path.Combine(workingCopy, "nested");
+        RunGit(childCheckout, "config", "user.name", "NoteManager Tests");
+        RunGit(childCheckout, "config", "user.email", "tests@example.invalid");
+        File.WriteAllText(Path.Combine(childCheckout, "note.md"), "unpublished child");
+        RunGit(childCheckout, "commit", "-am", "Local child revision");
+        RunGit(workingCopy, "add", "--", "nested");
+        var originalRemote = RunGit(repository.BareRemote, "rev-parse", "HEAD");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.True(result.Message.Contains("push", StringComparison.OrdinalIgnoreCase), result.Message);
+        Assert.Equal(originalRemote, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        var childTip = RunGit(childCheckout, "rev-parse", "HEAD");
+        Assert.Equal(childTip, RunGit(workingCopy, "rev-parse", "HEAD:nested"));
+        var recoveryReference = RunGit(workingCopy, "for-each-ref", "--format=%(refname)", "refs/notemanager/recovery/");
+        Assert.Equal(childTip, RunGit(workingCopy, "rev-parse", $"{recoveryReference}^2:nested"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_HoldsTheLiveCheckoutLockWhileApplyingTheFastForward()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        RunGit(workingCopy, "branch", "other");
+        var otherTip = RunGit(workingCopy, "rev-parse", "other");
+        var upstreamTip = AddUpstreamFile(repository, "incoming.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+        var runner = new GitProcessRunner("git", TimeSpan.FromSeconds(10));
+        GitCommandResult? concurrentCheckout = null;
+        context = context with { ReportStatus = status =>
+        {
+            if (status.StartsWith("Applying the Git fast-forward", StringComparison.Ordinal))
+            {
+                concurrentCheckout = runner.RunAsync(workingCopy, ["switch", "other"]).GetAwaiter().GetResult();
+            }
+        } };
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.NotNull(concurrentCheckout);
+        Assert.False(concurrentCheckout.Succeeded);
+        Assert.Contains("index.lock", concurrentCheckout.StandardError);
+        Assert.Equal(otherTip, RunGit(workingCopy, "rev-parse", "other"));
+        Assert.Equal(upstreamTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Empty(RunGit(workingCopy, "status", "--porcelain", "--untracked-files=no"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_RetainsThePreparedIndexWhenWindowsBlocksItsReplacement()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        var gitDirectory = Path.Combine(workingCopy, ".git");
+        var upstreamTip = AddUpstreamFile(repository, "incoming.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+        FileStream? heldIndex = null;
+        context = context with { ReportStatus = status =>
+        {
+            if (status.StartsWith("Applying the Git fast-forward", StringComparison.Ordinal))
+            {
+                heldIndex = File.Open(Path.Combine(gitDirectory, "index"), FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+        } };
+
+        try
+        {
+            var result = await service.SynchronizeAsync(context);
+
+            Assert.False(result.Succeeded);
+            var recoveryIndex = Assert.Single(Directory.GetFiles(gitDirectory, "notemanager-checkout-*.index"));
+            Assert.Contains(recoveryIndex, result.Message);
+            Assert.Equal(upstreamTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+            Assert.True(File.Exists(Path.Combine(workingCopy, "incoming.md")));
+        }
+        finally
+        {
+            heldIndex?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_LeavesTheLocalBranchUnchangedWhenMergeSigningFails()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        File.WriteAllText(Path.Combine(workingCopy, "local.md"), "local");
+        RunGit(workingCopy, "add", "local.md");
+        RunGit(workingCopy, "commit", "-m", "Local revision");
+        var localTip = RunGit(workingCopy, "rev-parse", "HEAD");
+        var upstreamTip = AddUpstreamFile(repository, "incoming.md");
+        RunGit(workingCopy, "config", "commit.gpgsign", "true");
+        RunGit(workingCopy, "config", "gpg.format", "openpgp");
+        RunGit(workingCopy, "config", "gpg.program", Path.Combine(repository.Root, "missing-signer"));
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("Git commit-tree failed", result.Message);
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(upstreamTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        Assert.False(File.Exists(Path.Combine(workingCopy, "incoming.md")));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_ReportsTheActualPathWhenItsLockDirectoryIsAFile()
+    {
+        using var repository = new DisposableGitRepository();
+        var (service, context) = CreateSynchronization(repository.Root);
+        Directory.CreateDirectory(Path.GetDirectoryName(context.ConfigurationDirectory)!);
+        File.WriteAllText(context.ConfigurationDirectory, "not a directory");
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.False(result.Skipped);
+        Assert.Contains(Path.Combine(context.ConfigurationDirectory, "synchronization.lock"), result.Message);
     }
 
     [Fact]
@@ -676,8 +914,12 @@ public sealed class GitSynchronizationServiceTests
         Assert.True(File.Exists(Path.Combine(repository.WorkingCopy, "remote-added.md")));
     }
 
-    [Fact]
-    public async Task SynchronizeAsync_RefreshesWorkingTreeBeforeReportingARebaseConflict()
+    [Theory]
+    [InlineData(10, 20, "remote changes")]
+    [InlineData(20, 10, "local changes")]
+    [InlineData(20, 20, "local changes")]
+    public async Task SynchronizeAsync_PrefersTheNewestConflictingCommitAndPreservesBothHistories(
+        int localSecond, int upstreamSecond, string expectedContents)
     {
         if (!GitIsAvailable())
         {
@@ -689,13 +931,19 @@ public sealed class GitSynchronizationServiceTests
         repository.CloneForRemoteChanges();
         var localNote = Path.Combine(repository.WorkingCopy, "note.md");
         File.WriteAllText(localNote, "local changes");
-        RunGit(repository.WorkingCopy, "commit", "-am", "Local change");
+        RunGit(repository.WorkingCopy, "add", "note.md");
+        var localNoteCommit = CommitAt(repository.WorkingCopy, "Local change", localSecond);
 
         File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "note.md"), "remote changes");
         File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "new.md"), "new note");
         RunGit(repository.RemoteWorkingCopy, "add", "note.md", "new.md");
-        RunGit(repository.RemoteWorkingCopy, "commit", "-m", "Conflicting remote change");
+        var upstreamNoteCommit = CommitAt(repository.RemoteWorkingCopy, "Conflicting remote change", upstreamSecond);
         RunGit(repository.RemoteWorkingCopy, "push");
+
+        // A later unrelated commit must not reset the clock for note.md.
+        File.WriteAllText(Path.Combine(repository.WorkingCopy, "unrelated.md"), "local addition");
+        RunGit(repository.WorkingCopy, "add", "unrelated.md");
+        var localTip = CommitAt(repository.WorkingCopy, "Later unrelated local change", 40);
 
         var configuration = Path.Combine(repository.WorkingCopy, ".note", "plugins", "git-integration");
         var service = new GitSynchronizationService(
@@ -708,17 +956,267 @@ public sealed class GitSynchronizationServiceTests
             RefreshDocumentsAsync: _ =>
             {
                 Assert.True(File.Exists(Path.Combine(repository.WorkingCopy, "new.md")));
-                Assert.Contains("<<<<<<<", File.ReadAllText(localNote));
+                Assert.Equal(expectedContents, File.ReadAllText(localNote));
                 seenChanges++;
                 return Task.CompletedTask;
             });
 
         var result = await service.SynchronizeAsync(context);
 
-        Assert.False(result.Succeeded);
+        Assert.True(result.Succeeded, result.Message);
         Assert.Equal(1, seenChanges);
-        Assert.StartsWith("Git pull failed", result.Message);
         Assert.Equal(result.Message, statuses[^1]);
+        Assert.Empty(RunGit(repository.WorkingCopy, "status", "--porcelain", "--untracked-files=no"));
+        Assert.Equal(expectedContents, RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", localTip, "HEAD");
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", upstreamNoteCommit, "HEAD");
+        Assert.Equal("local changes", RunGit(repository.BareRemote, "show", $"{localNoteCommit}:note.md"));
+        Assert.Equal("remote changes", RunGit(repository.BareRemote, "show", $"{upstreamNoteCommit}:note.md"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_PreservesAFileAddedOnlyByALocalMerge()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        var branch = RunGit(workingCopy, "symbolic-ref", "--short", "HEAD");
+        RunGit(workingCopy, "checkout", "-b", "local-side");
+        File.WriteAllText(Path.Combine(workingCopy, "side.md"), "side branch note");
+        RunGit(workingCopy, "add", "side.md");
+        CommitAt(workingCopy, "Local side branch", 10);
+        RunGit(workingCopy, "checkout", branch);
+        RunGit(workingCopy, "merge", "--no-ff", "--no-commit", "local-side");
+        File.WriteAllText(Path.Combine(workingCopy, "merge-note.md"), "written during the merge");
+        RunGit(workingCopy, "add", "merge-note.md");
+        var localMerge = CommitAt(workingCopy, "Local merge with a new note", 20);
+        var upstreamTip = AddUpstreamFile(repository, "remote-note.md");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal("written during the merge", RunGit(repository.BareRemote, "show", "HEAD:merge-note.md"));
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", localMerge, "HEAD");
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", upstreamTip, "HEAD");
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_CombinesChangesThatGitCanMergeCleanly()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        const string middle = "\nseparate paragraph\nwith unchanged text\nand several lines\n";
+        File.WriteAllText(Path.Combine(workingCopy, "note.md"), "first" + middle + "last");
+        RunGit(workingCopy, "add", "note.md");
+        CommitAt(workingCopy, "Base with separate paragraphs", 5);
+        RunGit(workingCopy, "push");
+        repository.CloneForRemoteChanges();
+
+        File.WriteAllText(Path.Combine(workingCopy, "note.md"), "edited first" + middle + "last");
+        RunGit(workingCopy, "add", "note.md");
+        CommitAt(workingCopy, "Edit first paragraph", 10);
+        var upstream = repository.RemoteWorkingCopy;
+        File.WriteAllText(Path.Combine(upstream, "note.md"), "first" + middle + "edited last");
+        RunGit(upstream, "add", "note.md");
+        CommitAt(upstream, "Edit last paragraph", 20);
+        RunGit(upstream, "push");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal("edited first" + middle + "edited last", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_KeepsAnIndexOnlyDraftReachableForRecovery()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var workingCopy = repository.WorkingCopy;
+        var path = Path.Combine(workingCopy, "note.md");
+        File.WriteAllText(path, "index-only draft");
+        RunGit(workingCopy, "add", "note.md");
+        var stagedBlob = RunGit(workingCopy, "rev-parse", ":note.md");
+        File.WriteAllText(path, "initial note");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal("initial note", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        var backups = RunGit(workingCopy, "for-each-ref", "--format=%(refname)", "refs/notemanager/recovery");
+        var recoveryRef = Assert.Single(backups.Split('\n', StringSplitOptions.RemoveEmptyEntries)).TrimEnd('\r');
+        RunGit(workingCopy, "gc", "--prune=now");
+        Assert.Equal("index-only draft", RunGit(workingCopy, "show", $"{recoveryRef}^2:note.md"));
+        AssertBlobIsReachable(workingCopy, stagedBlob, "index-only draft");
+        Assert.DoesNotContain(stagedBlob, RunGit(repository.BareRemote, "rev-list", "--all", "--objects"));
+    }
+
+    [Theory]
+    [InlineData(10, "remote changes")]
+    [InlineData(30, "uncommitted local changes")]
+    public async Task SynchronizeAsync_UsesLocalFileTimeAndRetainsUncommittedConflictVersions(
+        int localSecond, string expectedContents)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        var localNote = Path.Combine(workingCopy, "note.md");
+        File.WriteAllText(localNote, "previously staged local changes");
+        RunGit(workingCopy, "add", "note.md");
+        var stagedBlob = RunGit(workingCopy, "rev-parse", ":note.md");
+        File.WriteAllText(localNote, "uncommitted local changes");
+        File.SetLastWriteTimeUtc(localNote, ConflictTime(localSecond).UtcDateTime);
+        var localBlob = RunGit(workingCopy, "hash-object", "--", "note.md");
+        File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "note.md"), "remote changes");
+        RunGit(repository.RemoteWorkingCopy, "add", "note.md");
+        var upstreamCommit = CommitAt(repository.RemoteWorkingCopy, "Conflicting remote change", 20);
+        RunGit(repository.RemoteWorkingCopy, "push");
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(expectedContents, File.ReadAllText(localNote));
+        Assert.Equal(expectedContents, RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        RunGit(repository.BareRemote, "merge-base", "--is-ancestor", upstreamCommit, "HEAD");
+        AssertBlobIsReachable(workingCopy, localBlob, "uncommitted local changes");
+        AssertBlobIsReachable(workingCopy, stagedBlob, "previously staged local changes");
+        Assert.DoesNotContain(stagedBlob, RunGit(repository.BareRemote, "rev-list", "--all", "--objects"));
+    }
+
+    [Theory]
+    [InlineData(10, "upstream addition")]
+    [InlineData(30, "local addition")]
+    public async Task SynchronizeAsync_ResolvesEligibleUntrackedFileAddedByBothSides(int localSecond, string winner)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        const string relativePath = "new [layout] żółć.md";
+        var localPath = Path.Combine(repository.WorkingCopy, relativePath);
+        File.WriteAllText(localPath, "local addition");
+        File.SetLastWriteTimeUtc(localPath, ConflictTime(localSecond).UtcDateTime);
+        File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, relativePath), "upstream addition");
+        RunGit(repository.RemoteWorkingCopy, "add", "--", relativePath);
+        CommitAt(repository.RemoteWorkingCopy, "Add a new note upstream", 20);
+        RunGit(repository.RemoteWorkingCopy, "push");
+        var (service, context) = CreateSynchronization(repository.WorkingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(winner, File.ReadAllText(localPath));
+        Assert.Equal(winner, RunGit(repository.BareRemote, "show", $"HEAD:{relativePath}"));
+        Assert.Equal("local addition", RunGit(repository.BareRemote, "show", $"HEAD^1:{relativePath}"));
+        Assert.Equal("upstream addition", RunGit(repository.BareRemote, "show", $"HEAD^2:{relativePath}"));
+    }
+
+    [Theory]
+    [InlineData(true, 10, false)]
+    [InlineData(true, 30, true)]
+    [InlineData(false, 10, true)]
+    [InlineData(false, 30, false)]
+    public async Task SynchronizeAsync_UsesTheNewestCommittedRevisionForModifyDeleteConflicts(
+        bool localDeletes, int localSecond, bool expectDeletion)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var localCopy = repository.WorkingCopy;
+        var upstreamCopy = repository.RemoteWorkingCopy;
+        var deletionCopy = localDeletes ? localCopy : upstreamCopy;
+        var modificationCopy = localDeletes ? upstreamCopy : localCopy;
+        RunGit(deletionCopy, "rm", "note.md");
+        var deletionCommit = CommitAt(deletionCopy, "Remove note", localDeletes ? localSecond : 20);
+        File.WriteAllText(Path.Combine(modificationCopy, "note.md"), "edited note");
+        RunGit(modificationCopy, "add", "note.md");
+        var modificationCommit = CommitAt(modificationCopy, "Edit note", localDeletes ? 20 : localSecond);
+        RunGit(upstreamCopy, "push");
+        var (service, context) = CreateSynchronization(localCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(!expectDeletion, File.Exists(Path.Combine(localCopy, "note.md")));
+        var remote = repository.BareRemote;
+        if (expectDeletion)
+        {
+            Assert.Empty(RunGit(remote, "ls-tree", "HEAD", "--", "note.md"));
+        }
+        else
+        {
+            Assert.Equal("edited note", RunGit(remote, "show", "HEAD:note.md"));
+        }
+
+        RunGit(remote, "merge-base", "--is-ancestor", deletionCommit, "HEAD");
+        RunGit(remote, "merge-base", "--is-ancestor", modificationCommit, "HEAD");
+        Assert.Equal("edited note", RunGit(remote, "show", $"{modificationCommit}:note.md"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_LeavesAPreexistingUnmergedIndexForManualResolution()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var workingCopy = repository.WorkingCopy;
+        var localNote = Path.Combine(workingCopy, "note.md");
+        var baseCommit = RunGit(workingCopy, "rev-parse", "HEAD");
+        File.WriteAllText(localNote, "local changes");
+        RunGit(workingCopy, "add", "note.md");
+        var localTip = CommitAt(workingCopy, "Local change", 10);
+        File.WriteAllText(Path.Combine(repository.RemoteWorkingCopy, "note.md"), "remote changes");
+        RunGit(repository.RemoteWorkingCopy, "add", "note.md");
+        var upstreamTip = CommitAt(repository.RemoteWorkingCopy, "Remote change", 20);
+        RunGit(repository.RemoteWorkingCopy, "push");
+        RunGit(workingCopy, "fetch", "origin");
+        RunGit(workingCopy, "read-tree", "-m", baseCommit, localTip, upstreamTip);
+        var unmerged = RunGit(workingCopy, "ls-files", "--unmerged");
+        Assert.NotEmpty(unmerged);
+        var (service, context) = CreateSynchronization(workingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(unmerged, RunGit(workingCopy, "ls-files", "--unmerged"));
+        Assert.Equal("local changes", File.ReadAllText(localNote));
+        Assert.Equal(localTip, RunGit(workingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(upstreamTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_LeavesAnAmbiguousRenameConflictOutOfTheLiveIndex()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        const string localName = "local.md";
+        const string upstreamName = "upstream.md";
+        RunGit(repository.WorkingCopy, "mv", "note.md", localName);
+        var localTip = CommitAt(repository.WorkingCopy, "Rename note locally", 10);
+        RunGit(repository.RemoteWorkingCopy, "mv", "note.md", upstreamName);
+        var upstreamTip = CommitAt(repository.RemoteWorkingCopy, "Rename note upstream", 20);
+        RunGit(repository.RemoteWorkingCopy, "push");
+        var (service, context) = CreateSynchronization(repository.WorkingCopy);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("needs manual resolution", result.Message);
+        Assert.Equal(localTip, RunGit(repository.WorkingCopy, "rev-parse", "HEAD"));
+        Assert.Equal(upstreamTip, RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+        var recoveryPrefix = $"refs/notemanager/conflicts/{localTip}-{upstreamTip}";
+        Assert.Equal(localTip, RunGit(repository.WorkingCopy, "rev-parse", $"{recoveryPrefix}/local"));
+        Assert.Equal(upstreamTip, RunGit(repository.WorkingCopy, "rev-parse", $"{recoveryPrefix}/upstream"));
+        Assert.Empty(RunGit(repository.WorkingCopy, "ls-files", "--unmerged"));
+        Assert.Equal("initial note", File.ReadAllText(Path.Combine(repository.WorkingCopy, localName)));
+        Assert.False(File.Exists(Path.Combine(repository.WorkingCopy, upstreamName)));
     }
 
     [Fact]
@@ -783,7 +1281,27 @@ public sealed class GitSynchronizationServiceTests
         return RunGit(repository.RemoteWorkingCopy, "rev-parse", "HEAD");
     }
 
+    private static DateTimeOffset ConflictTime(int second)
+        => new(2026, 1, 1, 12, 0, second, TimeSpan.Zero);
+
+    private static string CommitAt(string workingDirectory, string message, int second)
+    {
+        var timestamp = ConflictTime(second).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        RunGit(workingDirectory, timestamp, ["commit", "-m", message]);
+        return RunGit(workingDirectory, "rev-parse", "HEAD");
+    }
+
+    private static void AssertBlobIsReachable(string workingDirectory, string blob, string contents)
+    {
+        var reachableObjects = RunGit(workingDirectory, "rev-list", "--all", "--objects").Split('\n');
+        Assert.Contains(reachableObjects, line => line.StartsWith(blob + " ", StringComparison.Ordinal));
+        Assert.Equal(contents, RunGit(workingDirectory, "cat-file", "blob", blob));
+    }
+
     private static string RunGit(string workingDirectory, params string[] arguments)
+        => RunGit(workingDirectory, null, arguments);
+
+    private static string RunGit(string workingDirectory, string? commitTimestamp, string[] arguments)
     {
         var startInfo = new ProcessStartInfo("git")
         {
@@ -793,6 +1311,12 @@ public sealed class GitSynchronizationServiceTests
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        if (commitTimestamp is not null)
+        {
+            startInfo.Environment["GIT_AUTHOR_DATE"] = commitTimestamp;
+            startInfo.Environment["GIT_COMMITTER_DATE"] = commitTimestamp;
+        }
+
         foreach (var argument in arguments)
         {
             startInfo.ArgumentList.Add(argument);

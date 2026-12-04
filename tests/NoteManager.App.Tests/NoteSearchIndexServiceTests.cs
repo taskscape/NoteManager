@@ -8,6 +8,51 @@ namespace NoteManager.App.Tests;
 public sealed class NoteSearchIndexServiceTests
 {
     [Fact]
+    public void Search_ExclusiveDatabaseLockIsTemporaryAndDoesNotRequireRebuilding()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Needle.md", "search needle", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        using (var connection = OpenTestIndex(NoteSearchIndexService.GetDatabasePath(folder.Path)))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;";
+            command.ExecuteNonQuery();
+            var busy = NoteSearchIndexService.Search(folder.Path, "needle", 100, CancellationToken.None);
+            Assert.False(busy.IsAvailable);
+            Assert.True(busy.IsTemporarilyUnavailable);
+        }
+
+        Assert.Equal(["Needle.md"], SearchPaths(folder.Path, "needle"));
+    }
+
+    [Fact]
+    public void Search_NormalizesNulSeparatorsWithoutChangingSourceBytes()
+    {
+        using var folder = new SearchTestFolder();
+        const string source = "before\0search needle";
+        folder.WriteNote("Needle.md", source, modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+
+        Assert.Equal(["Needle.md"], SearchPaths(folder.Path, "needle"));
+        Assert.Equal(["Needle.md"], SearchPaths(folder.Path, "\"search needle\""));
+        Assert.Equal(source, File.ReadAllText(Path.Combine(folder.Path, "Needle.md")));
+    }
+
+    [Fact]
+    public void Search_NestedNegationDoesNotAlsoExcludeThePositiveTerm()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Invoice.md", "invoice", modifiedDaysAgo: 0);
+        folder.WriteNote("Receipt.md", "receipt", modifiedDaysAgo: 1);
+        folder.UpdateIndex();
+
+        Assert.Equal(["Invoice.md"], SearchPaths(folder.Path, "NOT NOT invoice"));
+        Assert.Equal(["Invoice.md"], SearchPaths(folder.Path, "NOT (receipt OR NOT invoice)"));
+        Assert.Equal(["Receipt.md"], SearchPaths(folder.Path, "(invoice OR receipt) NOT invoice"));
+    }
+
+    [Fact]
     public void UpdateIndex_WhenCancelledAfterCommittedBatch_ReturnsNormally()
     {
         var testRoot = Path.Combine(
@@ -157,6 +202,66 @@ public sealed class NoteSearchIndexServiceTests
         var stale = NoteSearchIndexService.Search(folder.Path, "oldneedle", 10, default);
         Assert.True(stale.IsAvailable, stale.Error);
         Assert.Empty(stale.Hits);
+    }
+
+    [Theory]
+    [InlineData("note_search", "needle")]
+    [InlineData("note_literal_search", "\"version 1.2\"")]
+    public void UpdateIndex_RebuildsWhenAnFtsTableIsMissing(string table, string query)
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Indexed.md", "needle version 1.2", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        using (var connection = OpenTestIndex(NoteSearchIndexService.GetDatabasePath(folder.Path)))
+        using (var damage = connection.CreateCommand())
+        {
+            damage.CommandText = $"DROP TABLE {table};";
+            damage.ExecuteNonQuery();
+        }
+
+        folder.UpdateIndex();
+
+        Assert.Equal(["Indexed.md"], SearchPaths(folder.Path, query));
+    }
+
+    [Fact]
+    public void UpdateIndex_RemovesAnInvalidRevisionAndRebuildsTheReadableNotes()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Malformed.md", "oldneedle", modifiedDaysAgo: 0);
+        folder.WriteNote("Valid.md", "goodneedle", modifiedDaysAgo: 0);
+        folder.UpdateIndex();
+        var path = Path.Combine(folder.Path, "Malformed.md");
+        File.WriteAllBytes(path, [0xC3, 0x28]);
+
+        Assert.Equal(1, NoteSearchIndexService.UpdateIndex(folder.Path, null, default).FailedFiles);
+        Assert.Empty(SearchPaths(folder.Path, "oldneedle"));
+        Assert.Equal(1, NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true).FailedFiles);
+        Assert.Equal(["Valid.md"], SearchPaths(folder.Path, "goodneedle"));
+
+        File.WriteAllText(path, "repairedneedle");
+        folder.UpdateIndex();
+        Assert.Equal(["Malformed.md"], SearchPaths(folder.Path, "repairedneedle"));
+    }
+
+    [Fact]
+    public void VaultAndIndexIncludeHiddenNotesButExcludeInfrastructure()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Hidden.md", "hiddenneedle", modifiedDaysAgo: 0);
+        folder.WriteNote(".notes/cache.md", "hiddenneedle", modifiedDaysAgo: 0);
+        folder.WriteNote(".note/plugin.md", "hiddenneedle", modifiedDaysAgo: 0);
+        folder.WriteNote(".git/internal.md", "hiddenneedle", modifiedDaysAgo: 0);
+        if (OperatingSystem.IsWindows())
+        {
+            var path = Path.Combine(folder.Path, "Hidden.md");
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden);
+        }
+
+        folder.UpdateIndex();
+
+        Assert.Equal(["Hidden.md"], SearchPaths(folder.Path, "hiddenneedle"));
+        Assert.Equal("Hidden.md", Assert.Single(MarkdownFolderService.LoadFolder(folder.Path).Notes).FileName);
     }
 
     [Fact]
@@ -630,7 +735,7 @@ public sealed class NoteSearchIndexServiceTests
         schemaCommand.CommandText =
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
 
-        Assert.Equal(6L, (long)(versionCommand.ExecuteScalar() ?? -1L));
+        Assert.Equal(7L, (long)(versionCommand.ExecuteScalar() ?? -1L));
         Assert.Contains(
             "COLLATE BINARY",
             (string)(schemaCommand.ExecuteScalar() ?? string.Empty),

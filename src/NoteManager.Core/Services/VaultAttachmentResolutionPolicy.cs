@@ -30,10 +30,23 @@ public static class VaultAttachmentResolutionPolicy
         IEnumerable<string> vaultFilePaths,
         StringComparer? pathComparer = null)
     {
+        ArgumentNullException.ThrowIfNull(vaultFilePaths);
+        return Resolve(literalTarget, markdownFilePath, vaultRoot,
+            name => vaultFilePaths.Where(path =>
+                string.Equals(Path.GetFileName(path), name, StringComparison.OrdinalIgnoreCase)),
+            pathComparer);
+    }
+
+    internal static VaultAttachmentResolution Resolve(
+        string literalTarget,
+        string markdownFilePath,
+        string vaultRoot,
+        Func<string, IEnumerable<string>> findByName,
+        StringComparer? pathComparer = null)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(literalTarget);
         ArgumentException.ThrowIfNullOrWhiteSpace(markdownFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
-        ArgumentNullException.ThrowIfNull(vaultFilePaths);
 
         var rootPath = Path.GetFullPath(vaultRoot);
         // Candidate paths represent files, unlike Markdown text, so resolve them with the vault volume's identity rules.
@@ -82,10 +95,9 @@ public static class VaultAttachmentResolutionPolicy
         }
 
         var requestedName = Path.GetFileName(windowsTarget);
-        var matches = vaultFilePaths
+        var matches = findByName(requestedName)
             .Select(Path.GetFullPath)
             .Where(path => IsPathInsideRoot(path, rootPath))
-            .Where(path => Path.GetFileName(path).Equals(requestedName, StringComparison.OrdinalIgnoreCase))
             .Distinct(StringComparer.Ordinal)
             .GroupBy(path => Path.GetDirectoryName(path)!, StringComparer.Ordinal)
             .Select(folder => MatchFileInFolder(folder, requestedName))

@@ -40,11 +40,17 @@
     <ItemGroup>
       <BundledPluginFile Include="..\NoteManager.Plugin.GitIntegration\bin\$(Configuration)\net10.0\NoteManager.Plugin.GitIntegration.dll" />
       <BundledPluginFile Include="..\NoteManager.Plugin.GitIntegration\bin\$(Configuration)\net10.0\NoteManager.Plugin.GitIntegration.pdb" Condition="Exists('..\NoteManager.Plugin.GitIntegration\bin\$(Configuration)\net10.0\NoteManager.Plugin.GitIntegration.pdb')" />
-      <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.dll" />
-      <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb" Condition="Exists('..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb')" />
     </ItemGroup>
     <MakeDir Directories="$(PublishDir)Plugins\GitIntegration" />
     <Copy SourceFiles="@(BundledPluginFile)" DestinationFolder="$(PublishDir)Plugins\GitIntegration" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="PublishDocumentConversionPlugin" AfterTargets="PublishBundledPlugins"
+          Condition="$(RuntimeIdentifier.StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+    <ItemGroup>
+      <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.dll" />
+      <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb" Condition="Exists('..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb')" />
+    </ItemGroup>
     <RemoveDir Directories="$(PublishDir)Plugins\DocumentConversion\Assets" Condition="Exists('$(PublishDir)Plugins\DocumentConversion\Assets')" />
     <MakeDir Directories="$(PublishDir)Plugins\DocumentConversion" />
     <Copy SourceFiles="@(BundledDocumentConversionPluginFile)" DestinationFolder="$(PublishDir)Plugins\DocumentConversion" SkipUnchangedFiles="true" />

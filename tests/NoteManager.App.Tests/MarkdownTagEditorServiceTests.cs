@@ -113,6 +113,26 @@ public sealed class MarkdownTagEditorServiceTests
     }
 
     [Fact]
+    public void RewriteTagBlocks_PreservesLiteralExamplesAndBodyComments()
+    {
+        const string examples = "<!--\ntags:\n  - example\nHidden prose.\n-->\n\nAn inline `example\ntags:\n- pretend\nend` here.\n\n";
+        const string body = "tags: # header comment\n  - actual # item comment\n\nUnrelated text.";
+
+        Assert.Equal(["actual"], MarkdownMetadataParser.ParseTags(examples + body));
+        Assert.Equal(examples + "tags:\n  - new-tag\n# header comment\n  # item comment\n\nUnrelated text.",
+            MarkdownTagEditorService.RewriteTagBlocks(examples + body, ["new-tag"]));
+    }
+
+    [Fact]
+    public void RewriteTagBlocks_RetainsExistingLegacyTagsWhileRejectingInvalidAdditions()
+    {
+        const string markdown = "---\ntags:\n  - work/client\n  - c++\n---\n\nText.";
+        var updated = MarkdownTagEditorService.RewriteTagBlocks(markdown, ["work/client", "c++", "new-tag", "not/allowed"]);
+
+        Assert.Equal(["work/client", "c++", "new-tag"], MarkdownMetadataParser.ParseTags(updated));
+    }
+
+    [Fact]
     public void RewriteTagBlocks_PreservesYamlScalarsNestedMappingsAndComments()
     {
         const string prefix =

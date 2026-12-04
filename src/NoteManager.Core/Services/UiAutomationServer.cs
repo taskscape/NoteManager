@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Pipes;
 using System.Text;
 
@@ -6,6 +7,7 @@ namespace NoteManager.App.Services;
 public sealed class UiAutomationServer : IDisposable
 {
     private const string FolderCommandPrefix = "folder|";
+    private const string FolderBeforeCommandPrefix = "folder-before|";
     private const string ImportPdfCommandPrefix = "import-pdf|";
     private const string OpenShareCommand = "open-share";
     private const string ShowPluginsCommand = "show-plugins";
@@ -95,8 +97,7 @@ public sealed class UiAutomationServer : IDisposable
         }
         catch (Exception exception)
         {
-            response =
-                $"ERROR|{exception.GetType().Name}|{exception.Message}";
+            response = $"ERROR|{exception.GetType().Name}|{exception.Message.ReplaceLineEndings(" ")}";
         }
 
         var responseBytes = Encoding.UTF8.GetBytes(response + "\n");
@@ -114,7 +115,7 @@ public sealed class UiAutomationServer : IDisposable
         {
             if (_importPdf is null)
             {
-                return;
+                throw new NotSupportedException("PDF import is unavailable for this automation server.");
             }
 
             var pdfPath = command[ImportPdfCommandPrefix.Length..];
@@ -124,17 +125,51 @@ public sealed class UiAutomationServer : IDisposable
 
         if (command.Equals(OpenShareCommand, StringComparison.Ordinal))
         {
-            if (_openShare is not null)
-            {
-                await _openShare(cancellationToken);
-            }
-
+            var openShare = _openShare
+                ?? throw new NotSupportedException("Share is unavailable for this automation server.");
+            await openShare(cancellationToken);
             return;
         }
 
-        if (command.Equals(ShowPluginsCommand, StringComparison.Ordinal) && _showPlugins is not null)
+        if (command.Equals(ShowPluginsCommand, StringComparison.Ordinal))
         {
-            await _showPlugins(cancellationToken);
+            var showPlugins = _showPlugins
+                ?? throw new NotSupportedException("The Plugins dialog is unavailable for this automation server.");
+            await showPlugins(cancellationToken);
+            return;
+        }
+
+        if (command.StartsWith(FolderBeforeCommandPrefix, StringComparison.Ordinal))
+        {
+            var arguments = command[FolderBeforeCommandPrefix.Length..].Split('|', 2);
+            if (arguments.Length != 2
+                || !long.TryParse(arguments[0], NumberStyles.None, CultureInfo.InvariantCulture, out var deadline))
+            {
+                throw new ArgumentException("The folder command requires a Unix millisecond deadline and a folder path.");
+            }
+
+            var remaining = deadline - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (remaining <= 0)
+            {
+                throw new TimeoutException("The folder change expired before it could start.");
+            }
+
+            // The helper and listener run on the same machine. Refuse an unbounded client deadline.
+            if (remaining > 30_000)
+            {
+                throw new ArgumentException("The folder change deadline is more than 30 seconds away.");
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(remaining));
+            try
+            {
+                await _changeFolder(Path.GetFullPath(arguments[1]), timeout.Token);
+            }
+            catch (OperationCanceledException exception) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("The folder change expired before it could finish.", exception);
+            }
             return;
         }
 

@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using Markdig.Extensions.Yaml;
+using Markdig.Syntax;
 
 namespace NoteManager.App.Services;
 
@@ -32,8 +34,6 @@ internal sealed record ImportedAttachment(
 
 public static class AttachmentDropImportService
 {
-    private const int MaximumCollisionSuffix = 10_000;
-
     public static IReadOnlyList<string> SupportedExtensions { get; } =
         Array.AsReadOnly<string>([".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"]);
 
@@ -76,7 +76,17 @@ public static class AttachmentDropImportService
         string vaultRoot,
         string? markdownFilePath,
         bool pdfOnly)
+        => ImportAsync(sourcePath, vaultRoot, markdownFilePath, pdfOnly, CancellationToken.None)
+            .GetAwaiter().GetResult();
+
+    internal static async Task<ImportedAttachment> ImportAsync(
+        string sourcePath,
+        string vaultRoot,
+        string? markdownFilePath,
+        bool pdfOnly,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
 
@@ -105,12 +115,20 @@ public static class AttachmentDropImportService
         }
 
         var embedBaseFolder = ResolveEmbedBaseFolder(markdownFilePath, fullVaultRoot);
-        var isInsideVault = VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, fullSourcePath);
+        var canonicalSourcePath = Path.GetFullPath(Path.GetRelativePath(fullVaultRoot, fullSourcePath), fullVaultRoot);
+        var isInsideVault = VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, canonicalSourcePath)
+                            && FileSystemPathIdentity.AreSameFilePath(fullSourcePath, canonicalSourcePath);
+        if (isInsideVault)
+        {
+            using var source = VaultRegularFile.OpenRead(canonicalSourcePath);
+        }
+
         var (destinationPath, revision) = isInsideVault
-            ? (fullSourcePath, null)
-            : CopyToVaultRootWithUniqueName(fullSourcePath, fullVaultRoot);
+            ? (canonicalSourcePath, null)
+            : await CopyToVaultRootWithUniqueNameAsync(fullSourcePath, fullVaultRoot, cancellationToken)
+                .ConfigureAwait(false);
         var relativePath = Path.GetRelativePath(embedBaseFolder, destinationPath);
-        var isNoteRelative = markdownFilePath is not null;
+        var isNoteRelative = !string.IsNullOrWhiteSpace(markdownFilePath);
         if (isNoteRelative
             && !FileSystemPathIdentity.AreSameFilePath(
                 Path.GetFullPath(Path.Combine(embedBaseFolder, relativePath)), destinationPath))
@@ -121,9 +139,7 @@ public static class AttachmentDropImportService
         }
 
         relativePath = relativePath.Replace(Path.DirectorySeparatorChar, '/');
-        if (isNoteRelative
-            && relativePath.Contains('/')
-            && !relativePath.StartsWith("../", StringComparison.Ordinal))
+        if (isNoteRelative && !relativePath.StartsWith("../", StringComparison.Ordinal))
         {
             relativePath = "./" + relativePath;
         }
@@ -155,63 +171,126 @@ public static class AttachmentDropImportService
             return markdown;
         }
 
-        var index = Math.Clamp(insertionIndex ?? markdown.Length, 0, markdown.Length);
+        var index = FindEmbedBoundary(markdown, Math.Clamp(insertionIndex ?? markdown.Length, 0, markdown.Length));
         var prefix = markdown[..index];
         var suffix = markdown[index..];
 
-        if (prefix.Length > 0 && !prefix.EndsWith('\n'))
+        if (prefix.Length > 0)
         {
-            embedBlock = $"{newLine}{newLine}{embedBlock}";
+            var before = prefix.EndsWith(newLine + newLine, StringComparison.Ordinal) ? ""
+                : prefix[^1] is '\r' or '\n' ? newLine : newLine + newLine;
+            embedBlock = before + embedBlock;
         }
 
-        if (suffix.Length > 0
-            && suffix[0] != '\r'
-            && suffix[0] != '\n')
+        if (suffix.Length > 0)
         {
-            embedBlock = $"{embedBlock}{newLine}{newLine}";
+            var after = suffix.StartsWith(newLine + newLine, StringComparison.Ordinal) ? ""
+                : suffix[0] is '\r' or '\n' ? newLine : newLine + newLine;
+            embedBlock += after;
         }
 
         return string.Concat(prefix, embedBlock, suffix);
     }
 
-    private static (string Path, AttachmentCopyRevision Revision) CopyToVaultRootWithUniqueName(
-        string sourcePath,
-        string vaultRoot)
+    private static int FindEmbedBoundary(string markdown, int caret)
     {
-        var baseName = Path.GetFileNameWithoutExtension(sourcePath);
-        var extension = Path.GetExtension(sourcePath);
+        var tagBlocks = MarkdownTagBlocks.Find(markdown);
+        foreach (var tagBlock in tagBlocks)
+        {
+            if (caret >= tagBlock.Start && caret < tagBlock.End)
+            {
+                caret = tagBlock.End;
+                break;
+            }
+        }
 
+        var document = MarkdownSourceRanges.Parse(markdown);
+        if (MarkdownSourceRanges.FindTrailingUnfinishedLiteralStart(markdown, document) is { } literalStart
+            && caret >= literalStart)
+        {
+            return literalStart;
+        }
+
+        foreach (var block in document)
+        {
+            var start = block.Span.Start;
+            var end = Math.Min(block.Span.End + 1, markdown.Length);
+            if (start < 0 || start >= end)
+            {
+                continue;
+            }
+
+            if (block is YamlFrontMatterBlock && caret <= end)
+            {
+                return EndOfLine(markdown, end);
+            }
+
+            if (caret > start && caret <= end)
+            {
+                return EndOfLine(markdown, end);
+            }
+        }
+
+        return caret == markdown.Length ? caret : StartOfLine(markdown, caret);
+    }
+
+    private static int StartOfLine(string markdown, int offset)
+    {
+        // A caret between CR and LF belongs to the line before the pair.
+        if (offset > 0 && offset < markdown.Length && markdown[offset - 1] == '\r' && markdown[offset] == '\n')
+        {
+            offset--;
+        }
+
+        return markdown.AsSpan(0, offset).LastIndexOfAny('\r', '\n') + 1;
+    }
+
+    private static int EndOfLine(string markdown, int offset)
+    {
+        if (offset == markdown.Length || StartOfLine(markdown, offset) == offset)
+        {
+            return offset;
+        }
+
+        MarkdownCodeRanges.ReadLine(markdown, ref offset);
+        return offset;
+    }
+
+    private static async Task<(string Path, AttachmentCopyRevision Revision)> CopyToVaultRootWithUniqueNameAsync(
+        string sourcePath,
+        string vaultRoot,
+        CancellationToken cancellationToken)
+    {
         var stagedPath = Path.Combine(vaultRoot, $".notemanager-pdf-{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var source = File.OpenRead(sourcePath))
-            using (var destination = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            var regularSourcePath = File.ResolveLinkTarget(sourcePath, returnFinalTarget: true)?.FullName ?? sourcePath;
+            using (var source = VaultRegularFile.OpenRead(regularSourcePath, asynchronous: true))
+            using (var destination = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                bufferSize: 4096, FileOptions.Asynchronous))
             {
-                source.CopyTo(destination);
+                await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 destination.Flush(flushToDisk: true);
             }
 
-            var revision = ImportedAttachment.ReadCopyRevision(stagedPath);
-            for (var suffix = 0; suffix <= MaximumCollisionSuffix; suffix++)
+            cancellationToken.ThrowIfCancellationRequested();
+            AttachmentCopyRevision revision;
+            using (var copied = VaultRegularFile.OpenRead(stagedPath, asynchronous: true))
             {
-                var fileName = suffix == 0
-                    ? $"{baseName}{extension}"
-                    : $"{baseName} ({suffix}){extension}";
-                var candidatePath = Path.Combine(vaultRoot, fileName);
-                try
-                {
-                    // The vault sees a complete file, and the recorded revision belongs to our staging file.
-                    AtomicNoteFile.MoveWithoutReplacement(stagedPath, candidatePath);
-                    return (candidatePath, revision);
-                }
-                catch (IOException) when (File.Exists(candidatePath))
-                {
-                    // An existing attachment won this name.
-                }
+                revision = new AttachmentCopyRevision(
+                    copied.Length,
+                    File.GetLastWriteTimeUtc(copied.SafeFileHandle),
+                    Convert.ToHexString(await SHA256.HashDataAsync(copied, cancellationToken).ConfigureAwait(false)));
             }
 
-            throw new IOException(
-                $"No available filename was found for {Path.GetFileName(sourcePath)}.");
+            var path = NumberedFileName.Claim(vaultRoot, Path.GetFileName(sourcePath), candidate =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // The vault sees a complete file, with ownership tied to the staged revision.
+                AtomicNoteFile.MoveWithoutReplacement(stagedPath, candidate);
+            });
+            return (path, revision);
         }
         finally
         {

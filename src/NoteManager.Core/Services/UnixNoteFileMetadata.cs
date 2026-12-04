@@ -16,11 +16,13 @@ internal static class UnixNoteFileMetadata
     private const int MacOperationNotSupported = 102;
     private const uint MacOwnerAndGroupAttributes = 0x00018000;
     private const uint MacObjectType = 0x00000008;
+    private const uint MacFileLinkCount = 0x00000001;
     private const uint MacRegularFile = 1;
     private const string LinuxAccessAcl = "system.posix_acl_access";
     private const int LinuxEmptyPath = 0x1000;
     private const uint LinuxOwnerAndGroupFields = 0x0018;
     private const uint LinuxFileTypeField = 0x0001;
+    private const uint LinuxLinkCountField = 0x0004;
     private const ushort LinuxFileTypeMask = 0xf000;
     private const ushort LinuxRegularFile = 0x8000;
     private const int LinuxNoAttribute = 61;
@@ -44,8 +46,33 @@ internal static class UnixNoteFileMetadata
         throw MetadataError("read the file type");
     }
 
+    public static uint GetLinkCount(SafeFileHandle file)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            var request = new MacAttributeList { BitmapCount = 5, File = MacFileLinkCount };
+            if (MacReadLinkCount(file, ref request, out var result, (nuint)Marshal.SizeOf<MacLinkCountResult>(), 0) == 0)
+            {
+                return result.LinkCount;
+            }
+        }
+        else if (LinuxStat(file, "", LinuxEmptyPath, LinuxLinkCountField, out var item) == 0
+                 && (item.Fields & LinuxLinkCountField) != 0)
+        {
+            return item.LinkCount;
+        }
+
+        throw MetadataError("check the number of hard links");
+    }
+
     public static void Preserve(SafeFileHandle source, SafeFileHandle destination)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            // Copy attributes while the staging file is still owned by this process and writable.
+            CopyMacExtendedAttributes(source, destination);
+        }
+
         var sourceOwner = ReadOwnership(source);
         var destinationOwner = ReadOwnership(destination);
         if (sourceOwner != destinationOwner)
@@ -73,6 +100,68 @@ internal static class UnixNoteFileMetadata
             // creation time there can instead change the file's modification time.
             CopyLinuxAcl(source, destination);
         }
+    }
+
+    private static void CopyMacExtendedAttributes(SafeFileHandle source, SafeFileHandle destination)
+    {
+        var namesLength = MacListAttributes(source, null, 0, 0);
+        if (namesLength < 0 && Marshal.GetLastPInvokeError() is MacNotSupported or MacOperationNotSupported)
+        {
+            return;
+        }
+
+        var names = AllocateAttributeBuffer(namesLength, "list source extended attributes");
+        if (names.Length == 0)
+        {
+            return;
+        }
+
+        var namesRead = MacListAttributes(source, names, (nuint)names.Length, 0);
+        if (namesRead < 0 || namesRead > names.Length)
+        {
+            throw MetadataError("list source extended attributes");
+        }
+
+        for (var start = 0; start < namesRead;)
+        {
+            var terminator = Array.IndexOf(names, (byte)0, start, (int)namesRead - start);
+            if (terminator <= start)
+            {
+                throw new IOException("Could not read the note's extended attribute names.");
+            }
+
+            // Keep each native, null-terminated name and binary value exact.
+            var name = names[start..(terminator + 1)];
+            var valueLength = MacReadAttribute(source, name, null, 0, 0, 0);
+            var value = AllocateAttributeBuffer(valueLength, "read a source extended attribute");
+            var valueRead = MacReadAttribute(source, name, value, (nuint)value.Length, 0, 0);
+            if (valueRead < 0 || valueRead > value.Length)
+            {
+                throw MetadataError("read a source extended attribute");
+            }
+
+            if (MacWriteAttribute(destination, name, value, (nuint)valueRead, 0, 0) != 0)
+            {
+                throw MetadataError("preserve an extended attribute");
+            }
+
+            start = terminator + 1;
+        }
+    }
+
+    private static byte[] AllocateAttributeBuffer(nint length, string action)
+    {
+        if (length < 0)
+        {
+            throw MetadataError(action);
+        }
+
+        if (length > Array.MaxLength)
+        {
+            throw new IOException($"Could not {action} for the note. The attribute data is too large.");
+        }
+
+        return new byte[(int)length];
     }
 
     public static void CopyMacAcl(SafeFileHandle source, SafeFileHandle destination)
@@ -209,11 +298,19 @@ internal static class UnixNoteFileMetadata
         public uint Type;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacLinkCountResult
+    {
+        public uint Length;
+        public uint LinkCount;
+    }
+
     // statx has the same layout on Linux architectures.
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct LinuxFileStatus
     {
         [FieldOffset(0)] public uint Fields;
+        [FieldOffset(16)] public uint LinkCount;
         [FieldOffset(20)] public uint User;
         [FieldOffset(24)] public uint Group;
         [FieldOffset(28)] public ushort Mode;
@@ -227,8 +324,23 @@ internal static class UnixNoteFileMetadata
     private static extern int MacReadObjectType(SafeFileHandle file, ref MacAttributeList request,
         out MacObjectTypeResult item, nuint bufferSize, uint options);
 
+    [DllImport(MacSystem, EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int MacReadLinkCount(SafeFileHandle file, ref MacAttributeList request,
+        out MacLinkCountResult item, nuint bufferSize, uint options);
+
     [DllImport(MacSystem, EntryPoint = "fchown", SetLastError = true)]
     private static extern int MacChangeOwner(SafeFileHandle file, uint user, uint group);
+
+    [DllImport(MacSystem, EntryPoint = "flistxattr", SetLastError = true)]
+    private static extern nint MacListAttributes(SafeFileHandle file, [Out] byte[]? names, nuint size, int options);
+
+    [DllImport(MacSystem, EntryPoint = "fgetxattr", SetLastError = true)]
+    private static extern nint MacReadAttribute(SafeFileHandle file, byte[] name, [Out] byte[]? value,
+        nuint size, uint position, int options);
+
+    [DllImport(MacSystem, EntryPoint = "fsetxattr", SetLastError = true)]
+    private static extern int MacWriteAttribute(SafeFileHandle file, byte[] name, byte[] value,
+        nuint size, uint position, int options);
 
     [DllImport(MacSystem, EntryPoint = "acl_get_fd_np", SetLastError = true)]
     private static extern IntPtr MacGetAcl(SafeFileHandle file, int type);

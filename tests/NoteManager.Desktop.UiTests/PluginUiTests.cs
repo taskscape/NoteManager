@@ -221,7 +221,7 @@ internal sealed class PluginUiTests : UiTestBase
     }
 
     [Test]
-    public async Task OpeningAnUnavailableVault_LeavesTheCurrentVaultAndItsPluginRunning()
+    public async Task OpeningAnUnavailableVault_ReportsFailureAndKeepsTheCurrentPluginRunning()
     {
         var config = Directory.CreateDirectory(Path.Combine(Vault.RootPath, ".note", "plugins"));
         File.WriteAllText(Path.Combine(config.FullName, "activated.json"), """{"EnabledPluginIds":["git-integration"]}""");
@@ -230,7 +230,7 @@ internal sealed class PluginUiTests : UiTestBase
 
         var response = await app.ChangeFolderAsync(Path.Combine(Vault.WorkspacePath, "missing"));
 
-        Assert.That(response, Is.EqualTo("OK"));
+        Assert.That(response, Does.StartWith("ERROR|").And.Contain("Could not open folder"));
         app.WaitForStatusContaining("Could not open folder");
         app.WaitForGitStatus("GIT pending");
         app.WaitForDisplayedNoteItems(7);

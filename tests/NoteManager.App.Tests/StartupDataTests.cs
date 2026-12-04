@@ -1,3 +1,4 @@
+using NoteManager.App.Infrastructure;
 using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
 using System.Runtime.InteropServices;
@@ -8,6 +9,29 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Unit")]
 public sealed class StartupDataTests
 {
+    [Theory]
+    [InlineData("--folder", null)]
+    [InlineData("--folder", "--automation-pipe")]
+    [InlineData("--automation-pipe", "invalid name")]
+    [InlineData("--automation-pipe", "invalid\n")]
+    [InlineData("--infostacker-base-url", "example.com")]
+    public void ApplicationOptions_ReportsInvalidValues(string flag, string? value)
+    {
+        string[] arguments = value is null ? [flag] : [flag, value];
+        Assert.Throws<ArgumentException>(() => ApplicationOptions.Parse(arguments));
+    }
+
+    [Fact]
+    public void ApplicationOptions_AcceptsExplicitDashPrefixedFolderAndOtherOptions()
+    {
+        var options = ApplicationOptions.Parse(
+            ["--folder=-notes", "--automation-pipe", "test-pipe", "--infostacker-base-url=https://example.com"]);
+
+        Assert.Equal(Path.GetFullPath("-notes"), options.FolderPath);
+        Assert.Equal("test-pipe", options.AutomationPipeName);
+        Assert.Equal(new Uri("https://example.com"), options.InfostackerBaseUri);
+    }
+
     [Fact]
     public void ApplicationActivityLog_RecordsStartupAndFolderSources()
     {

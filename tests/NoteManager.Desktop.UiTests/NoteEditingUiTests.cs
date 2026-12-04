@@ -35,6 +35,68 @@ internal sealed class NoteEditingUiTests : UiTestBase
         Assert.That(app.WaitForByAutomationId("MarkdownEditor").AsTextBox().Text, Is.EqualTo(draft));
     }
 
+    [TestCase("\n")]
+    [TestCase("\r\n")]
+    public void EnterUsesTheNotesExistingLineEnding(string newline)
+    {
+        const string fileName = "03 Invoice.md";
+        const string other = "04 Draft invoice.md";
+        var path = Path.Combine(Vault.RootPath, fileName);
+        File.WriteAllText(path, $"first{newline}second");
+        var app = Launch();
+        app.SelectNote(fileName);
+        app.WaitForSelectedTitle(fileName);
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
+        app.MainWindow.Focus();
+        var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
+        editor.Focus();
+        Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.END);
+        Keyboard.Press(VirtualKeyShort.RETURN);
+        Keyboard.Type("third");
+        UiWait.Until(() => editor.Text.EndsWith("third", StringComparison.Ordinal), "the new line to be entered");
+
+        app.SelectNote(other);
+        app.WaitForSelectedTitle(other);
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(System.Text.Encoding.UTF8.GetBytes($"first{newline}second{newline}third")));
+    }
+
+    [Test]
+    public void LargeGeneratedTableShowsASourceFallback()
+    {
+        const string fileName = "03 Invoice.md";
+        var table = "| A | B | C | D | E | F | G | H |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            + string.Concat(Enumerable.Repeat("| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |\n", 4_000));
+        File.WriteAllText(Path.Combine(Vault.RootPath, fileName), table);
+        var app = Launch();
+        app.SelectNote(fileName);
+        app.WaitForSelectedTitle(fileName);
+
+        WaitForMarkdownPreview(app, "This note is too large or complex to preview. Select Edit to read the Markdown source.");
+    }
+
+    [Test]
+    public async Task AutomationFolderChangeReportsAnUnresolvedSaveConflict()
+    {
+        const string fileName = "03 Invoice.md";
+        var next = Directory.CreateDirectory(Path.Combine(Vault.RootPath, "next vault"));
+        var app = Launch(enableAutomation: true);
+        app.SelectNote(fileName);
+        app.WaitForSelectedTitle(fileName);
+        app.WaitForByAutomationId("NoteEditButton").AsButton().Invoke();
+        var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
+        editor.Text = "Local editor draft";
+        var notePath = Path.Combine(Vault.RootPath, fileName);
+        File.WriteAllText(notePath, "External disk edit");
+
+        var reply = await app.ChangeFolderAsync(next.FullName);
+
+        Assert.That(reply, Does.StartWith("ERROR|").And.Contain("Save conflict"));
+        app.WaitForSelectedTitle(fileName);
+        Assert.That(editor.Text, Is.EqualTo("Local editor draft"));
+        Assert.That(File.ReadAllText(notePath), Is.EqualTo("External disk edit"));
+        app.WaitForByAutomationId("ReloadDiskAfterSaveConflict").AsButton().Invoke();
+    }
+
     [Test]
     public void UndoAfterSwitchingBetweenIdenticalEditorTexts_CannotChangeTheSecondNote()
     {

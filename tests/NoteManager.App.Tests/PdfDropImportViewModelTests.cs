@@ -13,6 +13,66 @@ public sealed class PdfDropImportViewModelTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ShutdownCancellation_PreservesTheDraftAndDiscardsAnUnfinishedImport(bool importAsDocument)
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "plan.md");
+        var source = Path.Combine(root, "Report.pdf");
+        File.WriteAllText(notePath, "original note");
+        File.WriteAllText(source, "PDF content");
+        using var copied = new ManualResetEventSlim();
+        using var continueImport = new ManualResetEventSlim();
+        using var viewModel = new MainViewModel(() =>
+        {
+            copied.Set();
+            continueImport.Wait(TimeSpan.FromSeconds(10));
+        });
+        Task? import = null;
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+            var note = viewModel.SelectedNote!;
+            note.PlainTextContent = "draft to preserve";
+            import = importAsDocument
+                ? viewModel.ImportPdfDocumentsAsync([source])
+                : viewModel.TryImportPdfFilesAsync(note, [source], insertionIndex: null);
+            Assert.True(copied.Wait(TimeSpan.FromSeconds(10)));
+
+            var drain = viewModel.PauseAndWaitForPdfImportsAsync();
+            Assert.True(viewModel.TrySaveVaultDrafts());
+            viewModel.CancelPendingPdfImports();
+            Assert.False(drain.IsCompleted);
+            Assert.Equal("draft to preserve", File.ReadAllText(notePath));
+
+            continueImport.Set();
+            await drain.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(File.Exists(Path.Combine(vault, "Report.pdf")));
+            Assert.Empty(Directory.EnumerateFiles(vault, ".notemanager-pdf-*.tmp"));
+            Assert.Equal("draft to preserve", File.ReadAllText(notePath));
+            if (import is Task<bool> embedding)
+            {
+                Assert.False(await embedding);
+            }
+        }
+        finally
+        {
+            continueImport.Set();
+            if (import is not null)
+            {
+                await import.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ShutdownDrain_WaitsForImportAndPreventsNewCopies(bool importAsDocument)
     {
         var root = CreateTestRoot();
@@ -52,7 +112,7 @@ public sealed class PdfDropImportViewModelTests
             await drain.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(viewModel.TrySaveVaultDrafts());
             Assert.True(File.Exists(Path.Combine(vault, "Report.pdf")));
-            Assert.Equal(!importAsDocument, File.ReadAllText(notePath).Contains("![[Report.pdf]]", StringComparison.Ordinal));
+            Assert.Equal(!importAsDocument, File.ReadAllText(notePath).Contains("![[./Report.pdf]]", StringComparison.Ordinal));
             Assert.Empty(Directory.EnumerateFiles(vault, ".notemanager-pdf-*.tmp"));
             await WaitForIndexAsync(viewModel);
         }
@@ -150,7 +210,7 @@ public sealed class PdfDropImportViewModelTests
             Assert.Equal("# First note", File.ReadAllText(firstNotePath));
             Assert.Equal(1, CountEmbeds(targetNote.PlainTextContent));
             Assert.Equal(1, CountEmbeds(File.ReadAllText(secondNotePath)));
-            Assert.Contains("![[Report.pdf]]", targetNote.PlainTextContent);
+            Assert.Contains("![[./Report.pdf]]", targetNote.PlainTextContent);
         }
         finally
         {
@@ -242,8 +302,8 @@ public sealed class PdfDropImportViewModelTests
             await WaitForIndexAsync(viewModel);
 
             Assert.True(File.Exists(copiedPath));
-            Assert.Contains("![[Report.pdf]]", note.PlainTextContent);
-            Assert.Contains("![[Report.pdf]]", File.ReadAllText(notePath));
+            Assert.Contains("![[./Report.pdf]]", note.PlainTextContent);
+            Assert.Contains("![[./Report.pdf]]", File.ReadAllText(notePath));
         }
         finally
         {
@@ -293,8 +353,8 @@ public sealed class PdfDropImportViewModelTests
             var renamedPath = Path.Combine(vaultRoot, "Renamed plan.md");
             Assert.True(File.Exists(copiedPath));
             Assert.True(File.Exists(renamedPath));
-            Assert.Contains("![[Report.pdf]]", note.PlainTextContent);
-            Assert.Contains("![[Report.pdf]]", File.ReadAllText(renamedPath));
+            Assert.Contains("![[./Report.pdf]]", note.PlainTextContent);
+            Assert.Contains("![[./Report.pdf]]", File.ReadAllText(renamedPath));
         }
         finally
         {
@@ -362,7 +422,7 @@ public sealed class PdfDropImportViewModelTests
             }
 
             await WaitForIndexAsync(viewModel);
-            Assert.Equal("Before\n\n![[Report.pdf]]\n\nAfter", File.ReadAllText(path));
+            Assert.Equal("Before\n\n![[./Report.pdf]]\n\nAfter", File.ReadAllText(path));
             Assert.Equal("PDF bytes", File.ReadAllText(Path.Combine(vault, "Report.pdf")));
         }
         finally
@@ -411,7 +471,7 @@ public sealed class PdfDropImportViewModelTests
             await importTask;
 
             Assert.False(File.Exists(copiedPath));
-            Assert.DoesNotContain("![[Report.pdf]]", File.ReadAllText(firstNotePath));
+            Assert.DoesNotContain("![[./Report.pdf]]", File.ReadAllText(firstNotePath));
             Assert.Contains("PDF import cancelled because the notes folder", viewModel.StatusText);
         }
         finally
@@ -529,7 +589,7 @@ public sealed class PdfDropImportViewModelTests
             await WaitForIndexAsync(viewModel);
 
             var lineEnd = edited.Contains('\n') ? "\n" : Environment.NewLine;
-            Assert.Equal($"{edited}{lineEnd}{lineEnd}![[Report.pdf]]", File.ReadAllText(notePath));
+            Assert.Equal($"{edited}{lineEnd}{lineEnd}![[./Report.pdf]]", File.ReadAllText(notePath));
         }
         finally
         {
@@ -804,7 +864,7 @@ public sealed class PdfDropImportViewModelTests
             await viewModel.ImportPickedAttachmentsAsync(target, sourcePaths, insertionIndex, originalMarkdown);
             await WaitForIndexAsync(viewModel);
 
-            var embeds = string.Join("\n", fileNames.Select(fileName => $"![[{fileName}]]"));
+            var embeds = string.Join("\n", fileNames.Select(fileName => $"![[./{fileName}]]"));
             var expectedMarkdown = contentChanged
                 ? $"{editedMarkdown}\n\n{embeds}"
                 : $"Before\n\n{embeds}\n\nAfter";
@@ -938,7 +998,7 @@ public sealed class PdfDropImportViewModelTests
             await WaitForIndexAsync(viewModel);
 
             Assert.Same(target, viewModel.SelectedNote);
-            Assert.Contains("![[reference.pdf]]", File.ReadAllText(unvisitedPath));
+            Assert.Contains("![[./reference.pdf]]", File.ReadAllText(unvisitedPath));
             Assert.Equal("Current note", File.ReadAllText(selectedPath));
         }
         finally

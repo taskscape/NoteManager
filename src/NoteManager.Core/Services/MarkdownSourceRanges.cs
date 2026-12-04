@@ -1,0 +1,129 @@
+using Markdig;
+using Markdig.Extensions.Yaml;
+using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
+
+namespace NoteManager.App.Services;
+
+internal static class MarkdownSourceRanges
+{
+    internal readonly record struct LiteralRange(int Start, int End);
+
+    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
+        .UseYamlFrontMatter()
+        .UsePreciseSourceLocation()
+        .Build();
+
+    internal static MarkdownDocument Parse(string markdown) => Markdown.Parse(markdown, Pipeline);
+
+    internal static int? FindTrailingUnfinishedLiteralStart(string markdown, MarkdownDocument document)
+    {
+        if (document.Count == 0)
+        {
+            return null;
+        }
+
+        var topLevel = document[^1];
+        var block = topLevel;
+        while (block is ContainerBlock { Count: > 0 } container)
+        {
+            block = container[^1];
+        }
+
+        var unfinished = block is FencedCodeBlock { ClosingFencedCharCount: 0 }
+                         || block is HtmlBlock html && IsUnfinishedHtml(markdown, html);
+        return unfinished ? markdown.AsSpan(0, topLevel.Span.Start).LastIndexOfAny('\r', '\n') + 1 : null;
+    }
+
+    private static bool IsUnfinishedHtml(string markdown, HtmlBlock block)
+    {
+        var source = markdown.AsSpan(block.Span.Start, block.Span.Length);
+        var terminator = block.Type switch
+        {
+            HtmlBlockType.Comment => "-->",
+            HtmlBlockType.CData => "]]>",
+            HtmlBlockType.DocumentType => ">",
+            HtmlBlockType.ProcessingInstruction => "?>",
+            HtmlBlockType.ScriptPreOrStyle when source.StartsWith("<script", StringComparison.OrdinalIgnoreCase) => "</script>",
+            HtmlBlockType.ScriptPreOrStyle when source.StartsWith("<pre", StringComparison.OrdinalIgnoreCase) => "</pre>",
+            HtmlBlockType.ScriptPreOrStyle when source.StartsWith("<style", StringComparison.OrdinalIgnoreCase) => "</style>",
+            HtmlBlockType.ScriptPreOrStyle => "</textarea>",
+            _ => null
+        };
+        return terminator is not null && !source.Contains(terminator, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static LiteralRange[] FindLiteralRanges(string markdown)
+    {
+        var ranges = new List<LiteralRange>();
+        char[]? masked = null;
+        foreach (var node in Parse(markdown).Descendants())
+        {
+            switch (node)
+            {
+                case CodeBlock or CodeInline:
+                    AddRange(node.Span, maskForCodeScan: false);
+                    break;
+                case HtmlBlock or HtmlInline or YamlFrontMatterBlock or AutolinkInline or LinkReferenceDefinition:
+                    AddRange(node.Span, maskForCodeScan: true);
+                    break;
+                case LinkInline { Reference: null } link:
+                    if (!string.IsNullOrEmpty(link.Url))
+                    {
+                        AddRange(link.UrlSpan, maskForCodeScan: true);
+                    }
+                    if (!string.IsNullOrEmpty(link.Title))
+                    {
+                        AddRange(link.TitleSpan, maskForCodeScan: true);
+                    }
+                    break;
+            }
+        }
+
+        foreach (var codeRange in MarkdownCodeRanges.Find(masked is null ? markdown : new string(masked)))
+        {
+            ranges.Add(new LiteralRange(codeRange.Start, codeRange.End));
+        }
+
+        var merged = new List<LiteralRange>();
+        foreach (var range in ranges.OrderBy(item => item.Start).ThenBy(item => item.End))
+        {
+            if (merged.Count > 0 && range.Start <= merged[^1].End)
+            {
+                merged[^1] = merged[^1] with { End = Math.Max(merged[^1].End, range.End) };
+            }
+            else
+            {
+                merged.Add(range);
+            }
+        }
+
+        return merged.ToArray();
+
+        void AddRange(SourceSpan span, bool maskForCodeScan)
+        {
+            var start = span.Start;
+            var end = Math.Min(span.End + 1, markdown.Length);
+            if (start < 0 || start >= end)
+            {
+                return;
+            }
+
+            ranges.Add(new LiteralRange(start, end));
+            if (!maskForCodeScan)
+            {
+                return;
+            }
+
+            // Preserve offsets and keep hidden markup from extending a compatibility code range.
+            masked ??= markdown.ToCharArray();
+            for (var index = start; index < end; index++)
+            {
+                if (masked[index] is not ('\r' or '\n'))
+                {
+                    masked[index] = ' ';
+                }
+            }
+        }
+    }
+}

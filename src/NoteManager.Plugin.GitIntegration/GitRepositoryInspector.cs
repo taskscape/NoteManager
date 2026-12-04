@@ -9,6 +9,7 @@ public sealed record GitRepositoryState(
 {
     internal string UpstreamRemote { get; init; } = "";
     internal string UpstreamRef { get; init; } = "";
+    internal bool IsOutsideWorkTree { get; init; }
 }
 
 public sealed class GitRepositoryInspector(GitProcessRunner runner)
@@ -26,13 +27,13 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
         {
             return inside.ExitCode == 128 && !inside.TimedOut && !inside.WasCancelled
                    && inside.StandardError.StartsWith("fatal: not a git repository", StringComparison.Ordinal)
-                ? new GitRepositoryState(false, "The selected folder is not a Git work tree.")
+                ? OutsideWorkTree()
                 : new GitRepositoryState(false, $"Git could not inspect the selected folder: {inside.DescribeFailure()}");
         }
 
         if (!inside.StandardOutput.Trim().Equals("true", StringComparison.OrdinalIgnoreCase))
         {
-            return new GitRepositoryState(false, "The selected folder is not a Git work tree.");
+            return OutsideWorkTree();
         }
 
         var topLevel = await RequiredAsync(
@@ -184,6 +185,9 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
            || File.Exists(Path.Combine(gitDirectory, "REVERT_HEAD"))
            || Directory.Exists(Path.Combine(gitDirectory, "rebase-merge"))
            || Directory.Exists(Path.Combine(gitDirectory, "rebase-apply"));
+
+    private static GitRepositoryState OutsideWorkTree()
+        => new(false, "The selected folder is not a Git work tree.") { IsOutsideWorkTree = true };
 
     private async Task<(GitCommandResult Result, GitRepositoryState State)> RequiredAsync(
         string repositoryPath,

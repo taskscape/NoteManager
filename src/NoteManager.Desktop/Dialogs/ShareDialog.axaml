@@ -52,12 +52,19 @@
                   Background="{DynamicResource SubtleSurfaceBrush}"
                   CornerRadius="6">
             <ScrollViewer MaxHeight="100">
-              <ItemsControl ItemsSource="{Binding PublishAttachments}">
+              <ItemsControl x:Name="ReviewAttachments"
+                            IsEnabled="{Binding IsPublishing, Converter={StaticResource NotBool}}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
-                    <TextBlock Classes="secondary"
-                               Text="{Binding DisplayText}"
-                               TextWrapping="Wrap" />
+                    <StackPanel>
+                      <CheckBox IsVisible="{Binding CanChoose}"
+                                IsChecked="{Binding Include, Mode=TwoWay}"
+                                Content="{Binding Description}" />
+                      <TextBlock Classes="secondary"
+                                 IsVisible="{Binding CanChoose, Converter={StaticResource NotBool}}"
+                                 Text="{Binding Description}"
+                                 TextWrapping="Wrap" />
+                    </StackPanel>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>

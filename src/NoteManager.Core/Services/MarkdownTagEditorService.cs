@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace NoteManager.App.Services;
@@ -48,12 +49,15 @@ public static partial class MarkdownTagEditorService
     }
 
     public static string[] NormalizeTags(IEnumerable<string> tags)
+        => NormalizeTags(tags, []);
+
+    internal static string[] NormalizeTags(IEnumerable<string> tags, IEnumerable<string> existingTags)
     {
         ArgumentNullException.ThrowIfNull(tags);
-
+        var retained = existingTags.ToHashSet(StringComparer.OrdinalIgnoreCase);
         return tags
             .Select(tag => tag.Trim().ToLowerInvariant())
-            .Where(IsValidTag)
+            .Where(tag => IsValidTag(tag) || retained.Contains(tag))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
     }
@@ -63,8 +67,8 @@ public static partial class MarkdownTagEditorService
         IEnumerable<string> selectedTags)
     {
         ArgumentNullException.ThrowIfNull(markdown);
-        var tags = NormalizeTags(selectedTags);
-        var blocks = MarkdownTagBlocks.Find(markdown, out var unclosedFenceStart);
+        var blocks = MarkdownTagBlocks.Find(markdown);
+        var tags = NormalizeTags(selectedTags, blocks.SelectMany(block => block.Tags));
         var newLine = DetectNewLine(markdown);
 
         if (blocks.Count == 0)
@@ -75,9 +79,13 @@ public static partial class MarkdownTagEditorService
             }
 
             var formattedBlock = FormatTagBlock(tags, newLine);
-            if (unclosedFenceStart is { } fenceStart)
+            if (MarkdownSourceRanges.FindTrailingUnfinishedLiteralStart(markdown, MarkdownSourceRanges.Parse(markdown))
+                is { } literalStart)
             {
-                return markdown.Insert(fenceStart, formattedBlock + newLine + newLine);
+                var separator = literalStart > 0 && !markdown.AsSpan(0, literalStart).EndsWith(newLine + newLine)
+                    ? newLine
+                    : string.Empty;
+                return markdown.Insert(literalStart, separator + formattedBlock + newLine + newLine);
             }
 
             var content = markdown.TrimEnd('\r', '\n');
@@ -115,10 +123,10 @@ public static partial class MarkdownTagEditorService
         => $"{indent}tags:{newLine}"
            + string.Join(
                newLine,
-               tags.Select(tag => $"{indent}  - {(isYaml && NeedsYamlQuotes(tag) ? $"\"{tag}\"" : tag)}"));
+               tags.Select(tag => $"{indent}  - {(isYaml && NeedsYamlQuotes(tag) ? JsonSerializer.Serialize(tag) : tag)}"));
 
     private static bool NeedsYamlQuotes(string tag)
-        => char.IsAsciiDigit(tag[0]) || tag[0] is '-' or '.'
+        => !IsValidTag(tag) || char.IsAsciiDigit(tag[0]) || tag[0] is '-' or '.'
            || tag is "null" or "true" or "false" or "yes" or "no" or "y" or "n" or "on" or "off";
 
     private static string DetectNewLine(string markdown)

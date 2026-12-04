@@ -43,10 +43,17 @@ public sealed class GitProcessRunner(
     string executablePath,
     TimeSpan timeout)
 {
-    public async Task<GitCommandResult> RunAsync(
+    public Task<GitCommandResult> RunAsync(
         string repositoryPath,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default)
+        => RunWithIndexAsync(repositoryPath, arguments, indexPath: null, cancellationToken);
+
+    internal async Task<GitCommandResult> RunWithIndexAsync(
+        string repositoryPath,
+        IReadOnlyList<string> arguments,
+        string? indexPath,
+        CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -75,6 +82,14 @@ public sealed class GitProcessRunner(
         startInfo.Environment["GCM_INTERACTIVE"] = "Never";
         // Keep Git's repository-discovery diagnostic stable across host locales.
         startInfo.Environment["LC_ALL"] = "C";
+        if (indexPath is not null)
+        {
+            startInfo.Environment["GIT_INDEX_FILE"] = indexPath;
+        }
+        else
+        {
+            startInfo.Environment.Remove("GIT_INDEX_FILE");
+        }
 
         using var process = new Process { StartInfo = startInfo };
         var stopwatch = Stopwatch.StartNew();

@@ -14,7 +14,9 @@ public sealed class NoteSearchViewModelTests
         var folderPath = Directory.CreateTempSubdirectory("NoteManager.FailedRename.").FullName;
         var notePath = Path.Combine(folderPath, "Original.md");
         File.WriteAllText(notePath, "oldneedle");
-        Directory.CreateDirectory(Path.Combine(folderPath, "blocked.md"));
+        // A directory collision now finds a suffix. An overlong filename still fails
+        // at the filesystem after the draft has been saved under the original name.
+        var overlongName = new string('x', 300) + ".md";
 
         using var viewModel = new MainViewModel();
         try
@@ -24,7 +26,7 @@ public sealed class NoteSearchViewModelTests
             var note = viewModel.SelectedNote!;
             note.PlainTextContent = "newneedle";
 
-            Assert.False(viewModel.TryRenameNote(note, "blocked.md"));
+            Assert.False(viewModel.TryRenameNote(note, overlongName));
             Assert.Equal("newneedle", File.ReadAllText(notePath));
             await WaitForIndexAsync(viewModel);
 

@@ -59,17 +59,11 @@ public partial class DocumentAttachmentViewer : UserControl
     /// </summary>
     private async void OpenExternally_OnClick(object? sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(DocumentPath) || !File.Exists(DocumentPath))
+        var path = DocumentPath;
+        var error = await AttachmentFileLauncher.OpenExternallyAsync(TopLevel.GetTopLevel(this), path, "Document");
+        if (error is not null && path == DocumentPath)
         {
-            FileTypeText.Text = $"Document not found: {DocumentPath}";
-            return;
-        }
-
-        var launcher = TopLevel.GetTopLevel(this)?.Launcher;
-        if (launcher is null
-            || !await launcher.LaunchUriAsync(new Uri(Path.GetFullPath(DocumentPath))))
-        {
-            FileTypeText.Text = "The operating system could not open this document";
+            FileTypeText.Text = error;
         }
     }
 }

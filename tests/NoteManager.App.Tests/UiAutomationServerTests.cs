@@ -33,6 +33,46 @@ public sealed class UiAutomationServerTests
     }
 
     [Fact]
+    public async Task FolderCommand_ExpiredDeadlineNeverInvokesTheCallback()
+    {
+        var pipeName = $"nm-{Guid.NewGuid():N}"[..15];
+        using var server = new UiAutomationServer(pipeName,
+            (_, _) => throw new InvalidOperationException("The expired request reached the callback."));
+        server.Start();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds();
+        var response = await SendCommandAsync(
+            pipeName, $"folder-before|{deadline}|{Path.GetTempPath()}", timeout.Token);
+
+        Assert.StartsWith("ERROR|TimeoutException|", response);
+    }
+
+    [Fact]
+    public async Task FolderCommand_DeadlineCancelsAStartedChangeBeforeItApplies()
+    {
+        var pipeName = $"nm-{Guid.NewGuid():N}"[..15];
+        var opened = false;
+        var started = false;
+        using var server = new UiAutomationServer(pipeName, async (_, cancellationToken) =>
+        {
+            started = true;
+            await Task.Delay(TimeSpan.FromSeconds(4), cancellationToken);
+            opened = true;
+        });
+        server.Start();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(1).ToUnixTimeMilliseconds();
+        var response = await SendCommandAsync(
+            pipeName, $"folder-before|{deadline}|{Path.GetTempPath()}", timeout.Token);
+
+        Assert.True(started);
+        Assert.False(opened);
+        Assert.StartsWith("ERROR|TimeoutException|", response);
+    }
+
+    [Fact]
     public async Task ShowPluginsCommand_InvokesTheDialogCallbackInsteadOfOpeningAFolder()
     {
         var pipeName = $"nm-{Guid.NewGuid():N}"[..15];
@@ -54,6 +94,24 @@ public sealed class UiAutomationServerTests
 
         Assert.Equal("OK", response);
         await shown.Task.WaitAsync(timeout.Token);
+    }
+
+    [Theory]
+    [InlineData("import-pdf|missing.pdf")]
+    [InlineData("open-share")]
+    [InlineData("show-plugins")]
+    public async Task UnavailableCommand_ReturnsAnErrorInsteadOfSuccessOrFolderChange(string command)
+    {
+        var pipeName = $"nm-{Guid.NewGuid():N}"[..15];
+        using var server = new UiAutomationServer(
+            pipeName,
+            (_, _) => throw new InvalidOperationException("The command must not request a folder."));
+        server.Start();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var response = await SendCommandAsync(pipeName, command, timeout.Token);
+
+        Assert.StartsWith("ERROR|NotSupportedException|", response);
     }
 
     private static async Task<string?> SendCommandAsync(

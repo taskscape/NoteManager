@@ -26,30 +26,44 @@ public sealed class DocumentConversionOptionsTests
     }
 
     [Fact]
-    public void LoadOrCreate_RemovesLegacyExecutableOverrides()
+    public void LoadOrCreate_PreservesLegacyAndUnrecognizedSettingsWithoutWriting()
     {
         using var folder = new TemporaryFolder();
         var settingsPath = Path.Combine(folder.Path, "settings.json");
-        File.WriteAllText(
-            settingsPath,
+        const string settings =
             """
             {
               "Enabled": true,
-              "IntervalMinutes": 5,
+              "IntervalMinutes": 12,
               "Recursive": true,
               "CommandTimeoutMinutes": 60,
               "PdfProcessing": "local",
               "OcrLanguages": "eng+pol",
               "CliExecutablePath": "C:\\Old\\DOC2MD.Cli.exe",
-              "TessdataPath": "C:\\Old\\tessdata"
+              "TessdataPath": "C:\\Old\\tessdata",
+              "FutureSetting": { "documents": ["budget.pdf"] }
             }
-            """);
+            """;
+        File.WriteAllText(settingsPath, settings);
 
-        DocumentConversionOptions.LoadOrCreate(folder.Path);
+        var options = DocumentConversionOptions.LoadOrCreate(folder.Path);
 
-        using var settings = JsonDocument.Parse(File.ReadAllText(settingsPath));
-        Assert.False(settings.RootElement.TryGetProperty("CliExecutablePath", out _));
-        Assert.False(settings.RootElement.TryGetProperty("TessdataPath", out _));
+        Assert.Equal(12, options.IntervalMinutes);
+        Assert.Equal(settings, File.ReadAllText(settingsPath));
+    }
+
+    [Fact]
+    public void LoadOrCreate_TreatsJsonNullAsDefaults()
+    {
+        using var folder = new TemporaryFolder();
+        var settings = Path.Combine(folder.Path, "settings.json");
+        File.WriteAllText(settings, "null");
+
+        var options = DocumentConversionOptions.LoadOrCreate(folder.Path);
+
+        Assert.True(options.Enabled);
+        Assert.Equal(5, options.IntervalMinutes);
+        Assert.Equal("null", File.ReadAllText(settings));
     }
 
     private sealed class TemporaryFolder : IDisposable

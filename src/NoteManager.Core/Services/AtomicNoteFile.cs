@@ -32,9 +32,15 @@ internal static class AtomicNoteFile
             // Keep Windows' write sharing closed while checking and exchanging the name.
             using (var source = OpenForRevisionRead(path))
             {
+                MarkdownFileRevision.CheckSize(source.Length);
                 if (!expectedRevision.Matches(SHA256.HashData(source)))
                 {
                     throw CreateRevisionConflict(ReadContents(source));
+                }
+
+                if (GetLinkCount(source.SafeFileHandle) > 1)
+                {
+                    throw new IOException("The file has other hard links. Save the draft to a separate file or remove the extra link before saving here.");
                 }
 
                 (stagedPath, replacement) = Stage(path, content, expectedRevision.Encoding, source.SafeFileHandle);
@@ -95,12 +101,38 @@ internal static class AtomicNoteFile
         return SHA256.HashData(source);
     }
 
+    public static string RenameIfUnchanged(string path, byte[] reviewedHash, Func<string> renameFile)
+    {
+        const string changedMessage = "The note changed. Review the current revision before renaming.";
+        if (!reviewedHash.AsSpan().SequenceEqual(ReadDeletionRevision(path)))
+        {
+            throw new IOException(changedMessage);
+        }
+
+        var destination = renameFile();
+        try
+        {
+            if (!reviewedHash.AsSpan().SequenceEqual(ReadDeletionRevision(destination)))
+            {
+                throw new IOException(changedMessage);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            RestoreMovedEntry(destination, path, exception);
+            throw;
+        }
+
+        return destination;
+    }
+
     public static void DeleteIfUnchanged(
         string path, byte[] confirmedHash, Action<string> deleteFile, Action? beforeMove = null)
     {
+        const string changedMessage = "The note changed. Review it before confirming deletion again.";
         if (!confirmedHash.AsSpan().SequenceEqual(ReadDeletionRevision(path)))
         {
-            throw new IOException("The note changed. Review it before confirming deletion again.");
+            throw new IOException(changedMessage);
         }
 
         // Validate the entry that was actually moved, because the path can change after the first check.
@@ -111,23 +143,27 @@ internal static class AtomicNoteFile
         {
             if (!confirmedHash.AsSpan().SequenceEqual(ReadDeletionRevision(heldPath)))
             {
-                throw new IOException("The note changed. Review it before confirming deletion again.");
+                throw new IOException(changedMessage);
             }
 
             deleteFile(heldPath);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            try
-            {
-                MoveWithoutReplacement(heldPath, path);
-            }
-            catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException or NotSupportedException)
-            {
-                throw new IOException($"A competing revision was preserved at '{heldPath}'. {exception.Message}", restoreException);
-            }
-
+            RestoreMovedEntry(heldPath, path, exception);
             throw;
+        }
+    }
+
+    private static void RestoreMovedEntry(string heldPath, string path, Exception operationFailure)
+    {
+        try
+        {
+            MoveWithoutReplacement(heldPath, path);
+        }
+        catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            throw new IOException($"Check the competing revision at '{heldPath}'. {operationFailure.Message}", restoreException);
         }
     }
 
@@ -177,6 +213,7 @@ internal static class AtomicNoteFile
 
     private static byte[] ReadContents(Stream source)
     {
+        MarkdownFileRevision.CheckSize(source.Length);
         source.Position = 0;
         using var buffer = new MemoryStream();
         source.CopyTo(buffer);
@@ -185,6 +222,21 @@ internal static class AtomicNoteFile
 
     private static FileStream OpenForRevisionRead(string path)
         => VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
+
+    private static uint GetLinkCount(SafeFileHandle file)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return UnixNoteFileMetadata.GetLinkCount(file);
+        }
+
+        if (GetFileInformationByHandle(file, out var information))
+        {
+            return information.LinkCount;
+        }
+
+        throw new IOException("Could not check the note for hard links.", new Win32Exception(Marshal.GetLastPInvokeError()));
+    }
 
     private static byte[] ReadRecoveryFile(string path)
     {
@@ -273,6 +325,7 @@ internal static class AtomicNoteFile
     private static (string Path, MarkdownFileRevision Revision) Stage(
         string path, string content, Encoding encoding, SafeFileHandle? original = null)
     {
+        MarkdownFileRevision.CheckSize((long)encoding.GetByteCount(content) + encoding.Preamble.Length);
         var stagedPath = CreateSiblingPath(path);
         try
         {
@@ -330,6 +383,16 @@ internal static class AtomicNoteFile
             // Recovery files can be removed later when the filesystem becomes writable.
         }
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct WindowsFileInformation
+    {
+        [FieldOffset(40)] public uint LinkCount;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out WindowsFileInformation information);
 
     [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "renamex_np", SetLastError = true)]
     private static extern int RenameMac(

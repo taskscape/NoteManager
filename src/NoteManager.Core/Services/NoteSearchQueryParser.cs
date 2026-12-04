@@ -156,7 +156,8 @@ public static class NoteSearchQueryParser
                 continue;
             }
 
-            if (Rune.IsWhiteSpace(character))
+            // SQLite LIKE treats NUL as the end of text. Index it as a word separator.
+            if (character.Value == 0 || Rune.IsWhiteSpace(character))
             {
                 if (!previousWasWhitespace && normalized.Length > 0)
                 {
@@ -516,7 +517,7 @@ public static class NoteSearchQueryParser
         public IReadOnlyList<NoteSearchExpression> ExcludedExpressions
             => _excludedExpressions;
 
-        public NoteSearchExpression ParseExpression() => ParseOr();
+        public NoteSearchExpression ParseExpression() => ParseOr(applyGlobalModifiers: true);
 
         public void RequireEnd()
         {
@@ -532,48 +533,57 @@ public static class NoteSearchQueryParser
                 Current.Position);
         }
 
-        private NoteSearchExpression ParseOr()
+        private NoteSearchExpression ParseOr(bool applyGlobalModifiers)
         {
-            var expression = ParseAnd();
+            var expression = ParseAnd(applyGlobalModifiers);
             while (Match(TokenType.Or))
             {
-                expression = new NoteSearchOr(expression, ParseAnd());
+                expression = new NoteSearchOr(expression, ParseAnd(applyGlobalModifiers));
             }
 
             return expression;
         }
 
-        private NoteSearchExpression ParseAnd()
+        private NoteSearchExpression ParseAnd(bool applyGlobalModifiers)
         {
-            var expression = ParseUnary();
+            var expression = ParseUnary(applyGlobalModifiers);
             while (Match(TokenType.And))
             {
-                expression = new NoteSearchAnd(expression, ParseUnary());
+                expression = new NoteSearchAnd(expression, ParseUnary(applyGlobalModifiers));
             }
 
             return expression;
         }
 
-        private NoteSearchExpression ParseUnary()
+        private NoteSearchExpression ParseUnary(bool applyGlobalModifiers)
         {
             if (Match(TokenType.Not))
             {
-                var excluded = ParseUnary();
-                _excludedExpressions.Add(excluded);
+                // Modifiers inside the excluded operand affect its predicate only.
+                var excluded = ParseUnary(applyGlobalModifiers: false);
+                if (applyGlobalModifiers)
+                {
+                    _excludedExpressions.Add(excluded);
+                }
+
                 return new NoteSearchNot(excluded);
             }
 
             if (Match(TokenType.Required))
             {
-                var required = ParseUnary();
-                _requiredExpressions.Add(required);
+                var required = ParseUnary(applyGlobalModifiers);
+                if (applyGlobalModifiers)
+                {
+                    _requiredExpressions.Add(required);
+                }
+
                 return required;
             }
 
-            return ParsePrimary();
+            return ParsePrimary(applyGlobalModifiers);
         }
 
-        private NoteSearchExpression ParsePrimary()
+        private NoteSearchExpression ParsePrimary(bool applyGlobalModifiers)
         {
             if (Match(TokenType.LeftParenthesis))
             {
@@ -584,7 +594,7 @@ public static class NoteSearchQueryParser
                         Current.Position);
                 }
 
-                var expression = ParseOr();
+                var expression = ParseOr(applyGlobalModifiers);
                 if (!Match(TokenType.RightParenthesis))
                 {
                     throw new SearchSyntaxException(

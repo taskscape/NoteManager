@@ -10,40 +10,43 @@ internal static partial class MarkdownTagBlocks
     internal sealed record Block(
         int Start, int End, IReadOnlyList<string> Tags, string Indent = "", string Comments = "", bool IsYaml = false);
 
-    public static List<Block> Find(string markdown, out int? unclosedFenceStart)
+    public static List<Block> Find(string markdown)
     {
         ArgumentNullException.ThrowIfNull(markdown);
         var blocks = new List<Block>();
         var position = FindFrontMatterEnd(markdown, blocks);
-        var code = MarkdownCodeRanges.FindBlocks(markdown, out unclosedFenceStart, position);
-        var codeIndex = 0;
+        if (!markdown.AsSpan(position).Contains("tags", StringComparison.OrdinalIgnoreCase))
+        {
+            return blocks;
+        }
+
+        var literal = MarkdownSourceRanges.FindLiteralRanges(markdown);
+        var rangeIndex = 0;
 
         while (position < markdown.Length)
         {
             var start = position;
-            while (codeIndex < code.Count && code[codeIndex].End <= start)
+            while (rangeIndex < literal.Length && literal[rangeIndex].End <= start)
             {
-                codeIndex++;
-            }
-
-            if (codeIndex < code.Count && start >= code[codeIndex].Start)
-            {
-                position = code[codeIndex].End;
-                continue;
+                rangeIndex++;
             }
 
             var line = MarkdownCodeRanges.ReadLine(markdown, ref position);
-            if (!TagHeaderRegex().IsMatch(line))
+            if ((rangeIndex < literal.Length && literal[rangeIndex].Start < start + line.Length)
+                || !TagHeaderRegex().IsMatch(line))
             {
                 continue;
             }
 
             var tags = new List<string>();
+            var comments = new StringBuilder();
+            AppendComment(comments, markdown, line, start, position, line.IndexOf(':') + 1);
             var blockEnd = position;
             var scan = position;
-            var scanEnd = codeIndex < code.Count ? code[codeIndex].Start : markdown.Length;
-            while (scan < scanEnd)
+            int? itemIndent = null;
+            while (scan < markdown.Length)
             {
+                var itemStart = scan;
                 var itemLine = MarkdownCodeRanges.ReadLine(markdown, ref scan);
                 if (itemLine.Trim().IsEmpty && tags.Count == 0)
                 {
@@ -51,16 +54,38 @@ internal static partial class MarkdownTagBlocks
                 }
 
                 var item = TagItemRegex().Match(itemLine.ToString());
-                if (!item.Success)
+                var indentation = itemLine.Length - itemLine.TrimStart().Length;
+                if (!item.Success || itemIndent is { } firstIndent && indentation != firstIndent)
                 {
                     break;
                 }
 
-                tags.Add(NormalizeTag(item.Groups["tag"].Value));
+                // A code or comment span that begins on another line cannot be part of a body tag value.
+                while (rangeIndex < literal.Length && literal[rangeIndex].End <= itemStart)
+                {
+                    rangeIndex++;
+                }
+
+                if (rangeIndex < literal.Length && literal[rangeIndex].Start < itemStart + itemLine.Length
+                    && !IsQuotedBodyTag(item.Groups["tag"], itemStart, literal[rangeIndex]))
+                {
+                    break;
+                }
+
+                var tag = item.Groups["tag"];
+                var commentIndex = FindBodyComment(tag.Value);
+                if (commentIndex >= 0)
+                {
+                    AppendComment(comments, markdown, itemLine, itemStart, scan, tag.Index + commentIndex);
+                }
+
+                itemIndent ??= indentation;
+                tags.Add(NormalizeTag(tag.Value));
                 blockEnd = scan;
             }
 
-            blocks.Add(new Block(start, blockEnd, tags));
+            blocks.Add(new Block(start, blockEnd, tags, line[..(line.Length - line.TrimStart().Length)].ToString(),
+                comments.ToString()));
             position = blockEnd;
         }
 
@@ -219,7 +244,7 @@ internal static partial class MarkdownTagBlocks
             return;
         }
 
-        comments.Append(line[..(line.Length - line.TrimStart(' ').Length)]);
+        comments.Append(line[..(line.Length - line.TrimStart().Length)]);
         comments.Append(suffix[hash..]);
         comments.Append(markdown.AsSpan(start + line.Length, end - start - line.Length));
     }
@@ -227,7 +252,7 @@ internal static partial class MarkdownTagBlocks
     private static string NormalizeTag(string value)
     {
         var tag = value.Trim();
-        var commentIndex = tag.IndexOf(" #", StringComparison.Ordinal);
+        var commentIndex = FindBodyComment(tag);
         if (commentIndex >= 0)
         {
             tag = tag[..commentIndex].TrimEnd();
@@ -239,6 +264,28 @@ internal static partial class MarkdownTagBlocks
         }
 
         return tag.ToLowerInvariant();
+    }
+
+    private static int FindBodyComment(string value)
+    {
+        for (var index = 1; index < value.Length; index++)
+        {
+            if (value[index] == '#' && value[index - 1] is ' ' or '\t')
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsQuotedBodyTag(Group tag, int lineStart, MarkdownSourceRanges.LiteralRange range)
+    {
+        var value = tag.Value;
+        var comment = FindBodyComment(value);
+        var literal = (comment >= 0 ? value.AsSpan(0, comment) : value.AsSpan()).TrimEnd();
+        return literal.Length >= 2 && literal[0] == '`' && literal[^1] == '`'
+               && range.Start == lineStart + tag.Index && range.End == range.Start + literal.Length;
     }
 
     [GeneratedRegex(@"^[\t ]*tags[\t ]*:[\t ]*(?:#.*)?$", RegexOptions.IgnoreCase)]

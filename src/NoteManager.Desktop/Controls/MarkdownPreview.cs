@@ -5,6 +5,8 @@ using Avalonia.Controls;
 using Avalonia.Controls.Documents;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Markdig;
 using Markdig.Extensions.EmphasisExtras;
 using Markdig.Extensions.Tables;
@@ -37,8 +39,13 @@ public sealed class MarkdownPreview : Border
     private const double BodyLineHeight = 22;
     private const double CodeFontSize = 12.5;
     private const double ReadableWidth = 780;
+    private const int MaximumSourceLength = 128 * 1024;
+    private const int BackgroundParseLength = 8 * 1024;
+    private const int MaximumSyntaxNodes = 2_048;
+    private const int MaximumTableCells = 512;
 
     private string? _renderedMarkdown;
+    private CancellationTokenSource? _previewCancellation;
 
     public string? Markdown
     {
@@ -50,24 +57,126 @@ public sealed class MarkdownPreview : Border
     {
         base.OnPropertyChanged(change);
 
-        if ((change.Property == MarkdownProperty || change.Property == IsVisibleProperty)
-            && IsVisible
-            && !string.Equals(_renderedMarkdown, Markdown, StringComparison.Ordinal))
+        if (change.Property == MarkdownProperty || change.Property == IsVisibleProperty)
         {
-            _renderedMarkdown = Markdown;
-            if (string.IsNullOrEmpty(_renderedMarkdown))
+            RefreshPreview();
+        }
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        RefreshPreview();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ClearPreview();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RefreshPreview()
+    {
+        if (!IsVisible)
+        {
+            ClearPreview();
+            return;
+        }
+
+        var source = Markdown;
+        if (string.Equals(_renderedMarkdown, source, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ClearPreview();
+        _renderedMarkdown = source;
+        if (string.IsNullOrEmpty(source))
+        {
+            return;
+        }
+
+        if (source.Length > MaximumSourceLength)
+        {
+            ShowDocument(null);
+        }
+        else if (source.Length <= BackgroundParseLength)
+        {
+            ShowDocument(ParseBounded(source, CancellationToken.None));
+        }
+        else
+        {
+            var cancellation = new CancellationTokenSource();
+            _previewCancellation = cancellation;
+            _ = ParsePreviewAsync(source, cancellation);
+        }
+    }
+
+    private void ClearPreview()
+    {
+        _previewCancellation?.Cancel();
+        _previewCancellation?.Dispose();
+        _previewCancellation = null;
+        _renderedMarkdown = null;
+        Child = null;
+    }
+
+    private async Task ParsePreviewAsync(string source, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        try
+        {
+            var document = await Task.Run(() => ParseBounded(source, token), token).ConfigureAwait(false);
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                Child = null;
-            }
-            else
+                if (ReferenceEquals(_previewCancellation, cancellation))
+                {
+                    _previewCancellation = null;
+                    cancellation.Dispose();
+                    ShowDocument(document);
+                }
+            }, DispatcherPriority.Background, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // A different note or editor mode replaced this preview.
+        }
+    }
+
+    private static MarkdownDocument? ParseBounded(string source, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var document = MarkdownParser.Parse(source, Pipeline);
+        var nodes = 0;
+        var cells = 0;
+        foreach (var node in document.Descendants())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++nodes > MaximumSyntaxNodes || (node is TableCell && ++cells > MaximumTableCells))
             {
-                // Lines longer than ~90 characters are hard to track, so prose keeps a readable width.
-                var document = RenderBlocks(MarkdownParser.Parse(_renderedMarkdown, Pipeline));
-                document.MaxWidth = ReadableWidth;
-                document.HorizontalAlignment = HorizontalAlignment.Left;
-                Child = document;
+                return null;
             }
         }
+
+        return document;
+    }
+
+    private void ShowDocument(MarkdownDocument? document)
+    {
+        if (document is null)
+        {
+            Child = new TextBlock
+            {
+                Text = "This note is too large or complex to preview. Select Edit to read the Markdown source.",
+                TextWrapping = TextWrapping.Wrap
+            };
+            return;
+        }
+
+        var preview = RenderBlocks(document);
+        preview.MaxWidth = ReadableWidth;
+        preview.HorizontalAlignment = HorizontalAlignment.Left;
+        Child = preview;
     }
 
     private static StackPanel RenderBlocks(ContainerBlock blocks, double spacing = 10)
