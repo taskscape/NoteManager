@@ -9,13 +9,14 @@
         WindowStartupLocation="CenterOwner"
         Title="Confirm">
   <Grid RowDefinitions="Auto,Auto">
-    <Grid Margin="14,14,14,12"
+    <Grid Margin="16,16,16,14"
           ColumnDefinitions="Auto,*"
-          ColumnSpacing="9">
-      <Border Width="30"
-              Height="30"
+          ColumnSpacing="12">
+      <Border Width="32"
+              Height="32"
+              VerticalAlignment="Top"
               Background="#18D63C45"
-              CornerRadius="15">
+              CornerRadius="16">
         <icons:FluentIcon HorizontalAlignment="Center"
                           VerticalAlignment="Center"
                           Icon="Delete"
@@ -23,8 +24,7 @@
                           Foreground="{DynamicResource DangerBrush}" />
       </Border>
       <StackPanel Grid.Column="1" Spacing="4">
-        <TextBlock FontSize="15"
-                   FontWeight="SemiBold"
+        <TextBlock Classes="dialogTitle"
                    Text="Delete this note?" />
         <TextBlock x:Name="MessageText"
                    Classes="secondary"
@@ -32,7 +32,7 @@
       </StackPanel>
     </Grid>
     <Border Grid.Row="1"
-            Padding="14,8"
+            Padding="16,10"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">

@@ -1,41 +1,62 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="NoteManager.Desktop.Dialogs.PreferencesDialog"
-        Width="420"
+        Width="440"
         SizeToContent="Height"
         CanResize="False"
         ShowInTaskbar="False"
+        Background="{DynamicResource AppBackgroundBrush}"
         Title="Preferences"
         WindowStartupLocation="CenterOwner">
-  <StackPanel Margin="18" Spacing="12">
-    <TextBlock FontSize="16" FontWeight="SemiBold" Text="Markdown font" />
-    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" ColumnSpacing="12" RowSpacing="8">
-      <TextBlock VerticalAlignment="Center" Text="Font face" />
-      <ComboBox x:Name="MarkdownFontFamily"
-                Grid.Column="1"
-                HorizontalAlignment="Stretch"
-                AutomationProperties.AutomationId="MarkdownFontFamily"
-                AutomationProperties.Name="Font face" />
-      <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="Font size (pt)" />
-      <TextBox x:Name="MarkdownFontSize"
-               Grid.Row="1"
-               Grid.Column="1"
-               Width="100"
-               HorizontalAlignment="Left"
-               AutomationProperties.AutomationId="MarkdownFontSize"
-               AutomationProperties.Name="Font size in points" />
-    </Grid>
+  <Grid RowDefinitions="Auto,Auto">
+    <StackPanel Margin="16,14,16,16"
+                Spacing="12">
+      <StackPanel Spacing="3">
+        <TextBlock Classes="dialogTitle" Text="Markdown font" />
+        <TextBlock Classes="secondary"
+                   Text="Used when editing Markdown source. A fixed-width face keeps columns aligned."
+                   TextWrapping="Wrap" />
+      </StackPanel>
+      <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="10">
+        <TextBlock VerticalAlignment="Center" Text="Font face" />
+        <ComboBox x:Name="MarkdownFontFamily"
+                  Grid.Column="1"
+                  HorizontalAlignment="Stretch"
+                  AutomationProperties.AutomationId="MarkdownFontFamily"
+                  AutomationProperties.Name="Font face" />
+        <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="Font size (pt)" />
+        <TextBox x:Name="MarkdownFontSize"
+                 Grid.Row="1"
+                 Grid.Column="1"
+                 Width="100"
+                 HorizontalAlignment="Left"
+                 AutomationProperties.AutomationId="MarkdownFontSize"
+                 AutomationProperties.Name="Font size in points" />
+      </Grid>
 
-    <TextBlock x:Name="PreferencesError" IsVisible="False" TextWrapping="Wrap" />
-    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-      <Button Content="Cancel"
-              IsCancel="True"
-              AutomationProperties.AutomationId="CancelPreferencesButton"
-              Click="Cancel_OnClick" />
-      <Button Content="Save"
-              IsDefault="True"
-              AutomationProperties.AutomationId="SavePreferencesButton"
-              Click="Save_OnClick" />
+      <TextBlock x:Name="PreferencesError"
+                 Foreground="{DynamicResource DangerBrush}"
+                 IsVisible="False"
+                 TextWrapping="Wrap" />
     </StackPanel>
-  </StackPanel>
+
+    <Border Grid.Row="1"
+            Padding="16,10"
+            Background="{DynamicResource PanelBackgroundBrush}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="0,1,0,0">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
+        <Button Classes="command"
+                Content="Cancel"
+                IsCancel="True"
+                AutomationProperties.AutomationId="CancelPreferencesButton"
+                Click="Cancel_OnClick" />
+        <Button Classes="primary"
+                Content="Save"
+                IsDefault="True"
+                AutomationProperties.AutomationId="SavePreferencesButton"
+                Click="Save_OnClick" />
+      </StackPanel>
+    </Border>
+  </Grid>
 </Window>

@@ -32,6 +32,12 @@ public sealed class MarkdownPreview : Border
 
     private static readonly FontFamily CodeFont = new("Cascadia Mono, Menlo, Consolas, monospace");
 
+    // Reading typography: body size is unchanged, with roomier leading and a comfortable measure.
+    private const double BodyFontSize = 14;
+    private const double BodyLineHeight = 22;
+    private const double CodeFontSize = 12.5;
+    private const double ReadableWidth = 780;
+
     private string? _renderedMarkdown;
 
     public string? Markdown
@@ -49,13 +55,22 @@ public sealed class MarkdownPreview : Border
             && !string.Equals(_renderedMarkdown, Markdown, StringComparison.Ordinal))
         {
             _renderedMarkdown = Markdown;
-            Child = string.IsNullOrEmpty(_renderedMarkdown)
-                ? null
-                : RenderBlocks(MarkdownParser.Parse(_renderedMarkdown, Pipeline));
+            if (string.IsNullOrEmpty(_renderedMarkdown))
+            {
+                Child = null;
+            }
+            else
+            {
+                // Lines longer than ~90 characters are hard to track, so prose keeps a readable width.
+                var document = RenderBlocks(MarkdownParser.Parse(_renderedMarkdown, Pipeline));
+                document.MaxWidth = ReadableWidth;
+                document.HorizontalAlignment = HorizontalAlignment.Left;
+                Child = document;
+            }
         }
     }
 
-    private static StackPanel RenderBlocks(ContainerBlock blocks, double spacing = 8)
+    private static StackPanel RenderBlocks(ContainerBlock blocks, double spacing = 10)
     {
         var panel = new StackPanel { Spacing = spacing };
         foreach (var block in blocks)
@@ -64,9 +79,17 @@ public sealed class MarkdownPreview : Border
             {
                 case HeadingBlock heading:
                     var headingText = RenderText(heading.Inline);
-                    headingText.FontSize = Math.Max(14, 26 - (heading.Level * 3));
-                    headingText.FontWeight = FontWeight.SemiBold;
-                    headingText.Margin = new Thickness(0, 4, 0, 0);
+                    headingText.FontSize = heading.Level switch
+                    {
+                        1 => 22,
+                        2 => 18,
+                        3 => 16,
+                        _ => BodyFontSize
+                    };
+                    headingText.LineHeight = double.NaN;
+                    headingText.FontWeight = heading.Level == 1 ? FontWeight.Bold : FontWeight.SemiBold;
+                    // Space above a heading groups it with the text it introduces.
+                    headingText.Margin = new Thickness(0, panel.Children.Count == 0 ? 0 : heading.Level <= 2 ? 10 : 4, 0, 0);
                     AutomationProperties.SetHeadingLevel(headingText, heading.Level);
                     panel.Children.Add(headingText);
                     break;
@@ -80,10 +103,11 @@ public sealed class MarkdownPreview : Border
                     {
                         Text = code.Lines.ToString(),
                         FontFamily = CodeFont,
-                        FontSize = 13,
+                        FontSize = CodeFontSize,
+                        LineHeight = 19,
                         TextWrapping = TextWrapping.Wrap
                     };
-                    var codePanel = new Border { Child = codeText, Padding = new Thickness(8, 6), CornerRadius = new CornerRadius(4) };
+                    var codePanel = new Border { Child = codeText, Padding = new Thickness(12, 9), CornerRadius = new CornerRadius(6) };
                     codePanel.Bind(BackgroundProperty, codePanel.GetResourceObservable("SubtleSurfaceBrush"));
                     panel.Children.Add(codePanel);
                     break;
@@ -92,9 +116,10 @@ public sealed class MarkdownPreview : Border
                     {
                         Child = RenderBlocks(quote),
                         BorderThickness = new Thickness(3, 0, 0, 0),
-                        Padding = new Thickness(8, 0, 0, 0)
+                        Padding = new Thickness(14, 2, 0, 2)
                     };
                     quotePanel.Bind(BorderBrushProperty, quotePanel.GetResourceObservable("StrongBorderBrush"));
+                    quotePanel.Bind(TextElement.ForegroundProperty, quotePanel.GetResourceObservable("TextSecondaryBrush"));
                     panel.Children.Add(quotePanel);
                     break;
                 case ListBlock list:
@@ -104,7 +129,7 @@ public sealed class MarkdownPreview : Border
                     panel.Children.Add(RenderTable(table));
                     break;
                 case ThematicBreakBlock:
-                    var rule = new Border { Height = 1, Margin = new Thickness(0, 3) };
+                    var rule = new Border { Height = 1, Margin = new Thickness(0, 6) };
                     rule.Bind(BackgroundProperty, rule.GetResourceObservable("BorderBrush"));
                     panel.Children.Add(rule);
                     break;
@@ -116,17 +141,22 @@ public sealed class MarkdownPreview : Border
 
     private static StackPanel RenderList(ListBlock list)
     {
-        var panel = new StackPanel { Spacing = list.IsLoose ? 6 : 2 };
+        var panel = new StackPanel { Spacing = list.IsLoose ? 8 : 3 };
         long number = long.TryParse(list.OrderedStart, CultureInfo.InvariantCulture, out var start) ? start : 1;
         foreach (var item in list.OfType<ListItemBlock>())
         {
             var marker = new TextBlock
             {
                 Text = list.IsOrdered ? number.ToString(CultureInfo.InvariantCulture) + "." : "•",
-                FontSize = 14
+                FontSize = BodyFontSize,
+                LineHeight = BodyLineHeight,
+                // A fixed marker column keeps "9." and "10." items aligned.
+                MinWidth = list.IsOrdered ? 18 : 10,
+                TextAlignment = list.IsOrdered ? TextAlignment.Right : TextAlignment.Center
             };
+            marker.Bind(TextBlock.ForegroundProperty, marker.GetResourceObservable("TextSecondaryBrush"));
             var content = RenderBlocks(item);
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 7 };
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 8, Margin = new Thickness(2, 0, 0, 0) };
             Grid.SetColumn(content, 1);
             row.Children.Add(marker);
             row.Children.Add(content);
@@ -176,7 +206,7 @@ public sealed class MarkdownPreview : Border
                 var border = new Border
                 {
                     Child = content,
-                    Padding = new Thickness(7, 5),
+                    Padding = new Thickness(10, 6),
                     BorderThickness = new Thickness(columnIndex == 0 ? 1 : 0, rowIndex == 0 ? 1 : 0, 1, 1)
                 };
                 border.Bind(BorderBrushProperty, border.GetResourceObservable("BorderBrush"));
@@ -196,7 +226,7 @@ public sealed class MarkdownPreview : Border
 
     private static SelectableTextBlock RenderText(ContainerInline? source)
     {
-        var text = new SelectableTextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap };
+        var text = new SelectableTextBlock { FontSize = BodyFontSize, LineHeight = BodyLineHeight, TextWrapping = TextWrapping.Wrap };
         if (source is not null)
         {
             var inlines = text.Inlines!;
@@ -269,7 +299,7 @@ public sealed class MarkdownPreview : Border
                 {
                     Content = string.IsNullOrEmpty(text) ? url : text,
                     NavigateUri = uri,
-                    FontSize = 14,
+                    FontSize = BodyFontSize,
                     MinHeight = 0,
                     Padding = new Thickness(0),
                     VerticalContentAlignment = VerticalAlignment.Center

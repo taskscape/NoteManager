@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-labelledby="title">
+  <title id="title">NoteManager logo (32 px)</title>
+  <!-- Pixel-aligned version of NoteManager.svg for 30 and 32 px: every edge sits on the 32 px grid. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7268F7"/>
+      <stop offset=".5" stop-color="#5146E5"/>
+      <stop offset="1" stop-color="#3828AC"/>
+    </linearGradient>
+    <linearGradient id="bookmark" x1="0" y1="8" x2="0" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6FE6C6"/>
+      <stop offset="1" stop-color="#1FBF96"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#tile)"/>
+  <rect x="12" y="4" width="15" height="19" rx="2" fill="#BDB4FF"/>
+  <rect x="5" y="9" width="16" height="20" rx="2.5" fill="#1B1166" opacity=".3"/>
+  <rect x="5" y="8" width="16" height="20" rx="2.5" fill="#FFFFFF"/>
+  <rect x="8" y="11" width="5" height="2" rx="1" fill="#5146E5"/>
+  <rect x="8" y="18" width="10" height="1" fill="#7A71EC"/>
+  <rect x="8" y="21" width="10" height="1" fill="#7A71EC"/>
+  <rect x="8" y="24" width="6" height="1" fill="#7A71EC"/>
+  <path d="M15 8h4v8l-2-2-2 2Z" fill="url(#bookmark)"/>
+</svg>

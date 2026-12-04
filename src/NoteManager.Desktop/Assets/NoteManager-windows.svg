@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">NoteManager logo (Windows)</title>
+  <!-- Windows icon artwork for 36 px and larger: the drawing in NoteManager.svg on a full-bleed tile,
+       so the icon matches the visual size of other taskbar and Start icons. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7268F7"/>
+      <stop offset=".5" stop-color="#5146E5"/>
+      <stop offset="1" stop-color="#3626A8"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".16"/>
+      <stop offset=".5" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="back-page" x1="36" y1="17" x2="78" y2="73" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#CFC8FF"/>
+      <stop offset="1" stop-color="#9F92FF"/>
+    </linearGradient>
+    <linearGradient id="page" x1="22" y1="24" x2="66" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#ECEAFF"/>
+    </linearGradient>
+    <linearGradient id="bookmark" x1="49" y1="24" x2="60" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9AF3DA"/>
+      <stop offset="1" stop-color="#2FC59F"/>
+    </linearGradient>
+    <filter id="soft" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="1.1"/>
+    </filter>
+    <path id="tile-shape" d="M30 0H70C92 0 100 8 100 30V70C100 92 92 100 70 100H30C8 100 0 92 0 70V30C0 8 8 0 30 0Z"/>
+    <path id="bookmark-shape" d="M49 24h11v22.5l-5.5-4.4-5.5 4.4Z"/>
+  </defs>
+  <g transform="translate(2 2) scale(.96)">
+    <use href="#tile-shape" fill="url(#tile)"/>
+    <use href="#tile-shape" fill="url(#sheen)"/>
+    <rect x="36" y="17" width="42" height="56" rx="7" fill="url(#back-page)"/>
+    <rect x="22" y="26.5" width="44" height="60" rx="7" fill="#1B1166" opacity=".35" filter="url(#soft)"/>
+    <rect x="22" y="24" width="44" height="60" rx="7" fill="url(#page)"/>
+    <path d="M30 37h14" fill="none" stroke="#5146E5" stroke-width="4.6" stroke-linecap="round"/>
+    <path d="M30 54h28M30 64h28M30 74h18" fill="none" stroke="#968EF0" stroke-width="3.6" stroke-linecap="round"/>
+    <use href="#bookmark-shape" x="-.6" y="1.2" fill="#2A1E8C" opacity=".2"/>
+    <use href="#bookmark-shape" fill="url(#bookmark)"/>
+  </g>
+</svg>

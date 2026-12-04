@@ -110,8 +110,8 @@ public sealed class EmbeddedMediaVaultIndex
     }
 
     /// <summary>
-    /// Finds same-folder files whose basename corresponds exactly to either the
-    /// Markdown stem (note.pdf) or full Markdown name (note.md.pdf).
+    /// Finds corresponding files beside a Markdown note, including PDF Markdown
+    /// companions such as note.pdf.md for note.md.
     /// </summary>
     private EmbeddedMediaReference[] ResolveRelatedDocuments(
         string markdownFilePath)
@@ -142,12 +142,20 @@ public sealed class EmbeddedMediaVaultIndex
         foreach (var path in siblingPaths)
         {
             var extension = Path.GetExtension(path);
+            var candidateStem = Path.GetFileNameWithoutExtension(path);
             if (extension.Equals(".md", StringComparison.OrdinalIgnoreCase))
             {
+                var precedingExtension = Path.GetExtension(candidateStem);
+                if (precedingExtension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                    && MatchesSiblingName(path, noteFolder, Path.GetFileNameWithoutExtension(candidateStem),
+                        markdownStem, precedingExtension + extension))
+                {
+                    matches.Add((path, extension, UsesMarkdownStem: true));
+                }
+
                 continue;
             }
 
-            var candidateStem = Path.GetFileNameWithoutExtension(path);
             var usesMarkdownStem = MatchesSiblingName(path, noteFolder, candidateStem, markdownStem, extension);
             if (usesMarkdownStem || MatchesSiblingName(path, noteFolder, candidateStem, markdownFileName, extension))
             {

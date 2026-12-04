@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -77,6 +78,7 @@ public partial class MainWindow : Window
             NoteScrollViewer_OnPointerWheelChanged,
             RoutingStrategies.Tunnel,
             handledEventsToo: true);
+        NoteScrollViewer.LayoutUpdated += (_, _) => FitEditorSurfaceToPane();
         DragDrop.AddDragOverHandler(this, MainWindow_OnDragOver);
         DragDrop.AddDropHandler(this, MainWindow_OnDrop);
         // Editor handlers preserve the caret only for drops that actually land in the editor.
@@ -122,6 +124,32 @@ public partial class MainWindow : Window
                 NotesList.SetCurrentValue(ListBox.SelectedItemProperty, visibleSelection);
             }
         }, DispatcherPriority.Send);
+    }
+
+    private void FitEditorSurfaceToPane()
+    {
+        // A note without attachments gets an editor that reaches the bottom of the pane instead of
+        // leaving empty space below it. Notes with attachments keep the compact editor so the first
+        // attachment starts within view.
+        var minimumHeight = 0d;
+        if (DataContext is MainViewModel { SelectedNote: { IsMarkdownFile: true, EmbeddedMediaReferences.Length: 0 } }
+            && EditorSurface.IsEffectivelyVisible
+            && EditorSurface.TranslatePoint(default, NoteScrollContent) is { } origin)
+        {
+            // Desired sizes are used because the scroll presenter stretches its content to the viewport.
+            var trailingContentHeight = Math.Max(
+                0,
+                NoteScrollContent.DesiredSize.Height - origin.Y - EditorSurface.DesiredSize.Height);
+            minimumHeight = Math.Max(
+                0,
+                Math.Floor(NoteScrollViewer.Viewport.Height - origin.Y - trailingContentHeight));
+        }
+
+        // Only a real change is applied, so the layout pass this triggers settles immediately.
+        if (Math.Abs(EditorSurface.MinHeight - minimumHeight) >= 1)
+        {
+            EditorSurface.MinHeight = minimumHeight;
+        }
     }
 
     private void NoteScrollViewer_OnPointerWheelChanged(

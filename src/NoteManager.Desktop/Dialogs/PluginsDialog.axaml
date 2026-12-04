@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:icons="using:FluentIcons.Avalonia"
         x:Class="NoteManager.Desktop.Dialogs.PluginsDialog"
         Width="680"
         Height="460"
@@ -7,30 +8,53 @@
         MinHeight="360"
         CanResize="True"
         ShowInTaskbar="False"
+        Background="{DynamicResource AppBackgroundBrush}"
         Title="Plugins"
         WindowStartupLocation="CenterOwner">
-  <Grid Margin="14" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8">
-    <TextBlock FontSize="18"
-               FontWeight="SemiBold"
-               Text="Plugins" />
-    <StackPanel Grid.Row="1" Spacing="3">
-      <TextBlock Text="Activate optional functionality for the current notes folder." />
-      <TextBlock x:Name="VaultPathText"
-                 AutomationProperties.AutomationId="PluginVaultPath"
-                 Classes="secondary"
-                 TextWrapping="Wrap" />
-    </StackPanel>
+  <Grid RowDefinitions="Auto,*,Auto">
+    <Border Padding="16,14"
+            Background="{DynamicResource PanelBackgroundBrush}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="Auto,*"
+            ColumnSpacing="10">
+        <Border Width="32"
+                Height="32"
+                VerticalAlignment="Top"
+                Background="{DynamicResource SelectionSurfaceBrush}"
+                CornerRadius="16">
+          <icons:FluentIcon HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Icon="PuzzlePiece"
+                            IconSize="Size16"
+                            Foreground="{DynamicResource AccentTextBrush}" />
+        </Border>
+        <StackPanel Grid.Column="1" Spacing="3">
+          <TextBlock Classes="dialogTitle"
+                     Text="Plugins" />
+          <TextBlock Classes="secondary"
+                     Text="Activate optional functionality for the current notes folder."
+                     TextWrapping="Wrap" />
+          <TextBlock x:Name="VaultPathText"
+                     AutomationProperties.AutomationId="PluginVaultPath"
+                     Classes="meta"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Grid>
+    </Border>
 
-    <ScrollViewer Grid.Row="2">
+    <ScrollViewer Grid.Row="1"
+                  Padding="16,12">
       <ItemsControl x:Name="PluginItems">
         <ItemsControl.ItemTemplate>
           <DataTemplate>
-            <Border Margin="0,0,0,6"
-                    Padding="9,7"
+            <Border Margin="0,0,0,8"
+                    Padding="12,10"
+                    Background="{DynamicResource PanelBackgroundBrush}"
                     BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="8">
-              <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+              <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
                 <CheckBox VerticalAlignment="Center"
                           AutomationProperties.AutomationId="PluginActivationToggle"
                           AutomationProperties.Name="{Binding Name}"
@@ -38,21 +62,23 @@
                           IsEnabled="{Binding CanChangeActivation}"
                           Click="PluginActivation_OnClick" />
                 <StackPanel Grid.Column="1" Spacing="3">
-                  <StackPanel Orientation="Horizontal" Spacing="5">
-                    <TextBlock FontSize="12"
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock FontSize="{StaticResource ListTitleFontSize}"
                                FontWeight="SemiBold"
                                Text="{Binding Name}" />
                     <TextBlock VerticalAlignment="Center"
-                               Classes="secondary"
+                               Classes="meta"
                                Text="{Binding Version}" />
                   </StackPanel>
-                  <TextBlock Text="{Binding Description}"
+                  <TextBlock Classes="secondary"
+                             Text="{Binding Description}"
                              TextWrapping="Wrap" />
                 </StackPanel>
                 <TextBlock Grid.Column="2"
                            VerticalAlignment="Center"
                            AutomationProperties.AutomationId="PluginStatus"
                            Classes="secondary"
+                           FontSize="{StaticResource SmallUiFontSize}"
                            Text="{Binding Status}" />
               </Grid>
             </Border>
@@ -61,12 +87,19 @@
       </ItemsControl>
     </ScrollViewer>
 
-    <Button Grid.Row="3"
-            HorizontalAlignment="Right"
-            MinWidth="72"
-            AutomationProperties.AutomationId="ClosePluginsButton"
-            IsDefault="True"
-            Click="Close_OnClick"
-            Content="Close" />
+    <Border Grid.Row="2"
+            Padding="16,10"
+            Background="{DynamicResource PanelBackgroundBrush}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="0,1,0,0">
+      <Button HorizontalAlignment="Right"
+              MinWidth="80"
+              HorizontalContentAlignment="Center"
+              AutomationProperties.AutomationId="ClosePluginsButton"
+              Classes="primary"
+              IsDefault="True"
+              Click="Close_OnClick"
+              Content="Close" />
+    </Border>
   </Grid>
 </Window>

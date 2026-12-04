@@ -132,6 +132,47 @@ public sealed class EmbeddedMediaReferenceTests
         }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void LoadFolder_CorrespondingPdfAndPdfMarkdown_AreAttachedInOrder(
+        bool includePdf,
+        bool includePdfMarkdown)
+    {
+        var root = Directory.CreateTempSubdirectory("NoteManager.RelatedPdf").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "note.md"), "# Note");
+            File.WriteAllText(Path.Combine(root, "note.md.md"), "# Other note");
+            File.WriteAllText(Path.Combine(root, "note.docx.md"), "# Converted Word document");
+            File.WriteAllText(Path.Combine(root, "note-backup.pdf.md"), "# Backup note");
+            var nested = Directory.CreateDirectory(Path.Combine(root, "nested"));
+            File.WriteAllText(Path.Combine(nested.FullName, "note.pdf.md"), "# Other folder");
+
+            var expected = new List<(string FileName, EmbeddedMediaKind Kind)>();
+            if (includePdf)
+            {
+                File.WriteAllText(Path.Combine(root, "note.pdf"), "PDF");
+                expected.Add(("note.pdf", EmbeddedMediaKind.Pdf));
+            }
+
+            if (includePdfMarkdown)
+            {
+                File.WriteAllText(Path.Combine(root, "note.pdf.md"), "# Converted PDF");
+                expected.Add(("note.pdf.md", EmbeddedMediaKind.Document));
+            }
+
+            var note = MarkdownFolderService.LoadFolder(root).Notes.Single(note => note.FileName == "note.md");
+
+            Assert.Equal(expected, note.EmbeddedMediaReferences.Select(reference => (reference.FileName, reference.Kind)));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Ensures a related PDF already authored as an inline embed is rendered
     /// once rather than repeated by automatic sibling discovery.

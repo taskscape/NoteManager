@@ -14,7 +14,8 @@
         Title="NoteManager">
   <Window.Resources>
     <desktop:InverseBooleanConverter x:Key="NotBool" />
-    <x:Double x:Key="NoteTitleFontSize">18</x:Double>
+    <desktop:CountBadgeConverter x:Key="CountBadge" />
+    <x:Double x:Key="NoteTitleFontSize">21</x:Double>
     <x:Double x:Key="NoteContentFontSize">14</x:Double>
   </Window.Resources>
   <Window.Styles>
@@ -67,11 +68,11 @@
     </Menu>
 
     <Border Grid.Row="1"
-            Padding="9,4"
+            Padding="8,5"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="Auto,Auto,*,Auto"
+      <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto"
             ColumnSpacing="2">
         <Button Classes="command"
                 Command="{Binding NewNoteCommand}">
@@ -94,19 +95,33 @@
           </StackPanel>
         </Button>
         <Border Grid.Column="2"
+                Width="1"
+                Height="18"
                 Margin="8,0"
-                Padding="6,2"
                 VerticalAlignment="Center"
-                Background="Transparent">
-          <TextBlock MaxWidth="420"
+                Background="{DynamicResource BorderBrush}" />
+        <!-- The open folder reads as context for the toolbar, aligned with the commands it affects. -->
+        <Grid Grid.Column="3"
+              Margin="2,0,12,0"
+              VerticalAlignment="Center"
+              Background="Transparent"
+              ColumnDefinitions="Auto,*"
+              ColumnSpacing="6"
+              ToolTip.Tip="{Binding CurrentFolderPath}">
+          <icons:FluentIcon VerticalAlignment="Center"
+                            Icon="Folder"
+                            IconSize="Size16"
+                            Foreground="{DynamicResource TextTertiaryBrush}" />
+          <TextBlock Grid.Column="1"
+                     VerticalAlignment="Center"
                      Classes="secondary"
-                     FontSize="9"
+                     FontSize="{StaticResource SmallUiFontSize}"
                      Text="{Binding CurrentFolderPath}"
-                     TextTrimming="CharacterEllipsis" />
-        </Border>
+                     TextTrimming="PrefixCharacterEllipsis" />
+        </Grid>
 
         <Button x:Name="ShareToolbarButton"
-                Grid.Column="3"
+                Grid.Column="4"
                 Classes="command"
                 Click="Share_OnClick"
                 IsEnabled="{Binding CanPublishSelectedNote}">
@@ -123,13 +138,13 @@
       <Border Background="{DynamicResource RailBackgroundBrush}"
               BorderBrush="{DynamicResource BorderBrush}"
               BorderThickness="0,0,1,0">
-        <Grid Margin="9,10,8,8"
+        <Grid Margin="10,14,10,8"
               RowDefinitions="Auto,Auto,*">
           <TextBlock Classes="section"
-                     Margin="5,0,0,5"
+                     Margin="8,0,0,8"
                      Text="TAGS" />
           <Button Grid.Row="1"
-                  Margin="0,0,0,5"
+                  Margin="0,0,0,6"
                   HorizontalAlignment="Stretch"
                   HorizontalContentAlignment="Left"
                   Classes="command subtle"
@@ -146,12 +161,14 @@
               <DataTemplate>
                 <Grid AutomationProperties.Name="{Binding Label}"
                       ColumnDefinitions="*,Auto">
-                  <TextBlock Text="{Binding Label}"
+                  <TextBlock VerticalAlignment="Center"
+                             Text="{Binding Label}"
                              TextTrimming="CharacterEllipsis" />
                   <TextBlock Grid.Column="1"
-                             Margin="6,0,0,0"
-                             Classes="secondary"
-                             Text="{Binding Count}" />
+                             Margin="8,0,0,0"
+                             VerticalAlignment="Center"
+                             Classes="meta"
+                             Text="{Binding Count, Converter={StaticResource CountBadge}}" />
                 </Grid>
               </DataTemplate>
             </ListBox.ItemTemplate>
@@ -166,11 +183,11 @@
               Background="{DynamicResource PanelBackgroundBrush}"
               BorderBrush="{DynamicResource BorderBrush}"
               BorderThickness="0,0,1,0">
-        <Grid Margin="9,10,8,8"
+        <Grid Margin="10,10,10,8"
               RowDefinitions="Auto,Auto,*">
-          <Grid Margin="3,0,3,5"
+          <Grid Margin="4,0,0,8"
                 ColumnDefinitions="*,Auto,Auto">
-            <TextBlock FontSize="16"
+            <TextBlock FontSize="{StaticResource PaneTitleFontSize}"
                        FontWeight="SemiBold"
                        VerticalAlignment="Center"
                        Text="{Binding CenterHeading}"
@@ -179,7 +196,7 @@
                        Grid.Column="1"
                        VerticalAlignment="Center"
                        AutomationProperties.AutomationId="VisibleNoteCountText"
-                       Classes="secondary"
+                       Classes="meta"
                        Text="{Binding VisibleNoteCount}" />
             <Button x:Name="SortNotesButton"
                     Grid.Column="2"
@@ -237,9 +254,9 @@
           </Grid>
 
           <Grid Grid.Row="1"
-                Margin="0,0,0,6">
+                Margin="0,0,0,8">
             <TextBox x:Name="SearchBox"
-                     Padding="30,4,46,4"
+                     Padding="32,5,60,5"
                      AutomationProperties.AutomationId="SearchBox"
                      AutomationProperties.Name="{Binding SearchPlaceholderText}"
                      IsEnabled="{Binding IsSearchInputEnabled}"
@@ -247,21 +264,22 @@
                      PlaceholderText="{Binding SearchPlaceholderText}"
                      Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                      ToolTip.Tip="Use &quot;phrases&quot;, OR, -exclude, name:, tag:, path:, or body:. Prefix with ~ for best match." />
-            <icons:FluentIcon Margin="8,0,0,0"
+            <icons:FluentIcon Margin="10,0,0,0"
                               HorizontalAlignment="Left"
                               VerticalAlignment="Center"
                               IsHitTestVisible="False"
                               Icon="Search"
                               IconSize="Size16"
                               Foreground="{DynamicResource TextTertiaryBrush}" />
-            <TextBlock Margin="0,0,8,0"
-                       HorizontalAlignment="Right"
-                       VerticalAlignment="Center"
-                       IsHitTestVisible="False"
-                       Classes="tertiary"
-                       FontSize="{StaticResource SmallUiFontSize}"
-                       IsVisible="{Binding IsSearchShortcutVisible}"
-                       Text="Ctrl/⌘ F" />
+            <!-- Show the shortcut for the platform the user is on rather than both. -->
+            <Border Margin="0,0,7,0"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Center"
+                    Classes="keycap"
+                    IsHitTestVisible="False"
+                    IsVisible="{Binding IsSearchShortcutVisible}">
+              <TextBlock Text="{OnPlatform Default='Ctrl+F', macOS='⌘F'}" />
+            </Border>
             <ProgressBar Width="24"
                          Height="3"
                          Margin="0,0,8,0"
@@ -281,35 +299,35 @@
                      SelectedItem="{Binding SelectedNote, Mode=TwoWay}">
               <ListBox.ItemTemplate>
                 <DataTemplate>
-                  <!-- Row drops are handled by the row so an unselected note becomes the explicit PDF target. -->
-                  <Border Padding="0,0,0,5"
-                          AutomationProperties.Name="{Binding Title}"
-                          BorderBrush="{DynamicResource BorderBrush}"
-                          BorderThickness="0,0,0,1"
-                          DragDrop.DragOver="NoteRow_OnDragOver"
-                          DragDrop.Drop="NoteRow_OnDrop">
-                    <StackPanel Spacing="2">
-                      <TextBlock FontSize="11"
-                                 FontWeight="SemiBold"
-                                 Text="{Binding Title}"
-                                 TextTrimming="CharacterEllipsis" />
-                      <TextBlock Classes="secondary"
-                                 FontSize="9"
-                                 Text="{Binding Subtitle}"
-                                 TextTrimming="CharacterEllipsis" />
-                      <Grid ColumnDefinitions="*,Auto"
-                            ColumnSpacing="4">
-                        <TextBlock Classes="tertiary"
-                                   FontSize="{StaticResource SmallUiFontSize}"
-                                   Text="{Binding ModifiedAt}"
-                                   TextTrimming="CharacterEllipsis" />
-                        <TextBlock Grid.Column="1"
-                                   Classes="tertiary"
-                                   FontSize="{StaticResource SmallUiFontSize}"
-                                   Text="{Binding Size}" />
-                      </Grid>
-                    </StackPanel>
-                  </Border>
+                  <!-- Row drops are handled by the row so an unselected note becomes the explicit PDF target.
+                       Two lines per note, like a mail list: title and date, then tags/folder and size. -->
+                  <Grid AutomationProperties.Name="{Binding Title}"
+                        Background="Transparent"
+                        ColumnDefinitions="*,Auto"
+                        ColumnSpacing="10"
+                        RowDefinitions="Auto,Auto"
+                        RowSpacing="3"
+                        DragDrop.DragOver="NoteRow_OnDragOver"
+                        DragDrop.Drop="NoteRow_OnDrop">
+                    <TextBlock FontSize="{StaticResource ListTitleFontSize}"
+                               FontWeight="SemiBold"
+                               Text="{Binding Title}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1"
+                               VerticalAlignment="Center"
+                               Classes="meta"
+                               Text="{Binding ModifiedAt}" />
+                    <TextBlock Grid.Row="1"
+                               Classes="secondary"
+                               FontSize="{StaticResource SmallUiFontSize}"
+                               Text="{Binding Subtitle}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Row="1"
+                               Grid.Column="1"
+                               HorizontalAlignment="Right"
+                               Classes="meta"
+                               Text="{Binding Size}" />
+                  </Grid>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
@@ -322,7 +340,7 @@
                           Spacing="4">
                 <TextBlock AutomationProperties.AutomationId="NoSearchResultsText"
                            HorizontalAlignment="Center"
-                           FontSize="12.5"
+                           FontSize="{StaticResource ListTitleFontSize}"
                            FontWeight="SemiBold"
                            Text="No notes found" />
                 <TextBlock HorizontalAlignment="Center"
@@ -341,9 +359,9 @@
 
       <Border Grid.Column="4"
               Background="{DynamicResource AppBackgroundBrush}">
-        <Grid Margin="12,10,12,8"
+        <Grid Margin="16,12,10,8"
               RowDefinitions="Auto,*">
-          <Grid Margin="2,0,2,0"
+          <Grid Margin="0,0,6,0"
                 ColumnDefinitions="*,Auto">
             <StackPanel>
               <Grid>
@@ -374,7 +392,7 @@
                          KeyDown="SelectedNoteTitleEditor_OnKeyDown"
                          LostFocus="SelectedNoteTitleEditor_OnLostFocus" />
               </Grid>
-              <TextBlock Margin="0,3,0,0"
+              <TextBlock Margin="2,2,0,0"
                          Classes="secondary"
                          Text="{Binding SelectedNote.Subtitle}"
                          TextWrapping="Wrap" />
@@ -392,12 +410,14 @@
 
           <ScrollViewer x:Name="NoteScrollViewer"
                         Grid.Row="1"
-                        Margin="0,8,0,0"
+                        Margin="0,10,0,0"
                         AllowAutoHide="False"
                         AutomationProperties.AutomationId="NoteScrollViewer"
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Visible">
-            <StackPanel Spacing="7">
+            <StackPanel x:Name="NoteScrollContent"
+                        Margin="0,0,6,0"
+                        Spacing="8">
               <ItemsControl ItemsSource="{Binding SelectedNote.Tags}">
                 <ItemsControl.ItemsPanel>
                   <ItemsPanelTemplate>
@@ -406,10 +426,10 @@
                 </ItemsControl.ItemsPanel>
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
-                    <Border Margin="0,0,4,4"
-                            Padding="6,2"
+                    <Border Margin="0,0,5,4"
+                            Padding="8,2"
                             Background="{DynamicResource SelectionSurfaceBrush}"
-                            CornerRadius="8">
+                            CornerRadius="10">
                       <TextBlock Foreground="{DynamicResource AccentTextBrush}"
                                  FontSize="{StaticResource SmallUiFontSize}"
                                  FontWeight="Medium"
@@ -497,11 +517,14 @@
                     </Button>
                   </StackPanel>
                 </Border>
-                <Border Classes="surface"
-                        Padding="5,4">
-                  <StackPanel>
-                    <Grid Margin="0,0,0,3" ColumnDefinitions="*,Auto">
-                      <StackPanel Orientation="Horizontal" Spacing="4">
+                <!-- The code-behind stretches this surface to the bottom of the pane for notes
+                     without attachments, so short notes don't leave an empty half window. -->
+                <Border x:Name="EditorSurface"
+                        Classes="surface"
+                        Padding="6">
+                  <Grid RowDefinitions="Auto,*,Auto">
+                    <Grid Margin="0,0,0,6" ColumnDefinitions="*,Auto">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
                         <Button Classes="editorAction"
                                 Classes.selected="{Binding !IsEditingMarkdown}"
                                 AutomationProperties.AutomationId="NoteViewButton"
@@ -536,8 +559,9 @@
                         </StackPanel>
                       </Button>
                     </Grid>
-                    <controls:MarkdownPreview MinHeight="430"
-                                              Padding="11,8"
+                    <controls:MarkdownPreview Grid.Row="1"
+                                              MinHeight="430"
+                                              Padding="20,14"
                                               Background="{DynamicResource PanelBackgroundBrush}"
                                               BorderBrush="{DynamicResource BorderBrush}"
                                               BorderThickness="1"
@@ -549,9 +573,10 @@
                                               IsVisible="{Binding !IsEditingMarkdown}"
                                               Markdown="{Binding SelectedNote.PlainTextContent}" />
                     <TextBox x:Name="MarkdownEditor"
+                             Grid.Row="1"
                              Classes="markdownSource"
                              MinHeight="430"
-                             Padding="11,8"
+                             Padding="20,14"
                              AcceptsReturn="True"
                              Background="{DynamicResource PanelBackgroundBrush}"
                              BorderBrush="{DynamicResource BorderBrush}"
@@ -562,7 +587,8 @@
                              TextWrapping="Wrap"
                              VerticalContentAlignment="Top"
                              Text="{Binding SelectedNote.PlainTextContent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                    <Button Margin="0,3,0,0"
+                    <Button Grid.Row="2"
+                            Margin="0,6,0,0"
                             HorizontalAlignment="Right"
                             Classes="editorAction"
                             Click="ImportPdf_OnClick"
@@ -575,23 +601,23 @@
                                    Text="Import PDF" />
                       </StackPanel>
                     </Button>
-                  </StackPanel>
+                  </Grid>
                 </Border>
               </StackPanel>
 
               <StackPanel IsVisible="{Binding SelectedNote.IsMarkdownFile, Converter={StaticResource NotBool}}">
                 <TextBlock Classes="section"
                            Text="{Binding SelectedNote.DocumentHeading}" />
-                <TextBlock Margin="0,4,0,6"
-                           FontSize="13.5"
+                <TextBlock Margin="0,4,0,8"
+                           FontSize="15"
                            FontWeight="SemiBold"
                            Text="{Binding SelectedNote.DocumentSubheading}" />
                 <ItemsControl ItemsSource="{Binding SelectedNote.Paragraphs}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                      <TextBlock Margin="0,0,0,6"
+                      <TextBlock Margin="0,0,0,8"
                                  FontSize="{StaticResource NoteContentFontSize}"
-                                 LineHeight="19"
+                                 LineHeight="21"
                                  Text="{Binding}"
                                  TextWrapping="Wrap" />
                     </DataTemplate>
@@ -617,13 +643,13 @@
     </Grid>
 
     <Border Grid.Row="3"
-            MinHeight="24"
-            Padding="9,2"
+            MinHeight="26"
+            Padding="10,3"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="Auto,*,Auto"
-            ColumnSpacing="5">
+            ColumnSpacing="6">
         <icons:FluentIcon VerticalAlignment="Center"
                           Icon="CheckmarkCircle"
                           IconSize="Size16"
@@ -632,16 +658,15 @@
                    x:Name="StatusText"
                    VerticalAlignment="Center"
                    AutomationProperties.AutomationId="StatusText"
+                   Classes="secondary"
                    FontSize="{StaticResource SmallUiFontSize}"
                    Text="{Binding StatusText}"
                    TextTrimming="CharacterEllipsis" />
         <StackPanel Grid.Column="2"
                     VerticalAlignment="Center"
                     Orientation="Horizontal"
-                    Spacing="5">
-          <Border Padding="5,2"
-                  Background="{DynamicResource SubtleSurfaceBrush}"
-                  CornerRadius="5"
+                    Spacing="6">
+          <Border Classes="chip"
                   IsVisible="{Binding IsGitStatusVisible}">
             <TextBlock x:Name="GitStatusText"
                        AutomationProperties.AutomationId="GitStatusText"
@@ -649,9 +674,7 @@
                        FontSize="{StaticResource SmallUiFontSize}"
                        Text="{Binding GitStatusText}" />
           </Border>
-          <Border Padding="5,2"
-                  Background="{DynamicResource SubtleSurfaceBrush}"
-                  CornerRadius="5">
+          <Border Classes="chip">
             <TextBlock x:Name="SearchIndexStatusText"
                        AutomationProperties.AutomationId="SearchIndexStatusText"
                        Classes="secondary"

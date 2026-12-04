@@ -19,7 +19,7 @@
     <Border Padding="16,14"
             Background="{DynamicResource PanelBackgroundBrush}">
       <Grid ColumnDefinitions="Auto,*"
-            ColumnSpacing="9">
+            ColumnSpacing="12">
         <Border Width="32"
                 Height="32"
                 VerticalAlignment="Top"
@@ -34,8 +34,7 @@
 
         <StackPanel Grid.Column="1"
                     Spacing="4">
-          <TextBlock FontSize="16"
-                     FontWeight="SemiBold"
+          <TextBlock Classes="dialogTitle"
                      Text="Publish public link" />
           <TextBlock Classes="secondary"
                      Text="Create a public link for this note and copy it to the clipboard."
@@ -49,9 +48,9 @@
           <TextBlock Classes="secondary"
                      Text="{Binding PublishAttachmentSummary}"
                      TextWrapping="Wrap" />
-          <Border Padding="6,4"
+          <Border Padding="8,6"
                   Background="{DynamicResource SubtleSurfaceBrush}"
-                  CornerRadius="5">
+                  CornerRadius="6">
             <ScrollViewer MaxHeight="100">
               <ItemsControl ItemsSource="{Binding PublishAttachments}">
                 <ItemsControl.ItemTemplate>
@@ -79,7 +78,7 @@
     </Border>
 
     <Border Grid.Row="1"
-            Padding="14,8"
+            Padding="16,10"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">

@@ -53,8 +53,13 @@
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
 
-      <x:Double x:Key="ControlContentThemeFontSize">10.5</x:Double>
-      <x:Double x:Key="SmallUiFontSize">8.25</x:Double>
+      <!-- Type scale. Inter has a tall x-height, so 12.5 reads like a 13 px system UI font
+           while keeping the dense layout; nothing in the chrome goes below 11 px. -->
+      <x:Double x:Key="ControlContentThemeFontSize">12.5</x:Double>
+      <x:Double x:Key="SmallUiFontSize">11</x:Double>
+      <x:Double x:Key="ListTitleFontSize">13</x:Double>
+      <x:Double x:Key="PaneTitleFontSize">16</x:Double>
+      <x:Double x:Key="DialogTitleFontSize">16</x:Double>
       <x:Double x:Key="TextControlPlaceholderOpacity">1</x:Double>
       <Color x:Key="AccentColor">#5146E5</Color>
       <Color x:Key="AccentHoverColor">#4338CA</Color>
@@ -78,8 +83,8 @@
     </Style>
 
     <Style Selector="Button">
-      <Setter Property="MinHeight" Value="26" />
-      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Padding" Value="10,4" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="FontWeight" Value="Medium" />
     </Style>
@@ -98,7 +103,7 @@
     <Style Selector="Button.command">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Padding" Value="7,4" />
+      <Setter Property="Padding" Value="8,4" />
       <Setter Property="CornerRadius" Value="7" />
     </Style>
 
@@ -125,18 +130,18 @@
     </Style>
 
     <Style Selector="Button.icon">
-      <Setter Property="Width" Value="26" />
+      <Setter Property="Width" Value="28" />
       <Setter Property="Padding" Value="0" />
     </Style>
 
     <Style Selector="Button.editorAction">
-      <Setter Property="MinHeight" Value="22" />
-      <Setter Property="Padding" Value="6,3" />
+      <Setter Property="MinHeight" Value="26" />
+      <Setter Property="Padding" Value="8,3" />
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="CornerRadius" Value="6" />
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-      <Setter Property="FontSize" Value="9" />
+      <Setter Property="FontSize" Value="12" />
       <Setter Property="FontWeight" Value="Medium" />
     </Style>
 
@@ -165,8 +170,8 @@
     </Style>
 
     <Style Selector="TextBox">
-      <Setter Property="MinHeight" Value="28" />
-      <Setter Property="Padding" Value="7,4" />
+      <Setter Property="MinHeight" Value="30" />
+      <Setter Property="Padding" Value="8,5" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderBrush" Value="{DynamicResource StrongBorderBrush}" />
       <Setter Property="Background" Value="{DynamicResource PanelBackgroundBrush}" />
@@ -181,7 +186,7 @@
     <Style Selector="TextBlock.section">
       <Setter Property="FontSize" Value="{StaticResource SmallUiFontSize}" />
       <Setter Property="FontWeight" Value="SemiBold" />
-      <Setter Property="LetterSpacing" Value="0.7" />
+      <Setter Property="LetterSpacing" Value="0.8" />
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     </Style>
 
@@ -191,6 +196,39 @@
 
     <Style Selector="TextBlock.tertiary">
       <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}" />
+    </Style>
+
+    <!-- Small metadata (dates, sizes, counts, status) shares one size and colour. -->
+    <Style Selector="TextBlock.meta">
+      <Setter Property="FontSize" Value="{StaticResource SmallUiFontSize}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}" />
+    </Style>
+
+    <Style Selector="TextBlock.dialogTitle">
+      <Setter Property="FontSize" Value="{StaticResource DialogTitleFontSize}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <!-- Keyboard shortcut hint drawn as a key cap. -->
+    <Style Selector="Border.keycap">
+      <Setter Property="Padding" Value="5,1" />
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+    </Style>
+
+    <Style Selector="Border.keycap > TextBlock">
+      <Setter Property="FontSize" Value="10.5" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}" />
+    </Style>
+
+    <!-- Status-bar and tag chips. -->
+    <Style Selector="Border.chip">
+      <Setter Property="Padding" Value="7,2" />
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="CornerRadius" Value="9" />
     </Style>
 
     <Style Selector="Border.surface">
@@ -212,9 +250,9 @@
     </Style>
 
     <Style Selector="ListBox.rail > ListBoxItem">
-      <Setter Property="MinHeight" Value="27" />
+      <Setter Property="MinHeight" Value="28" />
       <Setter Property="Margin" Value="0,1" />
-      <Setter Property="Padding" Value="7,4" />
+      <Setter Property="Padding" Value="8,4" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderThickness" Value="3,0,0,0" />
@@ -222,8 +260,8 @@
     </Style>
 
     <Style Selector="ListBox.notes > ListBoxItem">
-      <Setter Property="Margin" Value="0" />
-      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="Margin" Value="0,0,0,2" />
+      <Setter Property="Padding" Value="10,7" />
       <Setter Property="CornerRadius" Value="7" />
       <Setter Property="BorderThickness" Value="3,0,0,0" />
       <Setter Property="BorderBrush" Value="Transparent" />

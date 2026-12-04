@@ -9,13 +9,12 @@
         WindowStartupLocation="CenterOwner"
         Title="Assign tags">
   <Grid RowDefinitions="Auto,*,Auto">
-    <Border Padding="14,12"
+    <Border Padding="16,14"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,0,0,1">
-      <StackPanel Spacing="4">
-        <TextBlock FontSize="16"
-                   FontWeight="SemiBold"
+      <StackPanel Spacing="3">
+        <TextBlock Classes="dialogTitle"
                    Text="Organize note" />
         <TextBlock x:Name="HeadingText"
                    Classes="secondary"
@@ -24,15 +23,15 @@
     </Border>
 
     <Grid Grid.Row="1"
-          Margin="14,10"
+          Margin="16,12"
           RowDefinitions="Auto,*,Auto,Auto"
-          RowSpacing="7">
+          RowSpacing="10">
       <Grid>
         <TextBox x:Name="SearchBox"
-                 Padding="30,4,8,4"
+                 Padding="32,5,8,5"
                  PlaceholderText="Filter tags"
                  TextChanged="SearchBox_OnTextChanged" />
-        <icons:FluentIcon Margin="8,0,0,0"
+        <icons:FluentIcon Margin="10,0,0,0"
                           HorizontalAlignment="Left"
                           VerticalAlignment="Center"
                           IsHitTestVisible="False"
@@ -43,11 +42,11 @@
       <Border Grid.Row="1"
               Classes="surface"
               ClipToBounds="True">
-      <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <ScrollViewer Padding="0,4" VerticalScrollBarVisibility="Auto">
         <ItemsControl x:Name="TagItems">
           <ItemsControl.ItemTemplate>
             <DataTemplate>
-              <CheckBox Margin="8,1"
+              <CheckBox Margin="10,0"
                         Content="{Binding Name}"
                         IsChecked="{Binding IsSelected, Mode=TwoWay}" />
             </DataTemplate>
@@ -55,7 +54,7 @@
         </ItemsControl>
       </ScrollViewer>
       </Border>
-      <StackPanel Grid.Row="2" Spacing="4">
+      <StackPanel Grid.Row="2" Spacing="6">
         <TextBlock Classes="section" Text="ADD NEW TAGS" />
         <TextBox x:Name="NewTagsBox"
                  PlaceholderText="Separate tags with spaces, commas, or semicolons" />
@@ -67,7 +66,7 @@
     </Grid>
 
     <Border Grid.Row="2"
-            Padding="14,8"
+            Padding="16,10"
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
