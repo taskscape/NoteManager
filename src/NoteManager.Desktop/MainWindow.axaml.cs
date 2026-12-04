@@ -343,7 +343,7 @@ public partial class MainWindow : Window
         }
 
         var contentAtPickerOpen = note.PlainTextContent;
-        var caret = MarkdownEditor.CaretIndex;
+        var caret = ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : contentAtPickerOpen.Length;
         var paths = await PickPdfPathsAsync("Import PDF into note");
 
         if (paths.Length > 0)
@@ -522,6 +522,15 @@ public partial class MainWindow : Window
            && Path.GetExtension(path).Equals(
                ".pdf",
                StringComparison.OrdinalIgnoreCase);
+
+    private void ViewMarkdown_OnClick(object? sender, RoutedEventArgs e)
+        => ViewModel.IsEditingMarkdown = false;
+
+    private void EditMarkdown_OnClick(object? sender, RoutedEventArgs e)
+    {
+        ViewModel.IsEditingMarkdown = true;
+        MarkdownEditor.Focus();
+    }
 
     private async void Tags_OnClick(object? sender, RoutedEventArgs e)
     {
@@ -850,7 +859,7 @@ public partial class MainWindow : Window
                     await ViewModel.ImportPdfFilesAsync(
                         note,
                         [pdfPath],
-                        MarkdownEditor.CaretIndex);
+                        ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : null);
                 },
                 cancellationToken),
             cancellationToken => RunOnUiThreadAsync(

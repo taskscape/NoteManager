@@ -35,6 +35,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private NoteSearchMode? _activeSearchMode;
     private string _searchText = string.Empty;
     private NoteItem? _selectedNote;
+    private bool _isEditingMarkdown;
     private NavigationItem? _selectedNavigationItem;
     private bool _isSharePanelOpen;
     private bool _isSynced;
@@ -368,6 +369,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 RefreshTagsAndFilteredNotes();
             }
         }
+    }
+
+    public bool IsEditingMarkdown
+    {
+        get => _isEditingMarkdown;
+        set => SetProperty(ref _isEditingMarkdown, value);
     }
 
     public NavigationItem? SelectedNavigationItem
@@ -934,6 +941,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 SearchText = string.Empty;
                 ClearTagFilter();
                 SelectedNote = currentNote;
+                IsEditingMarkdown = true;
                 SetStatus($"Created {note.FileName}");
             }
 

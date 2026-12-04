@@ -23,6 +23,10 @@
       <Setter Property="FontFamily" Value="{DynamicResource MarkdownFontFamily}" />
       <Setter Property="FontSize" Value="{DynamicResource MarkdownFontSize}" />
     </Style>
+    <Style Selector="Button.editorAction.selected">
+      <Setter Property="Background" Value="{DynamicResource SelectionSurfaceBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
   </Window.Styles>
 
   <Grid RowDefinitions="Auto,Auto,*,Auto">
@@ -496,19 +500,54 @@
                 <Border Classes="surface"
                         Padding="5,4">
                   <StackPanel>
-                    <Button Margin="0,0,0,3"
-                            HorizontalAlignment="Right"
-                            Classes="editorAction"
-                            Click="Tags_OnClick"
-                            IsEnabled="{Binding CanAssignTags}"
-                            ToolTip.Tip="Assign tags to this note">
+                    <Grid Margin="0,0,0,3" ColumnDefinitions="*,Auto">
                       <StackPanel Orientation="Horizontal" Spacing="4">
-                        <icons:FluentIcon Icon="Tag"
-                                          IconSize="Size16" />
-                        <TextBlock VerticalAlignment="Center"
-                                   Text="Tags" />
+                        <Button Classes="editorAction"
+                                Classes.selected="{Binding !IsEditingMarkdown}"
+                                AutomationProperties.AutomationId="NoteViewButton"
+                                AutomationProperties.Name="View"
+                                Click="ViewMarkdown_OnClick">
+                          <StackPanel Orientation="Horizontal" Spacing="4">
+                            <icons:FluentIcon Icon="Eye" IconSize="Size16" />
+                            <TextBlock VerticalAlignment="Center" Text="View" />
+                          </StackPanel>
+                        </Button>
+                        <Button Classes="editorAction"
+                                Classes.selected="{Binding IsEditingMarkdown}"
+                                AutomationProperties.AutomationId="NoteEditButton"
+                                AutomationProperties.Name="Edit"
+                                Click="EditMarkdown_OnClick">
+                          <StackPanel Orientation="Horizontal" Spacing="4">
+                            <icons:FluentIcon Icon="Edit" IconSize="Size16" />
+                            <TextBlock VerticalAlignment="Center" Text="Edit" />
+                          </StackPanel>
+                        </Button>
                       </StackPanel>
-                    </Button>
+                      <Button Grid.Column="1"
+                              Classes="editorAction"
+                              Click="Tags_OnClick"
+                              IsEnabled="{Binding CanAssignTags}"
+                              ToolTip.Tip="Assign tags to this note">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                          <icons:FluentIcon Icon="Tag"
+                                            IconSize="Size16" />
+                          <TextBlock VerticalAlignment="Center"
+                                     Text="Tags" />
+                        </StackPanel>
+                      </Button>
+                    </Grid>
+                    <controls:MarkdownPreview MinHeight="430"
+                                              Padding="11,8"
+                                              Background="{DynamicResource PanelBackgroundBrush}"
+                                              BorderBrush="{DynamicResource BorderBrush}"
+                                              BorderThickness="1"
+                                              CornerRadius="7"
+                                              AutomationProperties.AccessibilityView="Content"
+                                              AutomationProperties.AutomationId="NoteMarkdownPreview"
+                                              AutomationProperties.ControlTypeOverride="Group"
+                                              AutomationProperties.Name="Markdown preview"
+                                              IsVisible="{Binding !IsEditingMarkdown}"
+                                              Markdown="{Binding SelectedNote.PlainTextContent}" />
                     <TextBox x:Name="MarkdownEditor"
                              Classes="markdownSource"
                              MinHeight="430"
@@ -519,6 +558,7 @@
                              CornerRadius="7"
                              AutomationProperties.AutomationId="MarkdownEditor"
                              IsEnabled="{Binding CanEditSelectedNote}"
+                             IsVisible="{Binding IsEditingMarkdown}"
                              TextWrapping="Wrap"
                              VerticalContentAlignment="Top"
                              Text="{Binding SelectedNote.PlainTextContent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
