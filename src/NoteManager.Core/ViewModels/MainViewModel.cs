@@ -61,7 +61,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private EmbeddedMediaVaultIndex? _mediaIndex;
     // Tracks drafts whose authorized deletion is in flight so navigation cannot autosave them back to disk.
     private readonly HashSet<NoteItem> _deletingNotes = [];
-    private readonly Dictionary<NoteItem, List<ImportedPdf>> _pendingPdfCopies = [];
+    private readonly Dictionary<NoteItem, List<ImportedAttachment>> _pendingAttachmentCopies = [];
     // Changes only when the active vault changes, so same-vault work can outlive index restarts.
     private long _vaultGeneration;
     // Identifies individual index runs without changing the active vault's identity.
@@ -1131,7 +1131,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _vaultContentsVersion++;
         _allNotes.Remove(operation.Note);
         ClearSaveConflict(operation.Note);
-        FinishPdfImports(operation.Note, string.Empty);
+        FinishAttachmentImports(operation.Note, string.Empty);
         var selectedFilterKey = SelectedNavigationItem?.FilterKey ?? AllNotesFilterKey;
         RebuildTagNavigation();
         // Preserve the current filter when it still exists, otherwise return to a valid vault-wide filter.
@@ -1170,12 +1170,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public bool CanTargetPdfNote(NoteItem? note)
+        => CanTargetAttachmentNote(note);
+
+    public bool CanTargetAttachmentNote(NoteItem? note)
         => note is { IsMarkdownFile: true }
            && _allNotes.Contains(note)
            && CanDeleteNote(note);
 
     public bool CanImportPdfIntoNote(NoteItem? note)
-        => note is { IsContentLoaded: true } && CanTargetPdfNote(note);
+        => CanImportAttachmentsIntoNote(note);
+
+    public bool CanImportAttachmentsIntoNote(NoteItem? note)
+        => note is { IsContentLoaded: true } && CanTargetAttachmentNote(note);
 
     public bool CanImportPdfDocuments
         => IsFolderMode && !string.IsNullOrWhiteSpace(CurrentFolderPath);
@@ -1185,7 +1191,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(sourcePaths);
 
-        var pdfPaths = PdfDropImportService.GetSourcePdfPaths(sourcePaths);
+        var pdfPaths = AttachmentDropImportService.GetSourcePaths(sourcePaths, pdfOnly: true);
         if (pdfPaths.Length == 0)
         {
             SetStatus("Select one or more PDF files to import as documents");
@@ -1214,10 +1220,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     ? $"Importing {Path.GetFileName(pdfPaths[0])} for conversion…"
                     : $"Importing {pdfPaths.Length:N0} PDF documents for conversion…");
             // Do not create a Markdown embed here: the converter owns the new document's Markdown counterpart.
-            var importedPdfs = await CopyPdfFilesAsync(pdfPaths, folderPath, markdownFilePath: null);
+            var importedPdfs = await CopyAttachmentFilesAsync(
+                pdfPaths, folderPath, markdownFilePath: null, pdfOnly: true);
             if (!IsCurrentVault(folderPath, vaultGeneration))
             {
-                DiscardUnreferencedPdfCopies(importedPdfs, folderPath);
+                DiscardUnreferencedAttachmentCopies(importedPdfs, folderPath);
                 // A user-requested import must explain why its owned copy was rolled back.
                 SetStatus("PDF import cancelled because the notes folder changed while the PDF was being copied.");
                 return [];
@@ -1228,7 +1235,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 copiedCount == 0
                     ? $"Imported {importedPdfs.Length:N0} PDF document(s) for conversion"
                     : $"Imported {importedPdfs.Length:N0} PDF document(s); {copiedCount:N0} copied to the folder root");
-            return importedPdfs;
+            return importedPdfs.Select(attachment => attachment.ToImportedPdf()).ToArray();
         }
         catch (Exception exception) when (
             exception is IOException
@@ -1251,7 +1258,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         int? insertionIndex)
     {
         ArgumentNullException.ThrowIfNull(targetNote);
-        return ImportPdfFilesCoreAsync(targetNote, sourcePaths, insertionIndex, contentAtPicker: null);
+        return ImportAttachmentsIntoNoteAsync(
+            targetNote, sourcePaths, insertionIndex, contentAtPicker: null, pdfOnly: true);
+    }
+
+    public Task ImportDroppedAttachmentsAsync(
+        NoteItem targetNote,
+        IReadOnlyList<string> sourcePaths,
+        int? insertionIndex)
+    {
+        ArgumentNullException.ThrowIfNull(targetNote);
+        return ImportAttachmentsIntoNoteAsync(
+            targetNote, sourcePaths, insertionIndex, contentAtPicker: null, pdfOnly: false);
     }
 
     public Task ImportPdfFilesAsync(
@@ -1259,32 +1277,50 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IReadOnlyList<string> sourcePaths,
         int insertionIndex,
         string contentAtPicker)
+        => ImportPickedFilesAsync(target, sourcePaths, insertionIndex, contentAtPicker, pdfOnly: true);
+
+    public Task ImportPickedAttachmentsAsync(
+        NoteOperationTarget target,
+        IReadOnlyList<string> sourcePaths,
+        int insertionIndex,
+        string contentAtPicker)
+        => ImportPickedFilesAsync(target, sourcePaths, insertionIndex, contentAtPicker, pdfOnly: false);
+
+    private Task ImportPickedFilesAsync(
+        NoteOperationTarget target,
+        IReadOnlyList<string> sourcePaths,
+        int insertionIndex,
+        string contentAtPicker,
+        bool pdfOnly)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(contentAtPicker);
-        return TryResolveCurrentNoteTarget(target, "PDF import", out var note)
-            ? ImportPdfFilesCoreAsync(note, sourcePaths, insertionIndex, contentAtPicker)
+        return TryResolveCurrentNoteTarget(target, pdfOnly ? "PDF import" : "Attachment import", out var note)
+            ? ImportAttachmentsIntoNoteAsync(note, sourcePaths, insertionIndex, contentAtPicker, pdfOnly)
             : Task.CompletedTask;
     }
 
-    private async Task ImportPdfFilesCoreAsync(
+    private async Task ImportAttachmentsIntoNoteAsync(
         NoteItem targetNote,
         IReadOnlyList<string> sourcePaths,
         int? insertionIndex,
-        string? contentAtPicker)
+        string? contentAtPicker,
+        bool pdfOnly)
     {
         ArgumentNullException.ThrowIfNull(sourcePaths);
 
-        var pdfPaths = PdfDropImportService.GetSourcePdfPaths(sourcePaths);
-        if (pdfPaths.Length == 0)
+        var attachmentPaths = AttachmentDropImportService.GetSourcePaths(sourcePaths, pdfOnly);
+        if (attachmentPaths.Length == 0)
         {
-            SetStatus("Drop one or more PDF files to embed them in a note");
+            SetStatus(pdfOnly
+                ? "Drop one or more PDF files to embed them in a note"
+                : "Choose PDF, Word, Excel, or PowerPoint files to attach to a note");
             return;
         }
 
-        if (!CanTargetPdfNote(targetNote))
+        if (!CanTargetAttachmentNote(targetNote))
         {
-            SetStatus("Select a Markdown note inside the open folder before dropping a PDF");
+            SetStatus("Select a Markdown note inside the open folder before dropping files");
             return;
         }
 
@@ -1293,6 +1329,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var attachmentDescription = pdfOnly ? "PDF" : "attachment";
         try
         {
             if (!ReferenceEquals(SelectedNote, targetNote))
@@ -1306,7 +1343,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             if (!targetNote.IsContentLoaded)
             {
-                SetStatus($"Could not embed the PDF because {targetNote.FileName} could not be read.");
+                SetStatus($"Could not embed the {attachmentDescription} because {targetNote.FileName} could not be read.");
                 return;
             }
 
@@ -1317,59 +1354,62 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             var vaultGeneration = _vaultGeneration;
 
             SetStatus(
-                pdfPaths.Length == 1
-                    ? $"Importing {Path.GetFileName(pdfPaths[0])}…"
-                    : $"Importing {pdfPaths.Length:N0} PDF files…");
-            var importedPdfs = await CopyPdfFilesAsync(pdfPaths, folderPath, targetPath);
+                attachmentPaths.Length == 1
+                    ? $"Importing {Path.GetFileName(attachmentPaths[0])}…"
+                    : $"Importing {attachmentPaths.Length:N0} {attachmentDescription} files…");
+            var importedAttachments = await CopyAttachmentFilesAsync(attachmentPaths, folderPath, targetPath, pdfOnly);
             // A refresh can replace the model at this path, while a rename updates the original model's path.
             var currentNote = FindLoadedNote(targetNote.SourceFilePath);
             if (!IsCurrentVault(folderPath, vaultGeneration)
-                || currentNote is null
+                || currentNote is not { IsContentLoaded: true }
                 || !ReferenceEquals(SelectedNote, currentNote)
-                || !CanImportPdfIntoNote(currentNote))
+                || !CanTargetAttachmentNote(currentNote))
             {
-                DiscardUnreferencedPdfCopies(importedPdfs, folderPath);
+                DiscardUnreferencedAttachmentCopies(importedAttachments, folderPath);
                 // Report cancellation instead of silently discarding a copied file and requested embed.
-                SetStatus("PDF import cancelled because the notes folder or target note changed while the PDF was being copied.");
+                SetStatus(pdfOnly
+                    ? "PDF import cancelled because the notes folder or target note changed while the PDF was being copied."
+                    : "Attachment import cancelled because the notes folder or target note changed while files were being copied.");
                 return;
             }
 
             targetNote = currentNote;
-            var copiedPdfs = importedPdfs.Where(pdf => pdf.WasCopied).ToArray();
-            if (copiedPdfs.Length > 0)
+            var copiedAttachments = importedAttachments.Where(attachment => attachment.WasCopied).ToArray();
+            if (copiedAttachments.Length > 0)
             {
-                if (!_pendingPdfCopies.TryGetValue(targetNote, out var pending))
+                if (!_pendingAttachmentCopies.TryGetValue(targetNote, out var pending))
                 {
                     pending = [];
-                    _pendingPdfCopies.Add(targetNote, pending);
+                    _pendingAttachmentCopies.Add(targetNote, pending);
                 }
 
-                pending.AddRange(copiedPdfs);
+                pending.AddRange(copiedAttachments);
             }
 
             var currentContent = targetNote.PlainTextContent;
-            targetNote.PlainTextContent = PdfDropImportService.InsertMarkdownEmbeds(
+            targetNote.PlainTextContent = AttachmentDropImportService.InsertMarkdownEmbeds(
                 currentContent,
-                importedPdfs.Select(pdf => pdf.MarkdownEmbed),
+                importedAttachments.Select(attachment => attachment.MarkdownEmbed),
                 // A caret from an older revision has no reliable position in the edited text.
                 currentContent.Equals(contentAtCaret, StringComparison.Ordinal) ? insertionIndex : null);
             targetNote.AddEmbeddedMediaReferences(
-                importedPdfs.Select(pdf => new EmbeddedMediaReference(
-                    pdf.EmbedTarget,
-                    pdf.DestinationPath,
-                    EmbeddedMediaKind.Pdf)));
+                importedAttachments.Select(attachment => new EmbeddedMediaReference(
+                    attachment.EmbedTarget,
+                    attachment.DestinationPath,
+                    EmbeddedMediaReference.TryGetKind(attachment.DestinationPath, out var kind)
+                        ? kind
+                        : EmbeddedMediaKind.Document)));
 
             if (!TrySaveSelectedNote())
             {
                 return;
             }
 
-            var copiedCount = importedPdfs.Count(pdf => pdf.WasCopied);
-            var copySummary = copiedCount == 0
+            var copySummary = copiedAttachments.Length == 0
                 ? string.Empty
-                : $" · {copiedCount:N0} copied to the folder root";
+                : $" · {copiedAttachments.Length:N0} copied to the folder root";
             SetStatus(
-                $"Embedded {importedPdfs.Length:N0} PDF file(s) in {targetNote.FileName}{copySummary}");
+                $"Embedded {importedAttachments.Length:N0} {attachmentDescription} file(s) in {targetNote.FileName}{copySummary}");
         }
         catch (Exception exception) when (
             exception is IOException
@@ -1377,7 +1417,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             or ArgumentException
             or NotSupportedException)
         {
-            SetStatus($"Could not embed the dropped PDF: {exception.Message}");
+            SetStatus($"Could not embed the dropped {attachmentDescription}: {exception.Message}");
         }
         finally
         {
@@ -1445,43 +1485,45 @@ public sealed class MainViewModel : ObservableObject, IDisposable
            && vaultGeneration == _vaultGeneration
            && string.Equals(CurrentFolderPath, folderPath, StringComparison.Ordinal);
 
-    private async Task<ImportedPdf[]> CopyPdfFilesAsync(
+    private async Task<ImportedAttachment[]> CopyAttachmentFilesAsync(
         IEnumerable<string> sourcePaths,
         string folderPath,
-        string? markdownFilePath)
+        string? markdownFilePath,
+        bool pdfOnly)
     {
-        var importedPdfs = new List<ImportedPdf>();
+        var importedAttachments = new List<ImportedAttachment>();
         try
         {
             await Task.Run(() =>
             {
                 foreach (var sourcePath in sourcePaths)
                 {
-                    importedPdfs.Add(PdfDropImportService.Import(sourcePath, folderPath, markdownFilePath));
+                    importedAttachments.Add(AttachmentDropImportService.Import(
+                        sourcePath, folderPath, markdownFilePath, pdfOnly));
                 }
 
                 _afterPdfImportFiles();
             });
 
-            return importedPdfs.ToArray();
+            return importedAttachments.ToArray();
         }
         catch
         {
-            DiscardUnreferencedPdfCopies(importedPdfs, folderPath);
+            DiscardUnreferencedAttachmentCopies(importedAttachments, folderPath);
             throw;
         }
     }
 
-    private void FinishPdfImports(NoteItem note, string savedContent)
+    private void FinishAttachmentImports(NoteItem note, string savedContent)
     {
-        if (_pendingPdfCopies.Remove(note, out var copies))
+        if (_pendingAttachmentCopies.Remove(note, out var copies))
         {
-            DiscardUnreferencedPdfCopies(copies, CurrentFolderPath, savedContent);
+            DiscardUnreferencedAttachmentCopies(copies, CurrentFolderPath, savedContent);
         }
     }
 
-    private void DiscardUnreferencedPdfCopies(
-        IEnumerable<ImportedPdf> copies,
+    private void DiscardUnreferencedAttachmentCopies(
+        IEnumerable<ImportedAttachment> copies,
         string folderPath,
         string? savedContent = null)
     {
@@ -1494,15 +1536,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         };
         IEnumerable<NoteItem> currentNotes = IsOpenVault(folderPath) ? _allNotes : [];
         bool IsReferenced(string fileName)
-            => currentNotes.Any(note => note.IsDirty && MentionsPdf(note.PlainTextContent, fileName))
+            => currentNotes.Any(note => note.IsDirty && MentionsAttachment(note.PlainTextContent, fileName))
                || VaultFileDiscovery.EnumerateFiles(folderPath, "*.md", options)
-                   .Any(path => MentionsPdf(MarkdownFileRevision.ReadContent(path), fileName));
+                   .Any(path => MentionsAttachment(MarkdownFileRevision.ReadContent(path), fileName));
 
-        foreach (var pdf in copies.Where(pdf => pdf.CopyRevision is not null))
+        foreach (var attachment in copies.Where(attachment => attachment.CopyRevision is not null))
         {
-            var path = pdf.DestinationPath;
+            var path = attachment.DestinationPath;
             var fileName = Path.GetFileName(path);
-            if (savedContent is not null && MentionsPdf(savedContent, fileName))
+            if (savedContent is not null && MentionsAttachment(savedContent, fileName))
             {
                 continue;
             }
@@ -1510,7 +1552,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             try
             {
                 if (!VaultFilePath.IsUnlinkedDescendant(folderPath, path)
-                    || ImportedPdf.ReadCopyRevision(path) != pdf.CopyRevision
+                    || ImportedAttachment.ReadCopyRevision(path) != attachment.CopyRevision
                     || IsReferenced(fileName))
                 {
                     continue;
@@ -1523,7 +1565,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 try
                 {
                     if (VaultFilePath.IsUnlinkedDescendant(folderPath, stagedPath)
-                        && ImportedPdf.ReadCopyRevision(stagedPath) == pdf.CopyRevision
+                        && ImportedAttachment.ReadCopyRevision(stagedPath) == attachment.CopyRevision
                         && !IsReferenced(fileName))
                     {
                         File.Delete(stagedPath);
@@ -1541,19 +1583,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                         {
-                            throw new IOException($"A PDF revision was preserved at '{stagedPath}'.", exception);
+                            throw new IOException($"An attachment revision was preserved at '{stagedPath}'.", exception);
                         }
                     }
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                _activityLog.TryWriteOperationFailure("Discarded PDF import cleanup", exception);
+                _activityLog.TryWriteOperationFailure("Discarded attachment cleanup", exception);
             }
         }
     }
 
-    private static bool MentionsPdf(string markdown, string fileName)
+    private static bool MentionsAttachment(string markdown, string fileName)
         => markdown.Contains(fileName, StringComparison.OrdinalIgnoreCase)
            || Uri.UnescapeDataString(markdown).Contains(fileName, StringComparison.OrdinalIgnoreCase);
 
@@ -2019,7 +2061,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _notesSavedDuringRefresh?.Add(note);
             ClearSaveConflict(note);
             RefreshSavedNoteMetadata(note);
-            FinishPdfImports(note, revision.Content);
+            FinishAttachmentImports(note, revision.Content);
             SetStatus($"Reloaded the external revision of {note.FileName}");
             StartBackgroundIndex(CurrentFolderPath, reportStatus: false);
             return true;
@@ -2182,7 +2224,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ClearSaveConflict(note);
             UpdateNoteMetadataFromDisk(note);
             RefreshSavedNoteMetadata(note);
-            FinishPdfImports(note, note.PlainTextContent);
+            FinishAttachmentImports(note, note.PlainTextContent);
             SetStatus($"Saved {note.FileName}");
             if (updateSearchIndex)
             {

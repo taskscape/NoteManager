@@ -202,8 +202,16 @@ for credential setup and Intel Mac builds.
 - Type in **Search notes** (or press `Ctrl+F`) to search note file names, tags, relative paths, and complete Markdown contents using strict or best-match expressions described below.
 - Select a note to display its original Markdown source as plain, selectable text.
 - Edit Markdown directly; dirty notes are saved atomically when selecting another note or view, changing folders, publishing, or closing the application.
-- Drag one or more PDF files onto a note row or the Markdown editor to insert Obsidian `![[...]]` embeds. PDFs dropped from outside the open folder are copied to its root and receive `(1)`, `(2)`, and later suffixes when names collide.
-- View each Obsidian PDF and PNG, JPG, JPEG, or BMP image transclusion beneath the Markdown source, in the same order as the embeds. Images are scaled to fit while preserving their aspect ratio.
+- Use **Import attachments** from the **File** menu or the editor, or drag
+  files onto a note row or into the Markdown editor. NoteManager inserts
+  Obsidian `![[...]]` embeds for PDF, DOC, DOCX, XLS, XLSX, PPT, and PPTX files.
+  A row drop appends to that note, and an editor drop inserts at the caret.
+  Files already in the vault are linked in place. Files from outside the vault
+  are copied to its root and receive `(1)`, `(2)`, and later suffixes when
+  names collide.
+- View Obsidian embeds beneath the note in Markdown order. PDFs and supported
+  images have inline previews, and Word, Excel, and PowerPoint files appear as
+  attachment cards. Images are scaled to fit while preserving their aspect ratio.
 - Use the platform PDF viewer for scrolling, zooming, selection, printing, and
   saving, or click **Open PDF** to use the default desktop application. Viewer
   toolbar capabilities vary by operating system; PDF text-search parity is not
@@ -545,23 +553,45 @@ names may contain letters, numbers, dots, and dashes; spaces and other special
 characters are not permitted. Separate several new names with spaces, commas,
 or semicolons.
 
-An inline Obsidian PDF or image transclusion uses:
+### Attachments and related files
 
-```markdown
-![[Documents/Report.pdf]]
-![[assets/Pasted image 20250727091803.png]]
-```
+NoteManager displays attachments below the selected note's content. It adds
+files in this order.
 
-Multiple PDF and PNG, JPG, JPEG, or BMP transclusions are supported in one note and appear beneath the editor in Markdown order. Targets may be absolute, relative to the note, relative to the vault root, or filename-only; filename-only links are resolved against the vault media index. Changes typed into the editor refresh the previews shortly after typing stops.
+1. **Explicit embeds.** Obsidian-style embeds appear in the order they occur in
+   the Markdown. Supported formats are PDF, PNG, JPG, JPEG, BMP, DOC, DOCX, XLS,
+   XLSX, PPT, and PPTX. For example, `![[Documents/Proposal.docx]]` and
+   `![[Slides/Briefing.pptx]]` attach files whose names can differ from the
+   note's name.
 
-NoteManager also discovers corresponding documents beside each Markdown note.
-For `note.md`, both `note.<extension>` and `note.md.<extension>` are treated as
-related, so `note.pdf`, `note.md.pdf`, `note.docx`, and `note.md.xlsx` appear
-automatically below the editor. Matching is case-insensitive, requires an exact
-basename in the same folder, and excludes other Markdown notes. Related PDFs
-use the inline PDF viewer; every other related format is shown as an attachment
-card that opens in its operating-system-associated application. Explicitly
-embedded files remain first, and a corresponding file is not shown twice.
+   - A bare name such as `![[diagram.png]]` looks in the note's folder first,
+     then at the vault root, then for a unique match elsewhere in the vault.
+   - Paths starting with `./` or `../` are relative to the note's folder.
+     Paths such as `assets/diagram.png` are relative to the vault root.
+   - An absolute path can point directly to a file inside the open vault.
+
+   NoteManager shows an explanation when it cannot resolve an explicit embed,
+   for example when the file is missing, the name is ambiguous, or the path
+   points outside the vault. The list refreshes shortly after you stop typing.
+
+2. **Original documents from conversion.** The Document Conversion plugin
+   writes a hidden Markdown comment, such as
+   `<!-- notemanager-conversion-source: Invoice.docx -->`, that records the
+   original file's path relative to the note. The association survives a note
+   rename in the same folder as long as the original file is still at the
+   recorded location inside the vault.
+
+3. **Matching files beside the note.** For `Report.md`, files such as
+   `Report.pdf` and `Report.md.docx` match the patterns `Report.<extension>`
+   and `Report.md.<extension>` for non-Markdown files. The Markdown companion
+   `Report.pdf.md` also qualifies. `Report.pdf` and `Report.pdf.md` can appear
+   independently or together. Matching uses the folder's case-sensitivity rules
+   for the name before the extension.
+
+If several rules find the same file, it appears once. PDFs have inline
+previews, as do supported images found through an embed or conversion source.
+Other files, including `Report.pdf.md` and images matched by filename alone,
+appear as attachment cards that open in the associated application.
 
 ## Sample documents
 

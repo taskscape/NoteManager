@@ -87,6 +87,41 @@ public sealed class EmbeddedMediaReferenceTests
         }
     }
 
+    [Fact]
+    public void LoadFolder_OfficeDocumentEmbeds_AreResolvedInMarkdownOrder()
+    {
+        var root = Directory.CreateTempSubdirectory("NoteManager.DocumentEmbeds").FullName;
+        try
+        {
+            var assetsFolder = Directory.CreateDirectory(Path.Combine(root, "assets")).FullName;
+            string[] fileNames =
+                ["Proposal.docx", "Budget.XLSX", "Brief.DOC", "Forecast.xls", "Slides.pptx", "Agenda.PpT"];
+            var documentPaths = fileNames.Select(fileName => Path.Combine(assetsFolder, fileName)).ToArray();
+            foreach (var path in documentPaths)
+            {
+                File.WriteAllText(path, "document");
+            }
+
+            File.WriteAllText(
+                Path.Combine(root, "overview.md"),
+                "![[assets/Proposal.docx]]\n![[Budget.XLSX]]\n![[Brief.DOC]]\n" +
+                "![[Forecast.xls]]\n![[Slides.pptx]]\n![[Agenda.PpT]]");
+
+            var note = Assert.Single(MarkdownFolderService.LoadFolder(root).Notes);
+
+            Assert.Equal(
+                documentPaths,
+                note.EmbeddedMediaReferences.Select(reference => reference.ResolvedPath));
+            Assert.All(
+                note.EmbeddedMediaReferences,
+                reference => Assert.Equal(EmbeddedMediaKind.Document, reference.Kind));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Protects automatic attachment discovery for both supported PDF naming
     /// conventions and non-previewable related-document formats.

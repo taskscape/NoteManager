@@ -32,6 +32,31 @@ public partial class MainWindow : Window
         AppleUniformTypeIdentifiers = ["com.adobe.pdf"]
     };
 
+    private static readonly FilePickerFileType AttachmentFileType = new("Supported attachments")
+    {
+        Patterns = AttachmentDropImportService.SupportedExtensions.Select(extension => $"*{extension}").ToArray(),
+        MimeTypes =
+        [
+            "application/pdf",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-powerpoint",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ],
+        AppleUniformTypeIdentifiers =
+        [
+            "com.adobe.pdf",
+            "com.microsoft.word.doc",
+            "org.openxmlformats.wordprocessingml.document",
+            "com.microsoft.excel.xls",
+            "org.openxmlformats.spreadsheetml.sheet",
+            "com.microsoft.powerpoint.ppt",
+            "org.openxmlformats.presentationml.presentation"
+        ]
+    };
+
     private readonly ApplicationOptions _options;
     private readonly LastOpenedFolderService _lastOpenedFolderService = new();
     private readonly ApplicationActivityLog _activityLog = new();
@@ -360,23 +385,23 @@ public partial class MainWindow : Window
         await LoadFolderAsync(folder, FolderOpenSource.UserSelection);
     }
 
-    private async void ImportPdf_OnClick(object? sender, RoutedEventArgs e)
+    private async void ImportAttachments_OnClick(object? sender, RoutedEventArgs e)
     {
         var note = ViewModel.SelectedNote;
         var target = ViewModel.CreateSelectedNoteOperationTarget();
-        if (note is null || target is null || !ViewModel.CanImportPdfIntoNote(note))
+        if (note is null || target is null || !ViewModel.CanImportAttachmentsIntoNote(note))
         {
-            ViewModel.StatusText = "Select a Markdown note before importing a PDF";
+            ViewModel.StatusText = "Select a Markdown note before importing attachments";
             return;
         }
 
         var contentAtPickerOpen = note.PlainTextContent;
         var caret = ViewModel.IsEditingMarkdown ? MarkdownEditor.CaretIndex : contentAtPickerOpen.Length;
-        var paths = await PickPdfPathsAsync("Import PDF into note");
+        var paths = await PickLocalPathsAsync("Import attachments", AttachmentFileType);
 
         if (paths.Length > 0)
         {
-            await ViewModel.ImportPdfFilesAsync(
+            await ViewModel.ImportPickedAttachmentsAsync(
                 target,
                 paths,
                 caret,
@@ -394,7 +419,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var paths = await PickPdfPathsAsync("Import PDF documents");
+            var paths = await PickLocalPathsAsync("Import PDF documents", PdfFileType);
             if (paths.Length > 0)
             {
                 await ImportPdfDocumentsAsync(paths);
@@ -406,7 +431,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<string[]> PickPdfPathsAsync(string title)
+    private async Task<string[]> PickLocalPathsAsync(string title, FilePickerFileType fileType)
     {
         if (_storagePickerOpen)
         {
@@ -421,7 +446,7 @@ public partial class MainWindow : Window
                 {
                     Title = title,
                     AllowMultiple = true,
-                    FileTypeFilter = [PdfFileType]
+                    FileTypeFilter = [fileType]
                 });
             return results
                 .Select(file => file.TryGetLocalPath())
@@ -468,25 +493,25 @@ public partial class MainWindow : Window
 
     private void MainWindow_OnDragOver(object? sender, DragEventArgs e)
     {
-        SetPdfDragEffects(e, ViewModel.SelectedNote);
+        SetAttachmentDragEffects(e, ViewModel.SelectedNote);
     }
 
     private async void MainWindow_OnDrop(object? sender, DragEventArgs e)
     {
         // A window-background drop appends to the current note; it must not reuse a stale editor caret.
-        await HandlePdfDropAsync(e, ViewModel.SelectedNote, insertionIndex: null);
+        await HandleAttachmentDropAsync(e, ViewModel.SelectedNote, insertionIndex: null);
     }
 
     private void NoteRow_OnDragOver(object? sender, DragEventArgs e)
     {
-        SetPdfDragEffects(e, (sender as Control)?.DataContext as NoteItem);
+        SetAttachmentDragEffects(e, (sender as Control)?.DataContext as NoteItem);
         e.Handled = true;
     }
 
     private async void NoteRow_OnDrop(object? sender, DragEventArgs e)
     {
         // A row has no caret, so pass null and let the import append to that row's note.
-        await HandlePdfDropAsync(
+        await HandleAttachmentDropAsync(
             e,
             (sender as Control)?.DataContext as NoteItem,
             insertionIndex: null);
@@ -494,39 +519,40 @@ public partial class MainWindow : Window
 
     private void MarkdownEditor_OnDragOver(object? sender, DragEventArgs e)
     {
-        SetPdfDragEffects(e, ViewModel.SelectedNote);
+        SetAttachmentDragEffects(e, ViewModel.SelectedNote);
     }
 
     private async void MarkdownEditor_OnDrop(object? sender, DragEventArgs e)
     {
         // Only a direct editor drop is allowed to use the editor's current insertion point.
-        await HandlePdfDropAsync(e, ViewModel.SelectedNote, MarkdownEditor.CaretIndex);
+        await HandleAttachmentDropAsync(e, ViewModel.SelectedNote, MarkdownEditor.CaretIndex);
     }
 
-    private void SetPdfDragEffects(DragEventArgs e, NoteItem? targetNote)
+    private void SetAttachmentDragEffects(DragEventArgs e, NoteItem? targetNote)
     {
-        var hasPdf = e.DataTransfer.TryGetFiles()?
-            .Select(file => file.TryGetLocalPath())
-            .Any(IsPdfPath) == true;
         var canImport = targetNote is { IsMarkdownFile: true }
-            ? ViewModel.CanTargetPdfNote(targetNote)
+            ? ViewModel.CanTargetAttachmentNote(targetNote)
             : ViewModel.CanImportPdfDocuments;
-        e.DragEffects = hasPdf && canImport ? DragDropEffects.Copy : DragDropEffects.None;
+        var hasSupportedFile = canImport && e.DataTransfer.TryGetFiles()?
+            .Any(file => IsSupportedDropPath(file.TryGetLocalPath(), targetNote)) == true;
+        e.DragEffects = hasSupportedFile ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
-    private async Task HandlePdfDropAsync(
+    private async Task HandleAttachmentDropAsync(
         DragEventArgs e,
         NoteItem? targetNote,
         int? insertionIndex)
     {
         var paths = e.DataTransfer.TryGetFiles()?
             .Select(file => file.TryGetLocalPath())
-            .Where(IsPdfPath)
+            .Where(path => IsSupportedDropPath(path, targetNote))
             .Cast<string>()
             .ToArray() ?? [];
         if (paths.Length == 0)
         {
-            ViewModel.StatusText = "Drop one or more PDF files into NoteManager";
+            ViewModel.StatusText = targetNote is { IsMarkdownFile: true }
+                ? "Drop a supported file to attach it to the note"
+                : "Drop one or more PDF files into NoteManager";
             return;
         }
 
@@ -534,7 +560,7 @@ public partial class MainWindow : Window
         if (targetNote is { IsMarkdownFile: true })
         {
             // A drop on a note remains a note import even if the body cannot be loaded.
-            await ViewModel.ImportPdfFilesAsync(
+            await ViewModel.ImportDroppedAttachmentsAsync(
                 targetNote,
                 paths,
                 insertionIndex);
@@ -544,6 +570,11 @@ public partial class MainWindow : Window
         // With no selected Markdown editor, a window drop imports documents for conversion.
         await ImportPdfDocumentsAsync(paths);
     }
+
+    private static bool IsSupportedDropPath(string? path, NoteItem? targetNote)
+        => targetNote is { IsMarkdownFile: true }
+            ? AttachmentDropImportService.IsSupportedPath(path)
+            : IsPdfPath(path);
 
     private static bool IsPdfPath(string? path)
         => path is not null

@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using NoteManager.App.Models;
 
 namespace NoteManager.App.Services;
 
@@ -19,7 +20,8 @@ public static partial class MarkdownMetadataParser
         foreach (Match match in InlineEmbeddedMediaEmbedRegex().Matches(markdown))
         {
             var target = match.Groups["target"].Value.Trim();
-            if (target.Length > 0 && seen.Add(target))
+            if ((AttachmentDropImportService.IsSupportedPath(target) || EmbeddedMediaReference.TryGetKind(target, out _))
+                && seen.Add(target))
             {
                 embeds.Add(target);
             }
@@ -64,7 +66,7 @@ public static partial class MarkdownMetadataParser
     internal static string DecodeDocumentConversionSourceReference(string reference)
         => Uri.UnescapeDataString(reference);
 
-    [GeneratedRegex(@"!\[\[\s*(?<target>[^\]\r\n|#]+?\.(?:pdf|png|jpe?g|bmp))(?:[|#][^\]\r\n]*)?\s*\]\]", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"!\[\[\s*(?<target>[^\]\r\n|#]+?\.[a-z0-9]+)(?:[|#][^\]\r\n]*)?\s*\]\]", RegexOptions.IgnoreCase)]
     private static partial Regex InlineEmbeddedMediaEmbedRegex();
 
     // The converter URI-escapes the target, keeping this single-line metadata marker safe for filenames with Markdown syntax.

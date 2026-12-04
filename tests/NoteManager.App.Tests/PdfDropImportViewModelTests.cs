@@ -697,6 +697,181 @@ public sealed class PdfDropImportViewModelTests
     }
 
     [Fact]
+    public async Task ImportDroppedAttachmentsAsync_MixedFiles_CopiesAndReusesFilesInDropOrder()
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var projects = Directory.CreateDirectory(Path.Combine(vault, "projects")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(projects, "data")).FullName;
+        var notePath = Path.Combine(projects, "plan.md");
+        var wordSource = Path.Combine(root, "Brief.docx");
+        var pdfSource = Path.Combine(root, "Report.pdf");
+        var spreadsheetPath = Path.Combine(data, "Budget.xlsx");
+        var existingWordPath = Path.Combine(vault, "Brief.docx");
+        var copiedWordPath = Path.Combine(vault, "Brief (1).docx");
+        var copiedPdfPath = Path.Combine(vault, "Report.pdf");
+        string[] additionalFileNames = ["Legacy.doc", "Finance.xls", "Pitch.ppt", "Slides.pptx"];
+        var additionalPaths = additionalFileNames.Select(fileName => Path.Combine(data, fileName)).ToArray();
+        File.WriteAllText(notePath, "# Plan");
+        File.WriteAllText(wordSource, "dropped Word document");
+        File.WriteAllText(pdfSource, "dropped PDF");
+        File.WriteAllText(spreadsheetPath, "vault spreadsheet");
+        File.WriteAllText(existingWordPath, "existing Word document");
+        foreach (var path in additionalPaths)
+        {
+            File.WriteAllText(path, "vault document");
+        }
+
+        using var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+
+            await viewModel.ImportDroppedAttachmentsAsync(
+                viewModel.SelectedNote!,
+                [wordSource, pdfSource, spreadsheetPath, .. additionalPaths],
+                insertionIndex: null);
+            await WaitForIndexAsync(viewModel);
+
+            Assert.Equal("existing Word document", File.ReadAllText(existingWordPath));
+            Assert.Equal("dropped Word document", File.ReadAllText(copiedWordPath));
+            Assert.Equal("dropped PDF", File.ReadAllText(copiedPdfPath));
+            Assert.Equal("vault spreadsheet", File.ReadAllText(spreadsheetPath));
+            Assert.Equal([spreadsheetPath], Directory.GetFiles(vault, "Budget.xlsx", SearchOption.AllDirectories));
+
+            string[] expectedLines =
+            [
+                "# Plan", "", "![[../Brief (1).docx]]", "![[../Report.pdf]]", "![[./data/Budget.xlsx]]",
+                .. additionalFileNames.Select(fileName => $"![[./data/{fileName}]]")
+            ];
+            var expectedMarkdown = string.Join(Environment.NewLine, expectedLines);
+            Assert.Equal(expectedMarkdown, File.ReadAllText(notePath));
+
+            var note = viewModel.SelectedNote!;
+            Assert.Equal(expectedMarkdown, note.PlainTextContent);
+            Assert.False(note.IsDirty);
+            Assert.Equal(
+                [copiedWordPath, copiedPdfPath, spreadsheetPath, .. additionalPaths],
+                note.EmbeddedMediaReferences.Select(reference => reference.ResolvedPath));
+            Assert.Equal(
+                [EmbeddedMediaKind.Document, EmbeddedMediaKind.Pdf, .. Enumerable.Repeat(EmbeddedMediaKind.Document, 5)],
+                note.EmbeddedMediaReferences.Select(reference => reference.Kind));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImportPickedAttachmentsAsync_SelectionChanges_UsesCapturedNoteAndChecksCaret(bool contentChanged)
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "plan.md");
+        var otherNotePath = Path.Combine(vault, "other.md");
+        const string originalMarkdown = "Before\n\nAfter";
+        const string editedMarkdown = "Before\n\nNew paragraph\n\nAfter";
+        const int insertionIndex = 8;
+        string[] fileNames = ["Brief.DOC", "Notes.docx", "Budget.XLS", "March.xlsx", "Agenda.PpT", "Slides.pptx", "Report.PDF"];
+        var sourcePaths = fileNames.Select(fileName => Path.Combine(root, fileName)).ToArray();
+        File.WriteAllText(notePath, originalMarkdown);
+        File.WriteAllText(otherNotePath, "# Other note");
+        foreach (var path in sourcePaths)
+        {
+            File.WriteAllText(path, Path.GetFileName(path));
+        }
+
+        using var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+            var target = viewModel.CreateSelectedNoteOperationTarget()!;
+            if (contentChanged)
+            {
+                viewModel.SelectedNote!.PlainTextContent = editedMarkdown;
+            }
+
+            viewModel.SelectedNote = viewModel.NotesView.Single(note => note.SourceFilePath == otherNotePath);
+            Assert.Equal(otherNotePath, viewModel.SelectedNote!.SourceFilePath);
+
+            await viewModel.ImportPickedAttachmentsAsync(target, sourcePaths, insertionIndex, originalMarkdown);
+            await WaitForIndexAsync(viewModel);
+
+            var embeds = string.Join("\n", fileNames.Select(fileName => $"![[{fileName}]]"));
+            var expectedMarkdown = contentChanged
+                ? $"{editedMarkdown}\n\n{embeds}"
+                : $"Before\n\n{embeds}\n\nAfter";
+            Assert.Equal(expectedMarkdown, File.ReadAllText(notePath));
+            Assert.Equal("# Other note", File.ReadAllText(otherNotePath));
+            var note = viewModel.NotesView.Single(note => note.SourceFilePath == notePath);
+            Assert.Equal(fileNames, note.EmbeddedMediaReferences.Select(reference => reference.FileName));
+            Assert.Equal(
+                Enumerable.Repeat(EmbeddedMediaKind.Document, 6).Append(EmbeddedMediaKind.Pdf),
+                note.EmbeddedMediaReferences.Select(reference => reference.Kind));
+            Assert.All(fileNames, fileName => Assert.Equal(fileName, File.ReadAllText(Path.Combine(vault, fileName))));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task ImportDroppedAttachmentsAsync_FailedBatch_RemovesOwnedOfficeCopies()
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "plan.md");
+        var wordSource = Path.Combine(root, "Brief.docx");
+        var spreadsheetSource = Path.Combine(root, "Budget.xlsx");
+        var copiedWordPath = Path.Combine(vault, "Brief.docx");
+        var copiedSpreadsheetPath = Path.Combine(vault, "Budget.xlsx");
+        File.WriteAllText(notePath, "# Plan");
+        File.WriteAllText(wordSource, "Word document");
+        File.WriteAllText(spreadsheetSource, "spreadsheet");
+
+        using var viewModel = new MainViewModel(() =>
+        {
+            Assert.True(File.Exists(copiedWordPath));
+            Assert.True(File.Exists(copiedSpreadsheetPath));
+            throw new IOException("The attachment batch did not complete.");
+        });
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+
+            await viewModel.ImportDroppedAttachmentsAsync(
+                viewModel.SelectedNote!,
+                [wordSource, spreadsheetSource],
+                insertionIndex: null);
+
+            Assert.Contains("The attachment batch did not complete.", viewModel.StatusText);
+            Assert.False(File.Exists(copiedWordPath));
+            Assert.False(File.Exists(copiedSpreadsheetPath));
+            Assert.True(File.Exists(wordSource));
+            Assert.True(File.Exists(spreadsheetSource));
+            Assert.Equal("# Plan", File.ReadAllText(notePath));
+            Assert.Empty(viewModel.SelectedNote!.EmbeddedMediaReferences);
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
     public async Task ImportPdfDocumentsAsync_ExternalPdf_CopiesWithoutChangingTheSelectedNote()
     {
         var testRoot = Path.Combine(

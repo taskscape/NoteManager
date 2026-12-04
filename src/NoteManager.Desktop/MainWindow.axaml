@@ -37,8 +37,8 @@
                   Command="{Binding NewNoteCommand}" />
         <MenuItem Header="_Open folder…"
                   Click="OpenFolder_OnClick" />
-        <MenuItem Header="_Import PDF into note…"
-                  Click="ImportPdf_OnClick" />
+        <MenuItem Header="_Import attachments…"
+                  Click="ImportAttachments_OnClick" />
         <MenuItem Header="Import PDF _documents…"
                   Click="ImportPdfDocuments_OnClick" />
         <Separator />
@@ -591,14 +591,14 @@
                             Margin="0,6,0,0"
                             HorizontalAlignment="Right"
                             Classes="editorAction"
-                            Click="ImportPdf_OnClick"
+                            Click="ImportAttachments_OnClick"
                             IsEnabled="{Binding CanEditSelectedNote}"
-                            ToolTip.Tip="Insert PDF references into this note">
+                            ToolTip.Tip="Attach files to this note">
                       <StackPanel Orientation="Horizontal" Spacing="4">
-                        <icons:FluentIcon Icon="DocumentPdf"
+                        <icons:FluentIcon Icon="Attach"
                                           IconSize="Size16" />
                         <TextBlock VerticalAlignment="Center"
-                                   Text="Import PDF" />
+                                   Text="Import attachments" />
                       </StackPanel>
                     </Button>
                   </Grid>

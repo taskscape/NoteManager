@@ -67,7 +67,7 @@ public sealed class EmbeddedMediaVaultIndex
             .Select(target =>
             {
                 var resolution = ResolveAttachment(target, markdownFilePath);
-                return new EmbeddedMediaReference(target, resolution.ResolvedPath, GetKind(target))
+                return new EmbeddedMediaReference(target, resolution.ResolvedPath, GetKindOrDocument(target))
                 {
                     Issue = resolution.Issue
                 };
@@ -202,18 +202,6 @@ public sealed class EmbeddedMediaVaultIndex
         {
             return null;
         }
-    }
-
-    private static EmbeddedMediaKind GetKind(string target)
-    {
-        if (EmbeddedMediaReference.TryGetKind(target, out var kind))
-        {
-            return kind;
-        }
-
-        throw new ArgumentException(
-            $"Unsupported embedded media reference: {target}",
-            nameof(target));
     }
 
     private static EmbeddedMediaKind GetKindOrDocument(string target)
