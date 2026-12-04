@@ -154,7 +154,9 @@ sign_code() {
     codesign --force --options runtime --timestamp \
       --sign "$codesign_identity" "$code_path"
   else
-    codesign --force --options runtime --sign - "$code_path"
+    # Hardened Runtime library validation rejects ad-hoc-signed dylibs because
+    # they carry no Team ID, so ad-hoc test builds are signed without it.
+    codesign --force --sign - "$code_path"
   fi
 }
 
@@ -164,7 +166,7 @@ sign_app_bundle() {
       --entitlements "$entitlements_file" \
       --sign "$codesign_identity" "$app_dir"
   else
-    codesign --force --options runtime \
+    codesign --force \
       --entitlements "$entitlements_file" \
       --sign - "$app_dir"
   fi

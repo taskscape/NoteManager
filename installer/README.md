@@ -136,7 +136,9 @@ installer/Output/NoteManager-1.0.0-osx-arm64.dmg.sha256
 ```
 
 Without release credentials, the app and DMG receive ad-hoc signatures for
-internal testing. For public distribution, install a `Developer ID
+internal testing. Ad-hoc builds are signed without Hardened Runtime, because
+its library validation refuses to load ad-hoc-signed `.dylib` files and the
+app would not start. For public distribution, install a `Developer ID
 Application` certificate and save notarization credentials once:
 
 ```bash
@@ -159,6 +161,28 @@ JIT entitlement required by the self-contained .NET runtime, sign nested .NET
 application content from the inside out, notarize and staple the DMG, and run
 signature, disk-image, Gatekeeper, and system-policy validation. The script
 refuses to produce a Developer ID build without a notary profile.
+
+## Automated GitHub releases
+
+`.github/workflows/publish-installer.yml` runs on every push to `main`. It
+builds the Windows setup executable and creates the release `v1.0.<run>`, then
+two macOS jobs build `osx-arm64` (Apple silicon) and `osx-x64` (Intel) disk
+images and attach them, with their `.sha256` files, to the same release.
+
+Without signing secrets the macOS images are ad-hoc signed, and the workflow
+adds a note to the release explaining how to open an app that is not
+notarized. To produce Developer ID signed and notarized images, add these
+repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+|--------|-------|
+| `MACOS_CERTIFICATE_P12` | Base64 of the exported `Developer ID Application` certificate and private key (`base64 -i DeveloperID.p12 \| pbcopy`). |
+| `MACOS_CERTIFICATE_PASSWORD` | Password chosen when exporting the `.p12`. |
+| `APPLE_ID` | Apple ID email of the Apple Developer account. |
+| `APPLE_TEAM_ID` | Ten-character Apple Developer Team ID. |
+| `APPLE_APP_PASSWORD` | App-specific password created at account.apple.com. |
+
+Signing runs only when all five secrets are set.
 
 ## Install
 
