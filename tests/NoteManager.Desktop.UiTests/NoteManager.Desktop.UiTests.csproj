@@ -18,6 +18,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
     <ProjectReference Include="..\..\src\NoteManager.Desktop\NoteManager.Desktop.csproj" />
   </ItemGroup>
 </Project>

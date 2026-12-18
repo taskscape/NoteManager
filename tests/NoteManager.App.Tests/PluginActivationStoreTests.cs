@@ -7,6 +7,35 @@ namespace NoteManager.App.Tests;
 public sealed class PluginActivationStoreTests
 {
     [Fact]
+    public async Task BundledDefaultsRespectLegacyVaultsAndPersistOptOutEvenWhilePluginIsMissing()
+    {
+        var vault = Directory.CreateTempSubdirectory("NoteManager.Activation.");
+        try
+        {
+            var store = new PluginActivationStore(["infostacker"]);
+            Assert.Equal(["infostacker"], store.Load(vault.FullName));
+            Assert.False(File.Exists(store.GetActivationFilePath(vault.FullName)));
+
+            var path = store.GetActivationFilePath(vault.FullName);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, """{"EnabledPluginIds":["git-integration"]}""");
+            Assert.Equal(["git-integration", "infostacker"], store.Load(vault.FullName).Order());
+            Assert.True(await store.SetEnabledAsync(vault.FullName, "INFOSTACKER", false));
+
+            // A second installation without this DLL may still change other settings.
+            await new PluginActivationStore().SetEnabledAsync(vault.FullName, "document-conversion", true);
+            var reopened = new PluginActivationStore(["infostacker"]);
+            Assert.Equal(["document-conversion", "git-integration"], reopened.Load(vault.FullName).Order());
+            Assert.False(await reopened.SetEnabledAsync(vault.FullName, "infostacker", true));
+            Assert.Contains("infostacker", store.Load(vault.FullName));
+        }
+        finally
+        {
+            vault.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void SaveAndLoad_UsesTheVaultLocalNotePluginFolder()
     {
         var vault = Directory.CreateDirectory(Path.Combine(

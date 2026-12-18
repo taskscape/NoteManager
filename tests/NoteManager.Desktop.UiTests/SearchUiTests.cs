@@ -1,3 +1,5 @@
+using FlaUI.Core.AutomationElements;
+using NoteManager.App.Services;
 using NoteManager.Desktop.UiTests.Infrastructure;
 using NUnit.Framework;
 
@@ -128,5 +130,54 @@ internal sealed class SearchUiTests : UiTestBase
         app.SetSearchText("project");
         app.WaitForNoteCount(2);
         app.WaitForSelectedTitle("02 Project planning.md");
+    }
+
+    [TestCase("missing")]
+    [TestCase("corrupt")]
+    public void UnavailableIndexRestoresBrowsingAndRebuildRerunsThePendingQuery(string failure)
+    {
+        var app = Launch();
+        app.SetSearchText("invoice paid");
+        app.WaitForNoteCount(1);
+        app.WaitForSelectedTitle("03 Invoice.md");
+        app.WaitForSortButtonEnabled(expected: false);
+
+        // Only damage the disposable vault's completed index, after a real search read it.
+        var database = NoteSearchIndexService.GetDatabasePath(Vault.RootPath);
+        Assert.That(File.Exists(database), Is.True);
+        if (failure == "missing")
+        {
+            File.Delete(database);
+        }
+        else
+        {
+            File.WriteAllText(database, "Not a SQLite database");
+        }
+
+        const string pending = "project plan";
+        app.SetSearchText(pending);
+        app.WaitForStatusContaining($"Search unavailable for \"{pending}\"");
+        app.WaitForStatusContaining("not search results");
+        app.WaitForSearchText(pending);
+        app.WaitForSearchBoxEnabled(expected: false);
+        app.WaitForSearchBoxName("Search unavailable");
+        app.WaitForSortButtonEnabled(expected: true);
+        app.WaitForNoteCount(7);
+        app.WaitForDisplayedNoteItems(7);
+        var rebuild = app.WaitForByAutomationId("RetrySearchIndexButton").AsButton();
+        Assert.That(rebuild.Name, Is.EqualTo("Rebuild index"));
+        Assert.That(rebuild.IsEnabled, Is.True);
+
+        // No more typing or Enter here. The rebuild must run the retained expression itself.
+        rebuild.Invoke();
+        app.WaitForIndexReady();
+        app.WaitForSearchText(pending);
+        app.WaitForNoteCount(2);
+        app.WaitForDisplayedNoteItems(2);
+        app.WaitForSelectedTitle("02 Project planning.md");
+        app.WaitForNoteItem("01 Project plan.md");
+        app.WaitForSortButtonEnabled(expected: false);
+        Assert.That(app.MainWindow.FindFirstDescendant(cf => cf.ByAutomationId("RetrySearchIndexButton")), Is.Null);
+        Assert.That(new FileInfo(database).Length, Is.GreaterThan(0));
     }
 }

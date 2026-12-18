@@ -51,11 +51,14 @@
         <MenuItem Header="_Tags…"
                   Click="Tags_OnClick" />
       </MenuItem>
-      <MenuItem Header="_Note">
+      <MenuItem Header="_Note" AutomationProperties.AutomationId="NoteMenu">
         <MenuItem Header="_Publish public link"
+                  AutomationProperties.AutomationId="PublishPublicLinkMenuItem"
                   Click="Share_OnClick"
+                  IsVisible="{Binding IsSharingAvailable}"
                   IsEnabled="{Binding CanPublishSelectedNote}" />
         <MenuItem Header="_Delete"
+                  AutomationProperties.AutomationId="DeleteNoteMenuItem"
                   Click="Delete_OnClick" />
       </MenuItem>
       <MenuItem Header="_Tools" AutomationProperties.AutomationId="ToolsMenu">
@@ -87,6 +90,7 @@
         </Button>
         <Button Grid.Column="1"
                 Classes="command danger"
+                AutomationProperties.AutomationId="DeleteNoteButton"
                 Click="Delete_OnClick"
                 IsEnabled="{Binding CanDeleteSelectedNote}">
           <StackPanel Orientation="Horizontal" Spacing="5">
@@ -121,9 +125,11 @@
         </Grid>
 
         <Button x:Name="ShareToolbarButton"
+                AutomationProperties.AutomationId="ShareToolbarButton"
                 Grid.Column="4"
                 Classes="command"
                 Click="Share_OnClick"
+                IsVisible="{Binding IsSharingAvailable}"
                 IsEnabled="{Binding CanPublishSelectedNote}">
           <StackPanel Orientation="Horizontal" Spacing="5">
             <icons:FluentIcon Icon="Share" IconSize="Size16" />
@@ -165,6 +171,7 @@
                              Text="{Binding Label}"
                              TextTrimming="CharacterEllipsis" />
                   <TextBlock Grid.Column="1"
+                             AutomationProperties.AutomationId="NavigationCount"
                              Margin="8,0,0,0"
                              VerticalAlignment="Center"
                              Classes="meta"
@@ -458,6 +465,7 @@
                                Text="{Binding ExternalDeletionGuidance}"
                                TextWrapping="Wrap" />
                     <TextBox Classes="markdownSource"
+                             AutomationProperties.AutomationId="ExternalRevision"
                              MaxHeight="120"
                              AcceptsReturn="True"
                              IsReadOnly="True"
@@ -473,21 +481,25 @@
                         <TextBlock Text="Reload disk" />
                       </Button>
                       <Button Classes="editorAction"
+                              AutomationProperties.AutomationId="SaveMergedDraft"
                               IsVisible="{Binding HasExternalRevision}"
                               Click="SaveMergedConflictDraft_OnClick">
                         <TextBlock Text="Save merged draft" />
                       </Button>
                       <Button Classes="editorAction"
+                              AutomationProperties.AutomationId="OverwriteDisk"
                               IsVisible="{Binding HasExternalRevision}"
                               Click="OverwriteConflictNote_OnClick">
                         <TextBlock Text="Overwrite disk" />
                       </Button>
                       <Button Classes="editorAction"
+                              AutomationProperties.AutomationId="RecreateNote"
                               IsVisible="{Binding CanAcceptExternalDeletion}"
                               Click="OverwriteConflictNote_OnClick">
                         <TextBlock Text="Recreate note" />
                       </Button>
                       <Button Classes="editorAction"
+                              AutomationProperties.AutomationId="AcceptDeletion"
                               IsVisible="{Binding CanAcceptExternalDeletion}"
                               Click="AcceptExternalDeletion_OnClick">
                         <TextBlock Text="Accept deletion" />
@@ -548,6 +560,7 @@
                       </StackPanel>
                       <Button Grid.Column="1"
                               Classes="editorAction"
+                              AutomationProperties.AutomationId="AssignTagsButton"
                               Click="Tags_OnClick"
                               IsEnabled="{Binding CanAssignTags}"
                               ToolTip.Tip="Assign tags to this note">
@@ -592,6 +605,7 @@
                             Margin="0,6,0,0"
                             HorizontalAlignment="Right"
                             Classes="editorAction"
+                            AutomationProperties.AutomationId="ImportAttachmentsButton"
                             Click="ImportAttachments_OnClick"
                             IsEnabled="{Binding CanEditSelectedNote}"
                             ToolTip.Tip="Attach files to this note">
@@ -628,7 +642,8 @@
 
               <!-- The shared attachment stream preserves explicit media order,
                    then appends inferred sibling PDFs and document cards. -->
-              <ItemsControl ItemsSource="{Binding SelectedNote.EmbeddedMediaReferences}">
+              <ItemsControl AutomationProperties.AutomationId="NoteAttachments"
+                            ItemsSource="{Binding SelectedNote.EmbeddedMediaReferences}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <controls:EmbeddedMediaViewer Margin="0,0,0,6"

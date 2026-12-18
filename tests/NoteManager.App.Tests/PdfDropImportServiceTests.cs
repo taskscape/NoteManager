@@ -1,4 +1,5 @@
 using NoteManager.App.Services;
+using NoteManager.Plugin.Infostacker;
 using Xunit;
 
 namespace NoteManager.App.Tests;

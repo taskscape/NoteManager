@@ -7,40 +7,20 @@ using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using NoteManager.App.Models;
+using NoteManager.App.Services;
 
-namespace NoteManager.App.Services;
+namespace NoteManager.Plugin.Infostacker;
 
-public sealed class InfostackerPublishingException(
-    string message,
-    Exception? innerException = null,
-    bool outcomeUnknown = false) : Exception(message, innerException)
-{
-    public bool OutcomeUnknown { get; } = outcomeUnknown;
-}
-
-public sealed record PublicationAttachment(
-    string FileName,
-    string? ResolvedPath,
-    bool IsPdf,
-    bool IsImplicit,
-    string? Issue)
-{
-    public bool IsConversionSource { get; init; }
-    public bool IsRequired => IsPdf && !IsImplicit;
-    public bool IsAvailable => Issue is null && ResolvedPath is not null;
-    public bool IncludedByDefault { get; init; } = !IsImplicit;
-
-    public string DisplayText => IsAvailable
-        ? IsImplicit
-            ? $"{FileName} ({(IsConversionSource ? "conversion source" : "matching PDF")})"
-            : FileName
-        : $"{FileName} — {Issue}";
-}
-
-public sealed class InfostackerPublishingService
+internal sealed partial class InfostackerPublishingService : INotePublisher
 {
     private const long MaximumUploadBytes = 100L * 1024 * 1024;
+    private const int MaximumFiles = 20;
+    private const int MaximumMarkdownLength = 1_000_000;
+    private const int MaximumFileNameLength = 222;
+    private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png", ".gif", ".mp4" };
     private const int AttachmentBufferSize = 81920;
     // Publishing only needs a small JSON identifier, so reject oversized bodies before parsing untrusted data.
     private const int MaximumResponseBodyBytes = 1024 * 1024;
@@ -48,22 +28,25 @@ public sealed class InfostackerPublishingService
     private static readonly TimeSpan DefaultPublishingTimeout = TimeSpan.FromMinutes(2);
     private static readonly Uri ProductionBaseUri = new("https://shr.infostacker.com/");
     private const string UnknownOutcomeMessage =
-        "Infostacker may already have published this version. Check Infostacker before sharing it again.";
-    private static readonly HttpClient SharedHttpClient = new()
+        "Infostacker may already have published this version. Reopen Share with the same note and attachments to retry safely.";
+    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = TimeSpan.FromMinutes(2)
     };
 
     private readonly HttpClient _httpClient;
+    internal CancellationToken Lifetime { get; init; }
     private readonly Uri _baseUri;
     private readonly TimeSpan _publishingTimeout;
-    private readonly string? _attemptDirectory;
-    private readonly HashSet<string> _attempts = new(StringComparer.Ordinal);
+    private readonly InfostackerPublicationStore _publications;
 
-    internal sealed record ReviewedAttachment(PublicationAttachment Attachment, string? ContentHash)
-    {
-        public PublicationAttachment Candidate { get; init; } = Attachment;
-    }
+    private sealed record ReviewedUpload(
+        string Markdown,
+        IReadOnlyList<ReviewedAttachment> Attachments,
+        IReadOnlySet<string> ApprovedSuggestions,
+        IReadOnlySet<string>? OmittedAttachments,
+        PublicationState? Publication,
+        PublicationVersion? ConfirmedVersion);
 
     public InfostackerPublishingService(
         HttpClient? httpClient = null,
@@ -82,7 +65,7 @@ public sealed class InfostackerPublishingService
         _httpClient = httpClient ?? SharedHttpClient;
         _baseUri = EnsureTrailingSlash(baseUri ?? ProductionBaseUri);
         _publishingTimeout = publishingTimeout ?? DefaultPublishingTimeout;
-        _attemptDirectory = attemptDirectory;
+        _publications = new InfostackerPublicationStore(_baseUri, attemptDirectory);
         if (_publishingTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(
@@ -103,32 +86,47 @@ public sealed class InfostackerPublishingService
         ArgumentNullException.ThrowIfNull(note);
         if (!note.IsMarkdownFile)
         {
-            throw new InfostackerPublishingException(
+            throw new PublishingException(
                 "Only a Markdown note inside the current folder can be published.");
         }
 
-        return await PublishCoreAsync(note.SourceFilePath, vaultRoot, null, null, null, null, cancellationToken)
+        return await PublishCoreAsync(note.SourceFilePath, vaultRoot, null, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    internal Task<string> PublishReviewedAsync(
+    public (PublicationState State, bool HasMarker) GetPublication(string notePath, string markdown)
+    {
+        var note = InfostackerNote.Parse(markdown);
+        var state = _publications.Read(_publications.Location(Path.GetFullPath(notePath)), note);
+        return (state, note.PublishedId is not null);
+    }
+
+    public string AddLinkMarker(string markdown, string url)
+    {
+        var id = Guid.ParseExact(new Uri(url).Segments[^1], "D");
+        var body = InfostackerNote.Parse(markdown).Body;
+        var newline = body.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        return $"{body}{newline}{newline}%% infostacker:published {id:D} %%";
+    }
+
+    public Task<string> PublishReviewedAsync(
         string notePath,
         string vaultRoot,
         string reviewedMarkdown,
         IReadOnlyList<ReviewedAttachment> reviewedAttachments,
         IReadOnlySet<string> approvedSuggestions,
         CancellationToken cancellationToken,
-        IReadOnlySet<string>? omittedOptionalAttachments = null)
-        => PublishCoreAsync(notePath, vaultRoot, reviewedMarkdown, reviewedAttachments, approvedSuggestions,
-            omittedOptionalAttachments, cancellationToken);
+        IReadOnlySet<string>? omittedOptionalAttachments = null,
+        PublicationState? reviewedPublication = null,
+        PublicationVersion? reviewedVersion = null)
+        => PublishCoreAsync(notePath, vaultRoot,
+            new ReviewedUpload(reviewedMarkdown, reviewedAttachments, approvedSuggestions,
+                omittedOptionalAttachments, reviewedPublication, reviewedVersion), cancellationToken);
 
     private async Task<string> PublishCoreAsync(
         string sourcePath,
         string vaultRoot,
-        string? reviewedMarkdown,
-        IReadOnlyList<ReviewedAttachment>? reviewedAttachments,
-        IReadOnlySet<string>? approvedSuggestions,
-        IReadOnlySet<string>? omittedOptionalAttachments,
+        ReviewedUpload? review,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
@@ -136,7 +134,7 @@ public sealed class InfostackerPublishingService
         var rootPath = Path.GetFullPath(vaultRoot);
         if (!File.Exists(notePath) || !VaultFilePath.IsUnlinkedDescendant(rootPath, notePath))
         {
-            throw new InfostackerPublishingException(
+            throw new PublishingException(
                 "Only a Markdown note inside the current folder can be published.");
         }
 
@@ -144,33 +142,55 @@ public sealed class InfostackerPublishingService
         using var deadlineCancellation = new CancellationTokenSource(_publishingTimeout);
         using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
-            deadlineCancellation.Token);
+            deadlineCancellation.Token, Lifetime);
         var operationToken = operationCancellation.Token;
-        var outcomeCanBeUnknown = false;
 
         try
         {
             var source = (await MarkdownFileRevision.ReadAsync(notePath, operationToken).ConfigureAwait(false)).Content;
-            if (reviewedMarkdown is not null && !string.Equals(source, reviewedMarkdown, StringComparison.Ordinal))
+            if (review is not null && !string.Equals(source, review.Markdown, StringComparison.Ordinal))
             {
-                throw new InfostackerPublishingException(
+                throw new PublishingException(
                     "The saved note changed. Reload the folder, then review the note again in Share.");
             }
 
-            var publication = PreparePublication(notePath, rootPath, source);
-            if (reviewedAttachments is not null && !publication.Attachments.SequenceEqual(
-                    reviewedAttachments.Select(review => review.Candidate)))
+            var note = InfostackerNote.Parse(source);
+            var location = _publications.Location(notePath);
+            using var lease = _publications.Acquire(location);
+            var state = _publications.Read(location, note);
+            if (review?.Publication is { } reviewedPublication
+                && (reviewedPublication.Id != state.Id || reviewedPublication.ETag != state.ETag
+                    || reviewedPublication.Key is not null && reviewedPublication.Key != state.Key))
+            {
+                throw new PublishingException("The publication changed. Close Share and review the note again.");
+            }
+            if (state is { Id: { } existingId, ETag: null })
+            {
+                // A marker from another device establishes identity, not permission
+                // to overwrite whatever is currently published.
+                var version = await GetVersionAsync(existingId, operationToken).ConfigureAwait(false);
+                _publications.Save(location, state with { ETag = version.ETag });
+                return version.Url;
+            }
+
+            var publication = PreparePublication(notePath, rootPath, note.Body);
+            if (review is not null && !publication.Attachments.SequenceEqual(
+                    review.Attachments.Select(item => item.Candidate)))
             {
                 throw AttachmentReviewChanged();
             }
 
-            var manifest = reviewedAttachments ?? await ReviewAttachmentsAsync(
-                notePath, rootPath, source, publication, operationToken).ConfigureAwait(false);
+            var manifest = review?.Attachments ?? await ReviewAttachmentsAsync(
+                notePath, rootPath, note.Body, publication, operationToken).ConfigureAwait(false);
             var attachments = manifest.Select(review => review.Attachment).ToArray();
             EnsureReferencedPdfsAreAvailable(attachments);
-            var uploadNames = CreateUploadNames(attachments, approvedSuggestions, omittedOptionalAttachments);
+            var uploadNames = CreateUploadNames(attachments, review?.ApprovedSuggestions, review?.OmittedAttachments);
             var title = Path.GetFileNameWithoutExtension(notePath);
-            var publishedMarkdown = $"{title}\n\n{BuildPublishedMarkdown(source, publication, uploadNames)}";
+            var publishedMarkdown = $"{title}\n\n{BuildPublishedMarkdown(note.Body, publication, uploadNames)}";
+            if (publishedMarkdown.Length > MaximumMarkdownLength)
+            {
+                throw new PublishingException("Infostacker accepts up to 1,000,000 characters including the title.");
+            }
             var remainingBytes = MaximumUploadBytes - Encoding.UTF8.GetByteCount(publishedMarkdown);
             CheckUploadSize(remainingBytes);
 
@@ -202,7 +222,7 @@ public sealed class InfostackerPublishingService
                         FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
                     var (hash, length) = await ReadAttachmentAsync(
                         input, remainingBytes, snapshot, operationToken).ConfigureAwait(false);
-                    if (reviewedAttachments is not null && hash != reviewedAttachments[index].ContentHash)
+                    if (hash != manifest[index].ContentHash)
                     {
                         throw AttachmentReviewChanged();
                     }
@@ -220,20 +240,8 @@ public sealed class InfostackerPublishingService
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException)
                 {
-                    if (reviewedAttachments is not null)
-                    {
-                        throw AttachmentReviewChanged(exception);
-                    }
-
-                    if (attachment.IsRequired)
-                    {
-                        throw new InfostackerPublishingException(
-                            $"Cannot publish because the referenced PDF '{attachment.FileName}' could not be included.",
-                            exception);
-                    }
-
-                    // Preserve the existing best-effort behavior for non-PDF
-                    // attachments. Explicit PDFs are mandatory instead.
+                    // Dropping a selected file here would change a replay or remove it on PUT.
+                    throw AttachmentReviewChanged(exception);
                 }
                 finally
                 {
@@ -241,111 +249,28 @@ public sealed class InfostackerPublishingService
                 }
             }
 
-            using var request = new HttpRequestMessage(
-                HttpMethod.Post,
-                new Uri(_baseUri, "sharing/uploadmarkdownwithfiles"))
+            if (form.Headers.ContentLength is { } lengthWithHeaders)
             {
-                Content = form
-            };
-            request.Headers.Accept.Add(
-                new MediaTypeWithQualityHeaderValue("application/json"));
-
+                CheckUploadSize(MaximumUploadBytes - lengthWithHeaders);
+            }
             operationToken.ThrowIfCancellationRequested();
-            var attemptKey = GetAttemptKey(attemptParts);
-            operationToken.ThrowIfCancellationRequested();
-            BeginAttempt(attemptKey);
-            outcomeCanBeUnknown = true;
-            using var response = await SendPublicationAsync(request, operationToken).ConfigureAwait(false);
-            if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
-            {
-                EndAttempt(attemptKey);
-                outcomeCanBeUnknown = false;
-            }
-
-            if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
-            {
-                throw new InfostackerPublishingException(
-                    "Infostacker rejected the upload because it exceeds the 100 MB limit.");
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                throw new InfostackerPublishingException(
-                    $"Infostacker returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
-            }
-
-            await using var responseStream =
-                await response.Content
-                    .ReadAsStreamAsync(operationToken)
-                    .ConfigureAwait(false);
-            var responseBytes = await ReadResponseBodyAsync(response, responseStream, operationToken)
+            using var request = state.Id is { } id
+                ? UpdateRequest(id, state.ETag, review?.ConfirmedVersion)
+                : PublishRequest(location, state, GetAttemptKey(attemptParts), note.Fingerprint(rootPath, notePath));
+            request.Content = form;
+            return await SendPublicationAsync(request, location, state, note.PendingKey, operationToken, cancellationToken)
                 .ConfigureAwait(false);
-            // Parsing receives the same operation token after the bounded read keeps synchronous parser work small.
-            await using var responseBodyStream = new MemoryStream(responseBytes, writable: false);
-            using var document = await JsonDocument.ParseAsync(
-                responseBodyStream,
-                cancellationToken: operationToken).ConfigureAwait(false);
-            // The sharing protocol requires an object response; JsonElement property access throws for valid scalar JSON.
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || !document.RootElement.TryGetProperty("id", out var idElement)
-                || idElement.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(idElement.GetString()))
-            {
-                throw new InfostackerPublishingException(
-                    "Infostacker returned an invalid publishing response.");
-            }
-
-            var id = idElement.GetString()!;
-            var publicUrl = new Uri(_baseUri, $"sharing/{Uri.EscapeDataString(id)}").AbsoluteUri;
-            EndAttempt(attemptKey);
-            return publicUrl;
-
-            async Task<HttpResponseMessage> SendPublicationAsync(HttpRequestMessage message, CancellationToken token)
-            {
-                try
-                {
-                    return await _httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token)
-                        .ConfigureAwait(false);
-                }
-                catch (HttpRequestException exception) when (
-                    !form.HasStartedWriting && IsProvenConnectionFailure(exception))
-                {
-                    // Failures after transmission starts can be from a redirected request.
-                    EndAttempt(attemptKey);
-                    outcomeCanBeUnknown = false;
-                    var diagnostic = exception.HttpRequestError == HttpRequestError.NameResolutionError
-                        ? "Could not resolve Infostacker's address. Retry when the connection is restored."
-                        : "Infostacker refused the connection. Retry when the service is available.";
-                    throw new InfostackerPublishingException(diagnostic, exception);
-                }
-            }
-        }
-        catch (InfostackerPublishingException exception) when (outcomeCanBeUnknown)
-        {
-            throw UnknownOutcome(exception.Message, exception);
-        }
-        catch (InfostackerPublishingException)
-        {
-            throw;
         }
         catch (OperationCanceledException exception) when (
-            !cancellationToken.IsCancellationRequested)
+            !cancellationToken.IsCancellationRequested && !Lifetime.IsCancellationRequested)
         {
             // A deadline or HttpClient timeout is a recoverable network failure, unlike an explicit user cancellation.
             const string message = "Publishing timed out before Infostacker returned a complete response.";
-            throw outcomeCanBeUnknown ? UnknownOutcome(message, exception) : new InfostackerPublishingException(message, exception);
-        }
-        catch (OperationCanceledException exception) when (outcomeCanBeUnknown)
-        {
-            throw UnknownOutcome("Publishing was cancelled after the upload started.", exception);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
+            throw new PublishingException(message, exception);
         }
         catch (MarkdownFileTooLargeException exception)
         {
-            throw new InfostackerPublishingException(exception.Message, exception);
+            throw new PublishingException(exception.Message, exception);
         }
         catch (Exception exception) when (
             exception is IOException
@@ -355,8 +280,7 @@ public sealed class InfostackerPublishingService
             or UriFormatException
             or OverflowException)
         {
-            const string message = "Failed to publish the note to Infostacker.";
-            throw outcomeCanBeUnknown ? UnknownOutcome(message, exception) : new InfostackerPublishingException(message, exception);
+            throw new PublishingException("Failed to publish the note to Infostacker.", exception);
         }
     }
 
@@ -365,7 +289,7 @@ public sealed class InfostackerPublishingService
            || (exception.HttpRequestError == HttpRequestError.ConnectionError
                && exception.GetBaseException() is SocketException { SocketErrorCode: SocketError.ConnectionRefused });
 
-    private static InfostackerPublishingException UnknownOutcome(string? detail = null, Exception? cause = null)
+    private static PublishingException UnknownOutcome(string? detail = null, Exception? cause = null)
         => new(detail is null ? UnknownOutcomeMessage : $"{detail} {UnknownOutcomeMessage}", cause, outcomeUnknown: true);
 
     private static string GetAttemptKey(IEnumerable<string> parts)
@@ -382,62 +306,18 @@ public sealed class InfostackerPublishingService
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    private void BeginAttempt(string key)
-    {
-        if (_attemptDirectory is null)
-        {
-            lock (_attempts)
-            {
-                if (!_attempts.Add(key))
-                {
-                    throw UnknownOutcome();
-                }
-            }
-
-            return;
-        }
-
-        Directory.CreateDirectory(_attemptDirectory);
-        var path = Path.Combine(_attemptDirectory, key);
-        try
-        {
-            using var marker = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-        }
-        catch (IOException exception) when (File.Exists(path))
-        {
-            throw UnknownOutcome(cause: exception);
-        }
-    }
-
-    private void EndAttempt(string key)
-    {
-        if (_attemptDirectory is null)
-        {
-            lock (_attempts)
-            {
-                _attempts.Remove(key);
-            }
-
-            return;
-        }
-
-        try
-        {
-            File.Delete(Path.Combine(_attemptDirectory, key));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            // If cleanup fails, the pending marker conservatively continues to block a retry.
-        }
-    }
-
-    internal Task<IReadOnlyList<ReviewedAttachment>> ReviewAttachmentsAsync(
+    public async Task<IReadOnlyList<ReviewedAttachment>> ReviewAttachmentsAsync(
         string notePath,
         string rootPath,
         string markdown,
         CancellationToken cancellationToken)
-        => ReviewAttachmentsAsync(notePath, rootPath, markdown, PreparePublication(notePath, rootPath, markdown),
-            cancellationToken);
+    {
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
+        operation.Token.ThrowIfCancellationRequested();
+        var body = InfostackerNote.Parse(markdown).Body;
+        return await ReviewAttachmentsAsync(notePath, rootPath, body, PreparePublication(notePath, rootPath, body),
+            operation.Token).ConfigureAwait(false);
+    }
 
     private static async Task<IReadOnlyList<ReviewedAttachment>> ReviewAttachmentsAsync(
         string notePath,
@@ -453,6 +333,7 @@ public sealed class InfostackerPublishingService
         var order = Enumerable.Range(0, reviewed.Length)
             .OrderByDescending(index => publication.Attachments[index].IsRequired);
         long defaultOptionalBytes = 0;
+        var defaultCount = 0;
         foreach (var index in order)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -460,6 +341,12 @@ public sealed class InfostackerPublishingService
             if (!attachment.IsAvailable)
             {
                 reviewed[index] = new ReviewedAttachment(attachment, null);
+                continue;
+            }
+            if (attachment.IsRequired && defaultCount == MaximumFiles)
+            {
+                reviewed[index] = new ReviewedAttachment(attachment with
+                    { Issue = "Infostacker accepts at most 20 attachments" }, null) { Candidate = attachment };
                 continue;
             }
 
@@ -473,7 +360,12 @@ public sealed class InfostackerPublishingService
                     afterRequiredBytes -= length;
                 }
                 var include = attachment.IsRequired
-                    || (!attachment.IsImplicit && length <= afterRequiredBytes - defaultOptionalBytes);
+                    || (!attachment.IsImplicit && defaultCount < MaximumFiles
+                        && length <= afterRequiredBytes - defaultOptionalBytes);
+                if (include)
+                {
+                    defaultCount++;
+                }
                 if (include && !attachment.IsRequired)
                 {
                     defaultOptionalBytes += length;
@@ -481,9 +373,9 @@ public sealed class InfostackerPublishingService
                 reviewed[index] = new ReviewedAttachment(attachment with { IncludedByDefault = include }, hash)
                     { Candidate = attachment };
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InfostackerPublishingException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PublishingException)
             {
-                var issue = exception is InfostackerPublishingException
+                var issue = exception is PublishingException
                     ? "the file exceeds the remaining 100 MB upload budget"
                     : "the file could not be read";
                 reviewed[index] = new ReviewedAttachment(attachment with { Issue = issue }, null) { Candidate = attachment };
@@ -540,12 +432,12 @@ public sealed class InfostackerPublishingService
     {
         if (remainingBytes < 0)
         {
-            throw new InfostackerPublishingException(
+            throw new PublishingException(
                 "The note and its embedded attachments exceed Infostacker's 100 MB upload limit.");
         }
     }
 
-    private static InfostackerPublishingException AttachmentReviewChanged(Exception? cause = null)
+    private static PublishingException AttachmentReviewChanged(Exception? cause = null)
         => new("The attachments changed or could not be read. Close Share and review the note again before publishing.", cause);
 
     private static async Task<byte[]> ReadResponseBodyAsync(
@@ -555,7 +447,7 @@ public sealed class InfostackerPublishingService
     {
         if (response.Content.Headers.ContentLength is > MaximumResponseBodyBytes)
         {
-            throw new InfostackerPublishingException(
+            throw new PublishingException(
                 "Infostacker returned a publishing response that exceeds the 1 MB limit.");
         }
 
@@ -576,7 +468,7 @@ public sealed class InfostackerPublishingService
                 if (body.Length + bytesRead > MaximumResponseBodyBytes)
                 {
                     // Count bytes while reading because a peer can omit or lie about Content-Length.
-                    throw new InfostackerPublishingException(
+                    throw new PublishingException(
                         "Infostacker returned a publishing response that exceeds the 1 MB limit.");
                 }
 
@@ -615,7 +507,7 @@ public sealed class InfostackerPublishingService
             return [];
         }
 
-        return PreparePublication(notePath, rootPath, markdown).Attachments;
+        return PreparePublication(notePath, rootPath, InfostackerNote.Parse(markdown).Body).Attachments;
     }
 
     private static PreparedPublication PreparePublication(string notePath, string rootPath, string source)
@@ -646,7 +538,8 @@ public sealed class InfostackerPublishingService
             {
                 attachmentIndex = attachments.Count;
                 paths.Add(identity, attachmentIndex);
-                attachments.Add(new PublicationAttachment(Path.GetFileName(identity), identity, isPdf, IsImplicit: false, null));
+                attachments.Add(new PublicationAttachment(Path.GetFileName(identity), identity, isPdf, IsImplicit: false,
+                    FormatIssue(identity)));
             }
 
             embeds.Add(new PublicationEmbed(embed, attachmentIndex));
@@ -677,12 +570,38 @@ public sealed class InfostackerPublishingService
             {
                 var fileName = Path.GetFileName(identity);
                 var isPdf = Path.GetExtension(fileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
-                attachments.Add(new PublicationAttachment(fileName, identity, isPdf, IsImplicit: true, null)
+                attachments.Add(new PublicationAttachment(fileName, identity, isPdf, IsImplicit: true, FormatIssue(identity))
                 {
                     IsConversionSource = isConversionSource
                 });
             }
         }
+    }
+
+    private static string? FormatIssue(string path)
+        => SupportedExtensions.Contains(Path.GetExtension(path)) ? null : "file type not supported by Infostacker";
+
+    // Match NoteFiles.Normalize in InfostackerService before comparing names.
+    [GeneratedRegex(@"[^a-zA-Z0-9().\- ]")]
+    private static partial Regex UnsafeNameCharacters();
+
+    private static string StoredName(string name) => UnsafeNameCharacters().Replace(name, "_");
+
+    private static string UploadName(string name, string suffix = "")
+    {
+        var extension = Path.GetExtension(name);
+        var stem = Path.GetFileNameWithoutExtension(name);
+        var budget = MaximumFileNameLength - extension.Length - suffix.Length;
+        if (stem.Length > budget)
+        {
+            stem = StoredName(stem)[..budget];
+        }
+        // Quoted multipart filenames cannot contain quotes or line breaks.
+        if (stem.IndexOfAny(['"', '\r', '\n']) >= 0)
+        {
+            stem = StoredName(stem);
+        }
+        return stem + suffix + extension;
     }
 
     private static Dictionary<int, string> CreateUploadNames(
@@ -704,25 +623,27 @@ public sealed class InfostackerPublishingService
                     ? attachment.IncludedByDefault
                     : !omittedOptionalAttachments.Contains(attachment.ResolvedPath!));
         }).ToArray();
-        var reserved = included.Select(index => attachments[index].FileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (included.Length > MaximumFiles)
+        {
+            throw new PublishingException("Select at most 20 attachments for Infostacker.");
+        }
+
+        var reserved = included.Select(index => StoredName(UploadName(attachments[index].FileName)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var names = new Dictionary<int, string>();
         foreach (var index in included)
         {
             var original = attachments[index].FileName;
-            var name = original;
-            if (!used.Add(name))
+            var name = UploadName(original);
+            if (!used.Add(StoredName(name)))
             {
-                var stem = Path.GetFileNameWithoutExtension(original);
-                var extension = Path.GetExtension(original);
                 var suffix = 2;
                 do
                 {
-                    name = $"{stem} ({suffix++}){extension}";
+                    name = UploadName(original, $" ({suffix++})");
                 }
-                while (!reserved.Add(name));
-
-                used.Add(name);
+                while (!reserved.Add(StoredName(name)));
             }
 
             names.Add(index, name);
@@ -736,33 +657,42 @@ public sealed class InfostackerPublishingService
         PreparedPublication publication,
         IReadOnlyDictionary<int, string> uploadNames)
     {
-        var collidingNames = uploadNames.Keys.GroupBy(
-                index => publication.Attachments[index].FileName, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Count() > 1)
-            .SelectMany(group => group)
-            .ToHashSet();
-        if (collidingNames.Count > 0)
+        // Preserve plugin-compatible paths and aliases on a replay. The service
+        // matches basenames but does not decode URLs or strip page fragments.
+        var collisions = uploadNames.Keys
+            .GroupBy(index => StoredName(publication.Attachments[index].FileName), StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1).SelectMany(group => group).ToHashSet();
+        var updated = new StringBuilder();
+        var start = 0;
+        foreach (var (embed, index) in publication.Embeds)
         {
-            var updated = new StringBuilder(source);
-            foreach (var (embed, attachmentIndex) in publication.Embeds.Reverse())
+            if (!uploadNames.TryGetValue(index, out var name))
             {
-                if (!collidingNames.Contains(attachmentIndex))
-                {
-                    continue;
-                }
-
-                var markupIndex = embed.Target.IndexOfAny(['#', '|']);
-                var markup = markupIndex >= 0 ? embed.Target[markupIndex..] : string.Empty;
-                var uploadName = ObsidianEmbedTarget.EscapeLiteralPath(uploadNames[attachmentIndex]);
-                updated.Remove(embed.Start, embed.Length).Insert(embed.Start, $"![[{uploadName}{markup}]]");
+                // An unchecked embed would expose its path and alias as literal text on the public page.
+                updated.Append(source, start, embed.Start - start);
+                start = embed.Start + embed.Length;
+                continue;
             }
 
-            source = updated.ToString();
+            var aliasIndex = embed.Target.IndexOf('|');
+            var alias = aliasIndex >= 0 ? embed.Target[aliasIndex..] : string.Empty;
+            var path = aliasIndex >= 0 ? embed.Target[..aliasIndex] : embed.Target;
+            if (!collisions.Contains(index) && !Path.IsPathRooted(path) && path[(path.LastIndexOf('/') + 1)..] == name)
+            {
+                continue;
+            }
+            updated.Append(source, start, embed.Start - start);
+            updated.Append("![[").Append(StoredName(name)).Append(alias).Append("]]");
+            start = embed.Start + embed.Length;
+        }
+        if (start > 0)
+        {
+            source = updated.Append(source, start, source.Length - start).ToString();
         }
 
         var generatedEmbeds = uploadNames
             .Where(pair => publication.Attachments[pair.Key].IsImplicit)
-            .Select(pair => $"![[{ObsidianEmbedTarget.EscapeLiteralPath(pair.Value)}]]")
+            .Select(pair => $"![[{StoredName(pair.Value)}]]")
             .ToArray();
         return generatedEmbeds.Length == 0 ? source : AttachmentDropImportService.InsertMarkdownEmbeds(source, generatedEmbeds);
     }
@@ -778,7 +708,7 @@ public sealed class InfostackerPublishingService
             .ToArray();
         if (missingPdfs.Length > 0)
         {
-            throw new InfostackerPublishingException(
+            throw new PublishingException(
                 "Cannot publish because these PDFs could not be included: "
                 + string.Join(", ", missingPdfs));
         }

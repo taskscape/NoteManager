@@ -34,16 +34,39 @@ internal sealed class NoteManagerAppSession : IDisposable
 
     public Window MainWindow { get; }
 
-    public static NoteManagerAppSession Launch(string folderPath, bool enableAutomation = false)
+    public void TerminateWithoutSaving()
     {
-        var startInfo = new ProcessStartInfo(UiTestPaths.ApplicationExecutable)
+        _application.Kill();
+        WaitForExit();
+    }
+
+    public void WaitForExit()
+        => UiWait.Until(() => _application.HasExited, "the launched NoteManager process to exit");
+
+    public static NoteManagerAppSession Launch(
+        string folderPath, bool enableAutomation = false, Uri? infostackerBaseUri = null,
+        string? executablePath = null)
+    {
+        var executable = executablePath ?? UiTestPaths.ApplicationExecutable;
+        var startInfo = new ProcessStartInfo(executable)
         {
             UseShellExecute = false,
-            WorkingDirectory = Path.GetDirectoryName(
-                UiTestPaths.ApplicationExecutable)
+            WorkingDirectory = Path.GetDirectoryName(executable)
         };
         startInfo.ArgumentList.Add("--folder");
         startInfo.ArgumentList.Add(folderPath);
+        if (infostackerBaseUri is not null)
+        {
+            if (!infostackerBaseUri.IsLoopback)
+            {
+                throw new ArgumentException("UI tests may only publish to a local service.");
+            }
+            startInfo.ArgumentList.Add("--infostacker-base-url");
+            startInfo.ArgumentList.Add(infostackerBaseUri.AbsoluteUri);
+            // Keep the test local even if a regression makes the plugin use its HTTPS default.
+            startInfo.Environment["HTTPS_PROXY"] = infostackerBaseUri.AbsoluteUri;
+            startInfo.Environment["NO_PROXY"] = infostackerBaseUri.Host;
+        }
         var automationPipeName = enableAutomation ? $"nm-ui-{Guid.NewGuid():N}"[..32] : null;
         if (automationPipeName is not null)
         {
@@ -93,11 +116,23 @@ internal sealed class NoteManagerAppSession : IDisposable
             $"automation id '{automationId}'",
             timeout);
 
+    // Avalonia menus can be hosted in a separate popup window.
+    public AutomationElement? FindInOpenWindows(string automationId)
+        => _automation.GetDesktop().FindAllChildren(cf => cf.ByProcessId(_application.ProcessId))
+            .Select(root => root.FindFirstDescendant(cf => cf.ByAutomationId(automationId)))
+            .FirstOrDefault(element => element is not null);
+
     public Window WaitForWindow(string title, TimeSpan? timeout = null)
         => UiWait.UntilNotNull(
             () => FindTopLevelWindow(title),
             $"window '{title}'",
             timeout);
+
+    public bool IsWindowOpen(string title) => FindTopLevelWindow(title) is not null;
+
+    public bool OwnsPoint(System.Drawing.Point point) => OwnsWindow(WindowFromPoint(point));
+
+    public System.Drawing.Rectangle ScreenBounds(nint handle) => _automation.FromHandle(handle).BoundingRectangle;
 
     public async Task<CheckBox> OpenPluginsDialogAsync(string pluginName)
     {
@@ -117,6 +152,26 @@ internal sealed class NoteManagerAppSession : IDisposable
                 ?.AsCheckBox(),
             $"plugin activation toggle '{pluginName}'");
     }
+
+    public async Task ToggleInfostackerAsync(bool enable)
+    {
+        var toggle = await OpenPluginsDialogAsync("Infostacker Sharing");
+        if (toggle.IsChecked is not bool current || current == enable)
+        {
+            throw new InvalidOperationException($"Expected Infostacker Sharing to start with activation set to {!enable}.");
+        }
+
+        toggle.Toggle();
+        UiWait.Until(() => toggle.IsEnabled && toggle.IsChecked == enable, "Infostacker activation to change");
+        WaitForPluginsByAutomationId("ClosePluginsButton").AsButton().Invoke();
+        UiWait.Until(() => FindTopLevelWindow(PluginsDialogTitle) is null, "Plugins dialog to close");
+        WaitForShareVisibility(enable);
+    }
+
+    public void WaitForShareVisibility(bool visible)
+        => UiWait.Until(
+            () => (MainWindow.FindFirstDescendant(cf => cf.ByAutomationId("ShareToolbarButton")) is not null) == visible,
+            visible ? "Share to appear on the toolbar" : "Share to disappear from the toolbar");
 
     public AutomationElement WaitForPluginsByAutomationId(
         string automationId,
@@ -155,7 +210,7 @@ internal sealed class NoteManagerAppSession : IDisposable
         var searchBox = WaitForByAutomationId("SearchBox").AsTextBox();
         searchBox.Focus();
         Keyboard.Type(value);
-        Keyboard.Press(VirtualKeyShort.RETURN);
+        Keyboard.Type(VirtualKeyShort.RETURN);
     }
 
     public void FocusSearchAndType(string value)
@@ -200,7 +255,7 @@ internal sealed class NoteManagerAppSession : IDisposable
         var editor = WaitForByAutomationId("SelectedNoteTitleEditor").AsTextBox();
         editor.Text = fileName;
         editor.Focus();
-        Keyboard.Press(VirtualKeyShort.RETURN);
+        Keyboard.Type(VirtualKeyShort.RETURN);
     }
 
     public void RenameSelectedNoteAndLeaveEditor(string fileName)
@@ -245,6 +300,10 @@ internal sealed class NoteManagerAppSession : IDisposable
 
     public Task<string?> ChangeFolderAsync(string path) => SendAutomationCommandAsync($"folder|{path}");
 
+    public Task<string?> OpenShareAsync() => SendAutomationCommandAsync("open-share");
+
+    public Task<string?> ShowPdfPickerAsync() => SendAutomationCommandAsync("show-pdf-picker");
+
     private async Task<string?> SendAutomationCommandAsync(string command)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -267,6 +326,9 @@ internal sealed class NoteManagerAppSession : IDisposable
 
     public void SelectNavigationItem(string itemName)
         => SelectListItem("NavigationList", itemName);
+
+    public ListBoxItem WaitForNavigationItem(string label)
+        => WaitForListItem(WaitForByAutomationId("NavigationList").AsListBox(), label, "NavigationList");
 
     private void SelectListItem(string listId, string itemName)
     {
@@ -346,13 +408,11 @@ internal sealed class NoteManagerAppSession : IDisposable
 
         builder
             .Append(' ', depth * 2)
-            .Append(ReadAutomationProperty(
-                () => element.ControlType.ToString(),
-                "<unsupported>"))
+            .Append(element.Properties.ControlType.ValueOrDefault)
             .Append(" Id='")
-            .Append(ReadAutomationProperty(() => element.AutomationId))
+            .Append(element.Properties.AutomationId.ValueOrDefault)
             .Append("' Name='")
-            .Append(ReadAutomationProperty(() => element.Name))
+            .Append(element.Properties.Name.ValueOrDefault)
             .AppendLine("'");
         if (depth >= maxDepth)
         {
@@ -417,6 +477,9 @@ internal sealed class NoteManagerAppSession : IDisposable
     private delegate bool EnumWindowsCallback(nint handle, nint parameter);
 
     [DllImport("user32.dll")]
+    internal static extern nint WindowFromPoint(System.Drawing.Point point);
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumWindows(EnumWindowsCallback callback, nint parameter);
 
@@ -426,18 +489,4 @@ internal sealed class NoteManagerAppSession : IDisposable
 
     [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetWindowText(nint handle, StringBuilder caption, int capacity);
-
-    private static string ReadAutomationProperty(
-        Func<string> read,
-        string unsupportedValue = "")
-    {
-        try
-        {
-            return read();
-        }
-        catch (NotSupportedException)
-        {
-            return unsupportedValue;
-        }
-    }
 }

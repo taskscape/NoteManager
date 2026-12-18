@@ -61,6 +61,14 @@ public partial class ShareDialog : Window
         }
     }
 
+    private void SaveLink_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (_review is { } review)
+        {
+            ViewModel.SavePublicLinkInNote(review);
+        }
+    }
+
     private async void CopyLink_OnClick(object? sender, RoutedEventArgs e)
     {
         if (_review is { } review)

@@ -43,9 +43,11 @@ internal abstract class UiTestBase
     protected NoteManagerAppSession Launch(
         int expectedNoteCount = 7,
         bool waitForIndex = true,
-        bool enableAutomation = false)
+        bool enableAutomation = false,
+        Uri? infostackerBaseUri = null,
+        string? executablePath = null)
     {
-        Session = NoteManagerAppSession.Launch(Vault.RootPath, enableAutomation);
+        Session = NoteManagerAppSession.Launch(Vault.RootPath, enableAutomation, infostackerBaseUri, executablePath);
         Session.WaitForNoteCount(expectedNoteCount);
         if (waitForIndex)
         {

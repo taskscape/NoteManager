@@ -12,7 +12,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly RangeObservableCollection<NoteItem> _allNotes;
     private readonly RangeObservableCollection<NoteItem> _visibleNotes;
     private readonly ObservableCollection<PublicationAttachment> _publishAttachments = [];
-    private readonly InfostackerPublishingService _infostackerPublishingService;
+    private INotePublisher? _publisher;
     private readonly ApplicationActivityLog _activityLog;
     // Injectable reader makes transient file-access recovery deterministic in regression tests.
     private readonly Func<string, MarkdownFileRevision> _readMarkdownContent;
@@ -56,6 +56,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string? _publishedPublicUrl;
     private PublicationReview? _publicationReview;
     private bool _publicationOutcomeUnknown;
+    private PublicationVersion? _conflictingVersion;
+    private bool _hasReviewedPublicVersion;
     private bool _restoringPublicationSelection;
     private bool _restoringFolderSelection;
     private bool _isDisposed;
@@ -80,11 +82,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private const string AllNotesFilterKey = "*";
     private const string UntaggedFilterKey = "__untagged__";
 
-    public MainViewModel(
-        InfostackerPublishingService? infostackerPublishingService = null,
+    public MainViewModel(ApplicationActivityLog? activityLog = null)
+        : this(publisher: null, activityLog)
+    {
+    }
+
+    internal MainViewModel(
+        INotePublisher? publisher,
         ApplicationActivityLog? activityLog = null)
         : this(
-            infostackerPublishingService,
+            publisher,
             activityLog,
             useSampleDataForTesting: false,
             readMarkdownContent: MarkdownFileRevision.Read,
@@ -99,7 +106,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     internal MainViewModel(Func<string, MarkdownFileRevision> readMarkdownContent)
         : this(
-            infostackerPublishingService: null,
+            publisher: null,
             activityLog: null,
             useSampleDataForTesting: false,
             readMarkdownContent: readMarkdownContent,
@@ -117,7 +124,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Func<string, MarkdownFolderLoadResult> loadMarkdownFolder,
         Func<string, string>? createMarkdownFile = null)
         : this(
-            infostackerPublishingService: null,
+            publisher: null,
             activityLog: null,
             useSampleDataForTesting: false,
             readMarkdownContent: MarkdownFileRevision.Read,
@@ -134,7 +141,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     internal MainViewModel(Action<string> deleteMarkdownFile)
         : this(
-            infostackerPublishingService: null,
+            publisher: null,
             activityLog: null,
             useSampleDataForTesting: false,
             readMarkdownContent: MarkdownFileRevision.Read,
@@ -150,7 +157,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     internal MainViewModel(Action afterPdfImportFiles)
         : this(
-            infostackerPublishingService: null,
+            publisher: null,
             activityLog: null,
             useSampleDataForTesting: false,
             readMarkdownContent: MarkdownFileRevision.Read,
@@ -161,14 +168,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     internal MainViewModel(DraftRecoveryStore draftRecoveryStore)
-        : this(infostackerPublishingService: null, activityLog: null, useSampleDataForTesting: false,
+        : this(publisher: null, activityLog: null, useSampleDataForTesting: false,
             MarkdownFileRevision.Read, MarkdownFolderService.LoadFolder, File.Delete, afterPdfImportFiles: null,
             draftRecoveryStore: draftRecoveryStore)
     {
     }
 
     private MainViewModel(
-        InfostackerPublishingService? infostackerPublishingService,
+        INotePublisher? publisher,
         ApplicationActivityLog? activityLog,
         bool useSampleDataForTesting,
         Func<string, MarkdownFileRevision> readMarkdownContent,
@@ -178,8 +185,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Func<string, string>? createMarkdownFile = null,
         DraftRecoveryStore? draftRecoveryStore = null)
     {
-        _infostackerPublishingService =
-            infostackerPublishingService ?? new InfostackerPublishingService();
+        _publisher = publisher;
         // Share failures are recoverable, but still need the application log's full exception details.
         _activityLog = activityLog ?? new ApplicationActivityLog();
         _draftRecoveryStore = draftRecoveryStore ?? new DraftRecoveryStore();
@@ -201,7 +207,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         NewNoteCommand = new AsyncRelayCommand(_ => CreateNewNoteAsync(), _ => CanCreateNote);
         ClearTagFilterCommand = new RelayCommand(_ => ClearTagFilter());
         SyncCommand = new RelayCommand(_ => Sync());
-        ShareCommand = new RelayCommand(_ => ToggleSharePanel());
+        ShareCommand = new RelayCommand(_ => ToggleSharePanel(), _ => IsSharingAvailable);
         CloseShareCommand = new RelayCommand(_ => IsSharePanelOpen = false);
         RetryLoadSelectedNoteCommand = new RelayCommand(
             _ => RetryLoadSelectedNote(),
@@ -240,11 +246,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// Creates a view model populated with the design samples for tests that
     /// need representative note data without opening a user folder.
     /// </summary>
-    public static MainViewModel CreateWithSampleDataForTesting(
-        InfostackerPublishingService? infostackerPublishingService = null,
-        ApplicationActivityLog? activityLog = null)
+    public static MainViewModel CreateWithSampleDataForTesting(ApplicationActivityLog? activityLog = null)
         => new(
-            infostackerPublishingService,
+            publisher: null,
             activityLog,
             useSampleDataForTesting: true,
             readMarkdownContent: MarkdownFileRevision.Read,
@@ -414,10 +418,35 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool IsSharingAvailable => _publisher is not null;
+
+    internal void SetPublisher(INotePublisher? publisher)
+    {
+        if (ReferenceEquals(_publisher, publisher))
+        {
+            return;
+        }
+
+        _publisher = publisher;
+        _publicationReview = null;
+        CancelPublishing();
+        _publicationOutcomeUnknown = false;
+        PublishedPublicUrl = null;
+        ShareStatusText = string.Empty;
+        _publishAttachments.Clear();
+        SetConflictingVersion(null);
+        IsSharePanelOpen = false;
+        OnPropertyChanged(nameof(IsSharingAvailable));
+        OnPropertyChanged(nameof(CanPublishSelectedNote));
+        OnPropertyChanged(nameof(CurrentPublicVersionUrl));
+        OnPropertyChanged(nameof(ShowExistingLink));
+        ShareCommand.RaiseCanExecuteChanged();
+    }
+
     public bool IsSharePanelOpen
     {
         get => _isSharePanelOpen;
-        set => SetProperty(ref _isSharePanelOpen, value);
+        set => SetProperty(ref _isSharePanelOpen, value && IsSharingAvailable);
     }
 
     public bool IsPublishing
@@ -448,18 +477,58 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _publishedPublicUrl, value))
             {
                 OnPropertyChanged(nameof(HasPublishedPublicUrl));
+                OnPropertyChanged(nameof(ShowExistingLink));
+                OnPropertyChanged(nameof(CanSavePublicLinkInNote));
             }
         }
     }
 
     public bool HasPublishedPublicUrl => PublishedPublicUrl is not null;
 
-    public bool CanSubmitPublication => CanPublishSelectedNote && !_publicationOutcomeUnknown;
+    public bool CanSubmitPublication => CanPublishSelectedNote && !_publicationOutcomeUnknown
+        && (!RequiresVersionReview || HasReviewedPublicVersion);
 
-    public string ShareActionText
-        => IsPublishing
-            ? "Publishing…"
-            : "Publish and copy public link";
+    public bool RequiresVersionReview => _conflictingVersion is not null;
+    public bool ShowExistingLink => !HasPublishedPublicUrl && CurrentPublicVersionUrl is not null;
+    public string? CurrentPublicVersionUrl => _publicationReview?.Publication is { Id: { } id, ETag: not null }
+        ? _publisher?.NoteUri(id).AbsoluteUri : null;
+    public bool HasReviewedPublicVersion
+    {
+        get => _hasReviewedPublicVersion;
+        set
+        {
+            if (SetProperty(ref _hasReviewedPublicVersion, value))
+            {
+                OnPropertyChanged(nameof(CanSubmitPublication));
+            }
+        }
+    }
+
+    private void SetConflictingVersion(PublicationVersion? version)
+    {
+        _conflictingVersion = version;
+        HasReviewedPublicVersion = false;
+        OnPropertyChanged(nameof(RequiresVersionReview));
+        OnPropertyChanged(nameof(CanSubmitPublication));
+    }
+
+    public string ShareActionText => IsPublishing ? "Publishing…" : _publicationReview?.Publication switch
+    {
+        { Id: not null, ETag: null } => "Verify and copy existing link",
+        { Id: not null } => "Update and copy public link",
+        { Key: not null } => "Retry and copy public link",
+        _ => "Publish and copy public link"
+    };
+
+    public string ShareDescription => _publicationReview?.Publication switch
+    {
+        { Id: not null, ETag: null } => "Verify the synced link without uploading. Reopen Share to publish local changes.",
+        { Id: not null } => "Replace the note and attachments at the existing link. Anyone with the link will see the update.",
+        { Key: not null } => "Recover the link using the same text and attachments as the first upload.",
+        _ => "Create a public link for this note and copy it to the clipboard."
+    };
+
+    public bool CanSavePublicLinkInNote => HasPublishedPublicUrl && _publicationReview is { HasMarker: false };
 
     public string PublishAttachmentSummary
     {
@@ -474,15 +543,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     : $"{unavailablePdfs:N0} referenced PDFs must be restored before publishing.";
             }
 
-            var readyFiles = _publishAttachments.Count(attachment => attachment.IsAvailable && !attachment.IsImplicit);
+            var readyFiles = _publishAttachments.Count(attachment => attachment.IsAvailable && attachment.IncludedByDefault);
             var suggestions = _publishAttachments.Count(attachment => attachment.IsAvailable && attachment.IsImplicit);
             var unavailable = _publishAttachments.Count(attachment => !attachment.IsAvailable);
             var summary = readyFiles switch
             {
-                0 => "No referenced attachments will be included.",
-                1 => "1 referenced attachment will be included.",
-                _ => $"{readyFiles:N0} referenced attachments will be included."
+                0 => "No attachments selected by default.",
+                1 => "1 attachment selected by default.",
+                _ => $"{readyFiles:N0} attachments selected by default."
             };
+            if (_publishAttachments.Count > 20)
+            {
+                summary += " Select up to 20 files.";
+            }
             if (suggestions > 0)
             {
                 summary += " Select any suggested originals to include them.";
@@ -620,7 +693,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
            && SelectedNote is { IsContentLoaded: true };
 
     public bool CanPublishSelectedNote
-        => CanEditSelectedNote && !IsPublishing;
+        => IsSharingAvailable && CanEditSelectedNote && !IsPublishing;
 
     public bool CanAssignTags
         => SelectedNote is { } note && CanAssignTagsTo(note);
@@ -1735,16 +1808,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         internal PublicationReview(
             NoteOperationTarget target,
             string markdown,
-            IReadOnlyList<InfostackerPublishingService.ReviewedAttachment> attachments)
+            IReadOnlyList<ReviewedAttachment> attachments,
+            PublicationState publication,
+            bool hasMarker)
         {
             Target = target;
             Markdown = markdown;
             Attachments = attachments;
+            Publication = publication;
+            HasMarker = hasMarker;
         }
 
         internal NoteOperationTarget Target { get; }
         internal string Markdown { get; }
-        internal IReadOnlyList<InfostackerPublishingService.ReviewedAttachment> Attachments { get; }
+        internal IReadOnlyList<ReviewedAttachment> Attachments { get; }
+        internal PublicationState Publication { get; }
+        internal bool HasMarker { get; set; }
+        internal bool IsReconnect => Publication is { Id: not null, ETag: null };
         public string NotePath => Path.GetRelativePath(Target.VaultPath, Target.SourceFilePath);
     }
 
@@ -1755,6 +1835,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public async Task<PublicationReview?> CreatePublicationReviewAsync()
     {
+        if (_publisher is not { } publisher)
+        {
+            return null;
+        }
         var note = SelectedNote;
         if (note is null || !CanPublishSelectedNote || CreateSelectedNoteOperationTarget() is not { } target)
         {
@@ -1766,8 +1850,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         try
         {
             var markdown = note.PlainTextContent;
-            var reviewedAttachments = await Task.Run(() => _infostackerPublishingService.ReviewAttachmentsAsync(
-                target.SourceFilePath, target.VaultPath, markdown, CancellationToken.None));
+            var (publication, hasMarker) = publisher.GetPublication(target.SourceFilePath, markdown);
+            IReadOnlyList<ReviewedAttachment> reviewedAttachments =
+                publication is { Id: not null, ETag: null } ? [] :
+                    await Task.Run(() => publisher.ReviewAttachmentsAsync(
+                        target.SourceFilePath, target.VaultPath, markdown, CancellationToken.None));
+            if (!ReferenceEquals(_publisher, publisher))
+            {
+                return null;
+            }
             if (!CanPublishSelectedNote || !MatchesPublicationTarget(target, markdown, SelectedNote))
             {
                 ShareStatusText = "The note changed. Open Share again to review the current note.";
@@ -1775,10 +1866,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return null;
             }
 
-            var review = new PublicationReview(target, markdown, reviewedAttachments);
+            var review = new PublicationReview(target, markdown, reviewedAttachments, publication, hasMarker);
             _publicationReview = review;
             _publicationOutcomeUnknown = false;
-            OnPropertyChanged(nameof(CanSubmitPublication));
+            SetConflictingVersion(null);
+            OnPropertyChanged(nameof(ShareDescription));
+            OnPropertyChanged(nameof(ShareActionText));
+            OnPropertyChanged(nameof(CurrentPublicVersionUrl));
+            OnPropertyChanged(nameof(ShowExistingLink));
             PublishedPublicUrl = null;
             _publishAttachments.Clear();
             foreach (var reviewedAttachment in reviewedAttachments)
@@ -1789,16 +1884,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NotifyPublishAttachmentPreviewChanged();
             ShareStatusText = _publishAttachments.Any(attachment => attachment.IsRequired && !attachment.IsAvailable)
                 ? "A referenced PDF needs attention. Review its listed correction before publishing."
-                : PublishAttachmentSummary;
+                : string.Empty;
             return review;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
         }
         catch (Exception exception) when (
             exception is IOException
             or UnauthorizedAccessException
             or ArgumentException
-            or InfostackerPublishingException)
+            or PublishingException)
         {
-            ShareStatusText = $"Could not inspect attachments: {exception.Message}";
+            if (!ReferenceEquals(_publisher, publisher))
+            {
+                return null;
+            }
+            ShareStatusText = $"Could not prepare sharing. {exception.Message}";
             SetStatus(ShareStatusText);
             return null;
         }
@@ -1824,7 +1927,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(review);
         ArgumentNullException.ThrowIfNull(approvedSuggestions);
-        if (!ReferenceEquals(review, _publicationReview) || !CanSubmitPublication || HasPublishedPublicUrl)
+        if (_publisher is not { } publisher || !ReferenceEquals(review, _publicationReview)
+            || !CanSubmitPublication || HasPublishedPublicUrl)
         {
             return null;
         }
@@ -1868,29 +1972,45 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var cancellationToken = publishingCancellation.Token;
 
         IsPublishing = true;
-        ShareStatusText = $"Publishing {note.FileName}…";
+        ShareStatusText = review.IsReconnect ? "Verifying the existing link…" : $"Publishing {note.FileName}…";
         try
         {
-            var publicUrl = await _infostackerPublishingService.PublishReviewedAsync(
+            var publicUrl = await publisher.PublishReviewedAsync(
                 target.SourceFilePath,
                 target.VaultPath,
                 review.Markdown,
                 review.Attachments,
                 approvedSuggestions.ToHashSet(StringComparer.Ordinal),
                 cancellationToken,
-                omittedOptionalAttachments?.ToHashSet(StringComparer.Ordinal));
+                omittedOptionalAttachments?.ToHashSet(StringComparer.Ordinal),
+                review.Publication,
+                _conflictingVersion);
+            if (!ReferenceEquals(review, _publicationReview))
+            {
+                return null;
+            }
+            SetConflictingVersion(null);
             PublishedPublicUrl = publicUrl;
-            ShareStatusText = "Published. Copying public link…";
-            SetStatus($"Published note to Infostacker: {publicUrl}");
+            ShareStatusText = review.IsReconnect ? "Verified. Copying public link…" : "Published. Copying public link…";
+            SetStatus(review.IsReconnect ? $"Verified existing Infostacker link: {publicUrl}" : $"Published note to Infostacker: {publicUrl}");
             return publicUrl;
+        }
+        catch (Exception exception) when (!ReferenceEquals(review, _publicationReview)
+                                          && exception is OperationCanceledException or PublishingException)
+        {
+            return null;
         }
         catch (OperationCanceledException)
         {
             ShareStatusText = "Publishing cancelled.";
             return null;
         }
-        catch (InfostackerPublishingException exception)
+        catch (PublishingException exception)
         {
+            if (exception.CurrentVersion is { } current)
+            {
+                SetConflictingVersion(current);
+            }
             if (exception.OutcomeUnknown)
             {
                 _publicationOutcomeUnknown = true;
@@ -1914,6 +2034,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // The active operation owns disposal so a dialog cancel cannot dispose a token still being observed by HttpClient.
             publishingCancellation.Dispose();
         }
+    }
+
+    public void SavePublicLinkInNote(PublicationReview review)
+    {
+        if (!ReferenceEquals(review, _publicationReview) || !CanSavePublicLinkInNote
+            || SelectedNote is not { } note || !MatchesPublicationTarget(review.Target, review.Markdown, note)
+            || PublishedPublicUrl is not { } url || _publisher is not { } publisher)
+        {
+            ShareStatusText = "The note changed. Reopen Share before saving the link in it.";
+            return;
+        }
+
+        // Opt in only. A vault may be checked into a repository shared with others.
+        note.PlainTextContent = publisher.AddLinkMarker(review.Markdown, url);
+        if (!TrySaveNote(note, updateSearchIndex: true, allowConflictOverwrite: false))
+        {
+            ShareStatusText = StatusText;
+            return;
+        }
+
+        review.HasMarker = true;
+        OnPropertyChanged(nameof(CanSavePublicLinkInNote));
+        ShareStatusText = "Saved the private link marker. Sync this note to use the same link on other devices.";
     }
 
     public async Task CopyPublishedPublicLinkAsync(

@@ -47,6 +47,12 @@ Avalonia application and writes TRX results, screenshots, and UI Automation
 trees below `artifacts/ui-tests` when applicable. Portable tier TRX files are
 written below `artifacts/test-results`.
 
+The [Infostacker sharing scenario](../tests/NoteManager.Desktop.UiTests/README.md#infostacker-sharing)
+in the Windows end-to-end tier runs the real service on loopback. Keep the
+`InfostackerService` checkout beside NoteManager or point
+`NOTEMANAGER_INFOSTACKER_SERVICE` at its root directory. With no checkout or
+override, NUnit reports the scenario as skipped. An invalid override fails the test.
+
 `tests/Run-AllTests.ps1` remains the direct full-suite entry point for existing
 automation. `tests/Run-UiTests.ps1` remains the direct `EndToEnd` entry point and
 accepts normal `dotnet test` filters for focused scenarios.

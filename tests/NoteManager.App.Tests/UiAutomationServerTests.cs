@@ -72,11 +72,13 @@ public sealed class UiAutomationServerTests
         Assert.StartsWith("ERROR|TimeoutException|", response);
     }
 
-    [Fact]
-    public async Task ShowPluginsCommand_InvokesTheDialogCallbackInsteadOfOpeningAFolder()
+    [Theory]
+    [InlineData("show-plugins")]
+    [InlineData("show-pdf-picker")]
+    public async Task DialogCommand_InvokesTheRequestedDialogInsteadOfOpeningAFolder(string command)
     {
         var pipeName = $"nm-{Guid.NewGuid():N}"[..15];
-        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shown = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var server = new UiAutomationServer(
             pipeName,
             (_, _) => throw new InvalidOperationException("The command must not request a folder."),
@@ -84,22 +86,28 @@ public sealed class UiAutomationServerTests
             openShare: null,
             showPlugins: _ =>
             {
-                shown.SetResult();
+                shown.SetResult("show-plugins");
+                return Task.CompletedTask;
+            },
+            showPdfPicker: _ =>
+            {
+                shown.SetResult("show-pdf-picker");
                 return Task.CompletedTask;
             });
         server.Start();
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var response = await SendCommandAsync(pipeName, "show-plugins", timeout.Token);
+        var response = await SendCommandAsync(pipeName, command, timeout.Token);
 
         Assert.Equal("OK", response);
-        await shown.Task.WaitAsync(timeout.Token);
+        Assert.Equal(command, await shown.Task.WaitAsync(timeout.Token));
     }
 
     [Theory]
     [InlineData("import-pdf|missing.pdf")]
     [InlineData("open-share")]
     [InlineData("show-plugins")]
+    [InlineData("show-pdf-picker")]
     public async Task UnavailableCommand_ReturnsAnErrorInsteadOfSuccessOrFolderChange(string command)
     {
         var pipeName = $"nm-{Guid.NewGuid():N}"[..15];

@@ -37,7 +37,7 @@
           <TextBlock Classes="dialogTitle"
                      Text="Publish public link" />
           <TextBlock Classes="secondary"
-                     Text="Create a public link for this note and copy it to the clipboard."
+                     Text="{Binding ShareDescription}"
                      TextWrapping="Wrap" />
           <TextBlock x:Name="SharedNotePath"
                      FontWeight="SemiBold"
@@ -58,6 +58,7 @@
                   <DataTemplate>
                     <StackPanel>
                       <CheckBox IsVisible="{Binding CanChoose}"
+                                AutomationProperties.Name="{Binding Description}"
                                 IsChecked="{Binding Include, Mode=TwoWay}"
                                 Content="{Binding Description}" />
                       <TextBlock Classes="secondary"
@@ -71,15 +72,31 @@
             </ScrollViewer>
           </Border>
           <TextBlock x:Name="ShareStatusText"
+                     AutomationProperties.AutomationId="ShareStatusText"
                      Margin="0,5,0,0"
                      Foreground="{DynamicResource AccentTextBrush}"
                      Text="{Binding ShareStatusText}"
                      TextWrapping="Wrap" />
+          <StackPanel Spacing="6" IsVisible="{Binding ShowExistingLink}">
+            <TextBox AutomationProperties.Name="Current public version"
+                     IsReadOnly="True"
+                     Text="{Binding CurrentPublicVersionUrl, Mode=OneWay}" />
+            <CheckBox Content="I reviewed the public version and want to replace it."
+                      AutomationProperties.AutomationId="ReviewPublicVersion"
+                      IsVisible="{Binding RequiresVersionReview}"
+                      IsEnabled="{Binding IsPublishing, Converter={StaticResource NotBool}}"
+                      IsChecked="{Binding HasReviewedPublicVersion, Mode=TwoWay}" />
+          </StackPanel>
           <TextBox AutomationProperties.AutomationId="PublishedPublicUrl"
                    AutomationProperties.Name="Public link"
                    IsReadOnly="True"
                    IsVisible="{Binding HasPublishedPublicUrl}"
                    Text="{Binding PublishedPublicUrl, Mode=OneWay}" />
+          <StackPanel Spacing="4" IsVisible="{Binding CanSavePublicLinkInNote}">
+            <TextBlock Classes="secondary" TextWrapping="Wrap"
+                       Text="To reuse this link on other devices, save a private marker in the Markdown. Anyone with the file can read the link." />
+            <Button Classes="command" Click="SaveLink_OnClick" Content="Save link in note" />
+          </StackPanel>
         </StackPanel>
       </Grid>
     </Border>

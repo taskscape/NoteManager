@@ -288,6 +288,7 @@ if (-not (Test-Path -LiteralPath $publishedExecutable -PathType Leaf)) {
 
 $requiredPluginFiles = @(
     "Plugins\GitIntegration\NoteManager.Plugin.GitIntegration.dll",
+    "Plugins\Infostacker\NoteManager.Plugin.Infostacker.dll",
     "Plugins\DocumentConversion\NoteManager.Plugin.DocumentConversion.dll"
 )
 foreach ($relativePath in $requiredPluginFiles) {

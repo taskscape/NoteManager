@@ -5,6 +5,8 @@ using System.Text;
 using NoteManager.App.Models;
 using NoteManager.App.Services;
 using NoteManager.App.ViewModels;
+using NoteManager.Plugin.Infostacker;
+using NoteManager.Plugins;
 using Xunit;
 
 namespace NoteManager.App.Tests;
@@ -12,7 +14,85 @@ namespace NoteManager.App.Tests;
 [Trait("Category", "Unit")]
 public sealed class InfostackerPublishingServiceTests
 {
-    // These valid JSON values violate the publishing response contract in distinct ways and must remain recoverable.
+    private const string Id = "86f9d16d-489a-40c8-8133-ea7885acbb9e";
+    private const string Url = "https://example.test/sharing/" + Id;
+    private const string SuccessJson = "{\"id\":\"" + Id + "\"}";
+
+    [Fact]
+    public async Task PluginDiscoveryAndLifecycleControlAccessToSharing()
+    {
+        using var vault = new TestVault();
+        var note = vault.Write("Note.md", "Draft");
+        var catalog = new PluginCatalog();
+        Assert.Empty(catalog.Discover(vault.Path));
+        var folder = Directory.CreateDirectory(Path.Combine(vault.Path, "Plugins", "Infostacker"));
+        var assembly = typeof(InfostackerPlugin).Assembly.Location;
+        File.Copy(assembly, Path.Combine(folder.FullName, Path.GetFileName(assembly)));
+        var entry = Assert.Single(catalog.Discover(vault.Path));
+        Assert.Null(entry.LoadError);
+        await using var plugin = Assert.IsAssignableFrom<INoteSharingPlugin>(entry.Instance);
+        Assert.True(plugin.Metadata.EnabledByDefault);
+        Assert.Equal("infostacker", plugin.Metadata.Id);
+        Assert.Null(plugin.Publisher);
+
+        using var model = new MainViewModel();
+        await model.LoadMarkdownFolderAsync(vault.Path, note);
+        await WaitForIndexAsync(model);
+        Assert.False(model.IsSharingAvailable);
+        Assert.False(model.CanPublishSelectedNote);
+        Assert.False(model.ShareCommand.CanExecute(null));
+        Assert.Null(await model.CreatePublicationReviewAsync());
+
+        var context = new PluginHostContext(vault.Path, folder.FullName, _ => Task.FromResult(true), _ => { })
+            { InfostackerBaseUri = new Uri("https://example.test/tenant/") };
+        await plugin.StartAsync(context);
+        var first = Assert.IsAssignableFrom<INotePublisher>(plugin.Publisher);
+        Assert.Equal($"https://example.test/tenant/sharing/{Id}", first.NoteUri(Guid.Parse(Id)).AbsoluteUri);
+        model.SetPublisher(first);
+        Assert.True(model.IsSharingAvailable);
+        Assert.True(model.CanPublishSelectedNote);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+        model.IsSharePanelOpen = true;
+        await plugin.StopAsync();
+        model.SetPublisher(plugin.Publisher);
+        Assert.Null(plugin.Publisher);
+        Assert.False(model.IsSharePanelOpen);
+        Assert.False(model.CanSubmitPublication);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            first.ReviewAttachmentsAsync(note, vault.Path, "Draft", CancellationToken.None));
+
+        await plugin.StartAsync(context);
+        Assert.NotSame(first, plugin.Publisher);
+        model.SetPublisher(plugin.Publisher);
+        Assert.Null(await model.PublishReviewedNoteAsync(review));
+    }
+
+    [Fact]
+    public async Task DisablingSharingCancelsAnUploadAndClearsTheOldReview()
+    {
+        using var vault = new TestVault();
+        var file = vault.Write("Plan.md", "![[picture.png]]");
+        vault.Write("picture.png", "photo");
+        var handler = new PausingUploadHandler();
+        using var client = new HttpClient(handler);
+        using var model = new MainViewModel(new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await model.LoadMarkdownFolderAsync(vault.Path, file);
+        await WaitForIndexAsync(model);
+        var task = model.PublishSelectedNoteAsync();
+        await handler.Started.WaitAsync(TimeSpan.FromSeconds(5));
+
+        model.SetPublisher(null);
+
+        Assert.Null(await task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(model.IsPublishing);
+        Assert.False(model.IsSharingAvailable);
+        Assert.Empty(model.PublishAttachments);
+        Assert.Null(model.PublishedPublicUrl);
+        Assert.Empty(model.ShareStatusText);
+    }
+
+    // Invalid responses must remain recoverable.
     public static TheoryData<string> InvalidPublishingResponses => new()
     {
         "[]",
@@ -20,11 +100,341 @@ public sealed class InfostackerPublishingServiceTests
         "\"not-an-object\"",
         "42",
         "true",
+        "{\"id\":\"not-a-guid\"}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000000\"}",
         "{}",
         "{\"id\":42}",
         "{\"id\":\"\"}",
         "{"
     };
+
+    [Fact]
+    public async Task GuardedPublishMatchesPluginFingerprintAndKeepsPrivateMetadataOffTheWire()
+    {
+        using var vault = new TestVault();
+        const string body = "Cafe\u0301\r\n<>&+ ✨🚀\t\"\\\u001b\r![[picture.jpg]]";
+        const string key = "1234567890abcdef1234567890abcdef";
+        var file = vault.Write("Re\u0301sume\u0301/Plan.md", body + $"\r\n\r\n%% infostacker:pending {key} %%");
+        vault.Write("picture.jpg", "photo");
+        var handler = new ProtocolHandler(Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/tenant"));
+
+        Assert.Equal($"https://example.test/tenant/sharing/{Id}", await service.PublishAsync(CreateNote(file), vault.Path));
+
+        var post = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Post, post.Method);
+        Assert.Equal("/tenant/sharing/publish", post.Path);
+        Assert.Equal(key, post.Key);
+        // Computed with the plugin's UTF-8 JSON.stringify([NFC(path), NFC(LF(body))]).
+        Assert.Equal("38d7a5c0da3992ff8a8ad66e6f14aba842800b4456281afe7cf83ac726f58d0a", post.Fingerprint);
+        Assert.Null(post.IfMatch);
+        Assert.Contains("Plan\n\n" + body, post.Body);
+        Assert.Contains("name=markdown", post.Body);
+        Assert.Contains("name=files", post.Body);
+        Assert.DoesNotContain("infostacker:", post.Body);
+        Assert.DoesNotContain(key, post.Body);
+        Assert.DoesNotContain(vault.Path, post.Body);
+    }
+
+    [Fact]
+    public async Task SavedPublicationUsesConditionalPutAcrossRestartsAndRotatesTheTag()
+    {
+        using var vault = new TestVault();
+        var note = CreateNote(vault.Write("Plan.md", "one"));
+        var storage = Path.Combine(vault.Path, "receipts");
+        var handler = new ProtocolHandler(Success(), Success(version: "\"v2\""), Success(version: "\"v3\""));
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, storage);
+
+        Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
+        vault.Write("Plan.md", "two");
+        Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
+        vault.Write("Plan.md", "three");
+        Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
+
+        Assert.Matches("^[a-f0-9]{32}$", handler.Requests[0].Key);
+        Assert.Equal(["\"v1\"", "\"v2\""], handler.Requests.Skip(1).Select(request => request.IfMatch));
+        Assert.All(handler.Requests.Skip(1), request =>
+        {
+            Assert.Equal(HttpMethod.Put, request.Method);
+            Assert.Equal($"/sharing/{Id}", request.Path);
+            Assert.Null(request.Key);
+            Assert.Null(request.Fingerprint);
+        });
+        Assert.Contains("Plan\n\nthree", handler.Requests[2].Body);
+    }
+
+    [Fact]
+    public async Task StaleEditRequiresReviewAndNeverRetriesAutomatically()
+    {
+        using var vault = new TestVault();
+        var file = vault.Write("Plan.md", $"My draft\n\n%% infostacker:published {Id} %%");
+        var handler = new ProtocolHandler(Success("<html>remote</html>"),
+            new HttpResponseMessage(HttpStatusCode.PreconditionFailed),
+            Success("<html>other edit</html>", "\"v2\""), Success(version: "\"v3\""));
+        using var client = new HttpClient(handler);
+        using var model = new MainViewModel(new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await model.LoadMarkdownFolderAsync(vault.Path, file);
+        await WaitForIndexAsync(model);
+
+        var connect = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+        Assert.Empty(handler.Requests);
+        Assert.Contains("Verify", model.ShareActionText);
+        Assert.Equal(Url, await model.PublishReviewedNoteAsync(connect));
+        var verify = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, verify.Method);
+        Assert.True(verify.NoCache);
+        Assert.Null(verify.Body);
+        Assert.False(model.CanSavePublicLinkInNote);
+
+        var update = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+        Assert.Contains("Update", model.ShareActionText);
+        Assert.Null(await model.PublishReviewedNoteAsync(update));
+        Assert.Equal(Url, model.CurrentPublicVersionUrl);
+        Assert.True(model.RequiresVersionReview);
+        Assert.False(model.CanSubmitPublication);
+        Assert.Null(await model.PublishReviewedNoteAsync(update));
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal("\"v1\"", handler.Requests[1].IfMatch);
+        Assert.Equal(HttpMethod.Get, handler.Requests[2].Method);
+
+        model.HasReviewedPublicVersion = true;
+        Assert.Equal(Url, await model.PublishReviewedNoteAsync(update));
+        Assert.False(model.RequiresVersionReview);
+        Assert.Equal("\"v2\"", handler.Requests[3].IfMatch);
+        Assert.DoesNotContain(Id, handler.Requests[3].Body);
+        Assert.DoesNotContain("infostacker:", handler.Requests[3].Body);
+    }
+
+    [Fact]
+    public async Task SavingAMarkerIsExplicitAndASecondDeviceCanVerifyItWithoutAttachments()
+    {
+        using var vault = new TestVault();
+        const string source = "# Original\r\n\r\n![[Required.pdf]]";
+        var file = vault.Write("Plan.md", source);
+        var pdf = vault.Write("Required.pdf", "PDF");
+        var handler = new ProtocolHandler(Success(), Success("<html>remote</html>"));
+        using var client = new HttpClient(handler);
+        using var model = new MainViewModel(new InfostackerPublishingService(client, new Uri("https://example.test/")),
+            new ApplicationActivityLog(vault.Path));
+        await model.LoadMarkdownFolderAsync(vault.Path, file);
+        await WaitForIndexAsync(model);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+
+        Assert.Equal(Url, await model.PublishReviewedNoteAsync(review));
+        Assert.Equal(source, File.ReadAllText(file));
+        Assert.True(model.CanSavePublicLinkInNote);
+        model.SavePublicLinkInNote(review);
+        await WaitForIndexAsync(model);
+
+        Assert.Equal($"{source}\r\n\r\n%% infostacker:published {Id} %%", File.ReadAllText(file));
+        Assert.Equal(File.ReadAllText(file), model.SelectedNote!.PlainTextContent);
+        Assert.False(model.SelectedNote.IsDirty);
+        Assert.False(model.CanSavePublicLinkInNote);
+        File.Delete(pdf);
+        var device = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        Assert.Equal(Url, await device.PublishAsync(CreateNote(file), vault.Path));
+        Assert.Equal([HttpMethod.Post, HttpMethod.Get], handler.Requests.Select(request => request.Method));
+    }
+
+    [Theory]
+    [InlineData("%% infostacker:pending private %%")]
+    [InlineData("%% infostacker:published " + Id + " %%\n\n%% infostacker:published " + Id + " %%")]
+    public async Task InvalidOrConflictingMarkersAreNeverUploaded(string text)
+    {
+        using var vault = new TestVault();
+        var handler = new ProtocolHandler();
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        var note = CreateNote(vault.Write("Note.md", text));
+
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("W/\"weak\"")]
+    [InlineData("*")]
+    [InlineData("unquoted")]
+    public async Task PublicationNeedsASpecificStrongVersion(string? tag)
+    {
+        using var vault = new TestVault();
+        var response = Success();
+        response.Headers.Remove("ETag");
+        if (tag is not null)
+        {
+            response.Headers.TryAddWithoutValidation("ETag", tag);
+        }
+        var handler = new ProtocolHandler(response, Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        var note = CreateNote(vault.Write("Note.md", "Draft"));
+
+        var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.Contains("ETag", error.Message);
+        Assert.True(error.OutcomeUnknown);
+        Assert.Equal(Url, await service.PublishAsync(note, vault.Path));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+    }
+
+    [Theory]
+    [InlineData(409, "note_already_published", "Sync the note")]
+    [InlineData(409, null, "different content")]
+    [InlineData(404, "note_not_found", "removed")]
+    [InlineData(404, null, "HTTP 404")]
+    [InlineData(410, null, "removed")]
+    [InlineData(428, null, "If-Match")]
+    [InlineData(429, null, "after 7 seconds")]
+    [InlineData(503, null, "after 7 seconds")]
+    [InlineData(413, null, "100 MB")]
+    public async Task PublicationErrorsProvideRecoveryGuidanceWithoutFallingBack(int status, string? code, string expected)
+    {
+        using var vault = new TestVault();
+        var response = new HttpResponseMessage((HttpStatusCode)status)
+        {
+            Content = new StringContent($"{{\"code\":\"{code}\",\"detail\":\"secret\"}}", Encoding.UTF8, "application/problem+json"),
+            Headers = { RetryAfter = new(TimeSpan.FromSeconds(7)) }
+        };
+        var handler = new ProtocolHandler(response);
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        var note = CreateNote(vault.Write("Note.md", "Draft"));
+
+        var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.False(error.OutcomeUnknown);
+        Assert.Contains(expected, error.Message);
+        Assert.DoesNotContain("secret", error.Message);
+        Assert.Equal("/sharing/publish", Assert.Single(handler.Requests).Path);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task BusyResponseKeepsTheSameKeyAndReviewedUpload(HttpStatusCode status)
+    {
+        using var vault = new TestVault();
+        var note = CreateNote(vault.Write("Note.md", "![[chart.png]]"));
+        vault.Write("chart.png", "chart");
+        var handler = new ProtocolHandler(new HttpResponseMessage(status), Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        vault.Write("chart.png", "other");
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.Single(handler.Requests);
+        vault.Write("chart.png", "chart");
+        Assert.Equal(Url, await service.PublishAsync(note, vault.Path));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+        Assert.Equal(handler.Requests[0].Fingerprint, handler.Requests[1].Fingerprint);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyAnExplicitMissingNoteAllowsANewPublicationOnTheNextReview(bool confirmed)
+    {
+        using var vault = new TestVault();
+        var note = CreateNote(vault.Write("Note.md", "one"));
+        var missing = new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("{\"code\":\"note_not_found\"}", Encoding.UTF8,
+                confirmed ? "application/problem+json" : "text/html")
+        };
+        var handler = new ProtocolHandler(Success(), missing, Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+
+        Assert.Equal(Url, await service.PublishAsync(note, vault.Path));
+        vault.Write("Note.md", "two");
+        var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.Equal(confirmed, error.PublicationRemoved);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(Url, await service.PublishAsync(note, vault.Path));
+        Assert.Equal(confirmed ? HttpMethod.Post : HttpMethod.Put, handler.Requests[2].Method);
+        Assert.Equal(confirmed ? null : "\"v1\"", handler.Requests[2].IfMatch);
+    }
+
+    [Fact]
+    public async Task ConcurrentServiceInstancesCannotRaceTheSamePublication()
+    {
+        using var vault = new TestVault();
+        var note = CreateNote(vault.Write("Note.md", "Draft"));
+        var handler = new PausingUploadHandler();
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService NewService() =>
+            new(client, new Uri("https://example.test/"), null, Path.Combine(vault.Path, "receipts"));
+
+        var active = NewService().PublishAsync(note, vault.Path);
+        await handler.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            var failure = await Assert.ThrowsAsync<PublishingException>(() =>
+                NewService().PublishAsync(note, vault.Path).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Contains("lock", failure.Message);
+        }
+        finally
+        {
+            handler.Complete();
+        }
+        Assert.Equal(Url, await active);
+    }
+
+    [Fact]
+    public async Task ServiceNormalizationAndSupportedFormatsApplyToReviewedAndUploadedFiles()
+    {
+        using var vault = new TestVault();
+        const string text = "![[a+1.png]] ![[A_1.png|Second]] ![[a_1 (2).png]] ![[a+1.png]] ![[Book.xlsx]] ![[clip.MP4]]";
+        var note = CreateNote(vault.Write("Note.md", text));
+        foreach (var name in new[] { "a+1.png", "A_1.png", "a_1 (2).png", "Book.xlsx", "clip.MP4" })
+        {
+            vault.Write(name, $"Contents of {name}");
+        }
+        var handler = new ProtocolHandler(Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+
+        var preview = service.PreviewAttachments(note, vault.Path, text);
+        Assert.False(preview.Single(file => file.FileName == "Book.xlsx").IsAvailable);
+        await service.PublishAsync(note, vault.Path);
+        var body = Assert.Single(handler.Requests).Body!;
+        Assert.Contains("![[a_1.png]] ![[A_1 (3).png|Second]] ![[a_1 (2).png]] ![[a_1.png]]", body);
+        Assert.Contains("filename=\"A_1 (3).png\"", body);
+        Assert.DoesNotContain("Contents of Book.xlsx", body);
+        Assert.Contains("Contents of clip.MP4", body);
+        Assert.Equal(4, body.Split("name=files").Length - 1);
+    }
+
+    [Fact]
+    public async Task ServiceLimitsPrioritizeRequiredPdfsAndRejectOversizedMarkdownBeforeSending()
+    {
+        using var vault = new TestVault();
+        var text = string.Join("\n", Enumerable.Range(1, 20).Select(i => $"![[img{i}.jpg]]")) + "\n![[Required.pdf]]";
+        var file = vault.Write("Note.md", text);
+        for (var i = 1; i <= 20; i++)
+        {
+            vault.Write($"img{i}.jpg", "data");
+        }
+        vault.Write("Required.pdf", "PDF");
+        var handler = new ProtocolHandler();
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+
+        var review = await service.ReviewAttachmentsAsync(file, vault.Path, text, CancellationToken.None);
+        Assert.Equal(20, review.Count(item => item.Attachment.IncludedByDefault));
+        Assert.False(review[19].Attachment.IncludedByDefault);
+        Assert.True(review[20].Attachment.IncludedByDefault);
+        var limit = await Assert.ThrowsAsync<PublishingException>(() => service.PublishReviewedAsync(
+            file, vault.Path, text, review, new HashSet<string>(), CancellationToken.None, new HashSet<string>()));
+        Assert.Contains("20 attachments", limit.Message);
+        vault.Write("Note.md", new string('a', 1_000_000));
+        var length = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(file), vault.Path));
+        Assert.Contains("1,000,000", length.Message);
+        Assert.Empty(handler.Requests);
+    }
 
     [Fact]
     public async Task PublishReviewedAsync_AppendsOnlyTheApprovedSiblingPdf()
@@ -39,7 +449,7 @@ public sealed class InfostackerPublishingServiceTests
 
         var publicUrl = await PublishWithSuggestionsAsync(service, notePath, vault.Path, chosen);
 
-        Assert.Equal("https://example.test/sharing/public-note", publicUrl);
+        Assert.Equal(Url, publicUrl);
         Assert.NotNull(handler.RequestBody);
         Assert.Contains("# Current edited Markdown", handler.RequestBody);
         Assert.Contains("![[Report.pdf]]", handler.RequestBody);
@@ -79,7 +489,7 @@ public sealed class InfostackerPublishingServiceTests
         using var client = new HttpClient(handler);
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
 
-        var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+        var exception = await Assert.ThrowsAsync<PublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
         Assert.Contains("missing.pdf", exception.Message, StringComparison.OrdinalIgnoreCase);
@@ -106,7 +516,7 @@ public sealed class InfostackerPublishingServiceTests
 
         var loadedNote = Assert.Single(MarkdownFolderService.LoadFolder(vault.Path).Notes);
         Assert.Null(Assert.Single(loadedNote.EmbeddedMediaReferences).ResolvedPath);
-        var error = await Assert.ThrowsAsync<InfostackerPublishingException>(() => service.PublishAsync(loadedNote, vault.Path));
+        var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(loadedNote, vault.Path));
         Assert.Contains(filename, error.Message);
         Assert.Equal(0, handler.RequestCount);
         Assert.Equal(markdown, File.ReadAllText(notePath));
@@ -149,14 +559,15 @@ public sealed class InfostackerPublishingServiceTests
     public async Task PublishReviewedAsync_ReviewsRequiredFileAndSkipsOversizedOrDeclinedOptionalFiles()
     {
         using var vault = new TestVault();
-        const string markdown = "![[Oversized.docx]]\n\n![[Declined.docx]]\n\n![[Required.pdf]]";
+        const string markdown = "![[Oversized.docx]]\n\nBefore ![[private/Declined.docx|Secret alias]] after"
+            + "\n\n![[Required.pdf]]\n\n![[Declined.docx]]";
         var note = vault.Write("Note.md", markdown);
         var oversized = vault.Write("Oversized.docx", "");
         using (var stream = File.OpenWrite(oversized))
         {
             stream.SetLength(100L * 1024 * 1024 + 1);
         }
-        var declined = vault.Write("Declined.docx", "optional content");
+        var declined = vault.Write("private/Declined.docx", "optional content");
         var required = vault.Write("Required.pdf", "required content");
         var handler = new CapturingHandler();
         using var client = new HttpClient(handler);
@@ -171,7 +582,11 @@ public sealed class InfostackerPublishingServiceTests
             CancellationToken.None, new HashSet<string> { declined });
         Assert.Contains("filename=Required.pdf", handler.RequestBody);
         Assert.DoesNotContain("filename=Oversized.docx", handler.RequestBody);
-        Assert.DoesNotContain("filename=Declined.docx", handler.RequestBody);
+        Assert.DoesNotContain("Declined.docx", handler.RequestBody);
+        Assert.DoesNotContain("Secret alias", handler.RequestBody);
+        Assert.Contains("Before  after", handler.RequestBody);
+        Assert.Contains("![[Required.pdf]]", handler.RequestBody);
+        Assert.Equal(markdown, File.ReadAllText(note));
     }
 
     [Fact]
@@ -192,7 +607,7 @@ public sealed class InfostackerPublishingServiceTests
         var attachment = Assert.Single(review).Attachment;
         Assert.False(attachment.IsAvailable);
         Assert.True(attachment.IsRequired);
-        var failure = await Assert.ThrowsAsync<InfostackerPublishingException>(() => service.PublishReviewedAsync(
+        var failure = await Assert.ThrowsAsync<PublishingException>(() => service.PublishReviewedAsync(
             note, vault.Path, markdown, review, new HashSet<string>(), CancellationToken.None));
         Assert.Contains("Required.pdf", failure.Message);
         Assert.Contains("100 MB", failure.Message);
@@ -257,7 +672,7 @@ public sealed class InfostackerPublishingServiceTests
         await service.PublishAsync(CreateNote(notePath), vault.Path);
 
         Assert.Contains("![[Rules.pdf]]", handler.RequestBody);
-        Assert.Contains("![[rules (2).pdf#page=2|Second rulebook]]", handler.RequestBody);
+        Assert.Contains("![[rules (2).pdf|Second rulebook]]", handler.RequestBody);
         Assert.Contains("filename=Rules.pdf", handler.RequestBody);
         Assert.Contains("filename=\"rules (2).pdf\"", handler.RequestBody);
         Assert.Contains("first version", handler.RequestBody);
@@ -313,7 +728,7 @@ public sealed class InfostackerPublishingServiceTests
         using var client = new HttpClient(handler);
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
 
-        IReadOnlyList<InfostackerPublishingService.ReviewedAttachment> review;
+        IReadOnlyList<ReviewedAttachment> review;
         using (File.Open(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             review = await service.ReviewAttachmentsAsync(notePath, vault.Path, markdown, CancellationToken.None);
@@ -325,7 +740,7 @@ public sealed class InfostackerPublishingServiceTests
             new HashSet<string>(), CancellationToken.None);
         if (required)
         {
-            var failure = await Assert.ThrowsAsync<InfostackerPublishingException>(send);
+            var failure = await Assert.ThrowsAsync<PublishingException>(send);
             Assert.Contains(filename, failure.Message);
             Assert.Equal(0, handler.RequestCount);
         }
@@ -421,7 +836,7 @@ public sealed class InfostackerPublishingServiceTests
             CreateNote(notePath),
             vault.Path,
             File.ReadAllText(notePath)));
-        var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+        var exception = await Assert.ThrowsAsync<PublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
         Assert.Null(editorReference.ResolvedPath);
@@ -460,7 +875,7 @@ public sealed class InfostackerPublishingServiceTests
                 CreateNote(notePath),
                 vault.Path,
                 File.ReadAllText(notePath)));
-            var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+            var exception = await Assert.ThrowsAsync<PublishingException>(
                 () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
             Assert.Null(editorReference.ResolvedPath);
@@ -525,6 +940,7 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Equal(pdfFileName, attachment.FileName);
         var requestBody = Assert.IsType<string>(handler.RequestBody);
         Assert.Contains(pdfFileName, requestBody);
+        Assert.Contains("![[report__draft__1.pdf|Reader copy]]", requestBody);
         Assert.Contains(pdfContents, requestBody);
     }
 
@@ -539,7 +955,7 @@ public sealed class InfostackerPublishingServiceTests
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
 
         // Each malformed protocol payload must be converted to the recoverable exception consumed by the UI.
-        var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+        var exception = await Assert.ThrowsAsync<PublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path));
 
         Assert.NotNull(exception);
@@ -559,7 +975,7 @@ public sealed class InfostackerPublishingServiceTests
             TimeSpan.FromMilliseconds(50));
 
         // Headers are already available, so only the service-wide deadline can release this blocked body read.
-        var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+        var exception = await Assert.ThrowsAsync<PublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path)
                 .WaitAsync(TimeSpan.FromSeconds(2)));
 
@@ -577,7 +993,7 @@ public sealed class InfostackerPublishingServiceTests
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
 
         // The stream never ends and omits Content-Length, so byte counting must enforce the response limit.
-        var exception = await Assert.ThrowsAsync<InfostackerPublishingException>(
+        var exception = await Assert.ThrowsAsync<PublishingException>(
             () => service.PublishAsync(CreateNote(notePath), vault.Path)
                 .WaitAsync(TimeSpan.FromSeconds(2)));
 
@@ -613,7 +1029,7 @@ public sealed class InfostackerPublishingServiceTests
             $"{ApplicationActivityLog.LogFilePrefix}{DateTime.Today:yyyy-MM-dd}.log");
         var logContents = File.ReadAllText(logPath);
         Assert.Contains("Operation failed (Publishing a public link):", logContents);
-        Assert.Contains(nameof(InfostackerPublishingException), logContents);
+        Assert.Contains(nameof(PublishingException), logContents);
     }
 
     [Fact]
@@ -670,7 +1086,6 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Contains("cancelled after the upload started", viewModel.ShareStatusText);
         Assert.Contains("may already have published", viewModel.ShareStatusText);
         Assert.False(viewModel.CanSubmitPublication);
-        Assert.Null(await viewModel.PublishSelectedNoteAsync());
         Assert.Equal(1, handler.RequestCount);
     }
 
@@ -750,7 +1165,7 @@ public sealed class InfostackerPublishingServiceTests
         handler.Complete();
         var publicUrl = await pending.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(changeRevision ? null : "https://example.test/sharing/public-note", publicUrl);
+        Assert.Equal(changeRevision ? null : Url, publicUrl);
         if (changeRevision)
         {
             Assert.Contains("cancelled after the upload started", viewModel.ShareStatusText);
@@ -760,7 +1175,7 @@ public sealed class InfostackerPublishingServiceTests
     }
 
     [Fact]
-    public async Task PublishReviewedNoteAsync_ResponseLostAfterAcceptance_BlocksRetryAcrossReviewsAndRestarts()
+    public async Task PublishReviewedNoteAsync_ResponseLostAfterAcceptance_ReusesKeyAcrossReviewsAndRestarts()
     {
         using var vault = new TestVault();
         var notePath = vault.Write("Report.md", "# Reviewed");
@@ -777,13 +1192,19 @@ public sealed class InfostackerPublishingServiceTests
         Assert.False(viewModel.CanSubmitPublication);
         Assert.Contains("may already have published", viewModel.ShareStatusText);
         Assert.Null(await viewModel.PublishReviewedNoteAsync(review));
-        Assert.Null(await viewModel.PublishSelectedNoteAsync());
+        Assert.Equal(1, handler.RequestCount);
 
         var restarted = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, attemptDirectory);
-        var held = await Assert.ThrowsAsync<InfostackerPublishingException>(() => restarted.PublishAsync(CreateNote(notePath), vault.Path));
-        Assert.True(held.OutcomeUnknown);
+        File.WriteAllText(notePath, "Changed note");
+        var held = await Assert.ThrowsAsync<PublishingException>(() => restarted.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.Contains("original text", held.Message);
         Assert.Equal(1, handler.RequestCount);
+        File.WriteAllText(notePath, "# Reviewed");
+        Assert.Equal(Url, await restarted.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.Equal(2, handler.RequestCount);
+        Assert.Equal(handler.Keys[0], handler.Keys[1]);
     }
+
 
     [Fact]
     public async Task PublishAsync_DefinitiveRejection_AllowsAnotherAttempt()
@@ -794,9 +1215,9 @@ public sealed class InfostackerPublishingServiceTests
         using var client = new HttpClient(handler);
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, Path.Combine(vault.Path, "pending"));
 
-        var rejected = await Assert.ThrowsAsync<InfostackerPublishingException>(() => service.PublishAsync(CreateNote(notePath), vault.Path));
+        var rejected = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(notePath), vault.Path));
         Assert.False(rejected.OutcomeUnknown);
-        Assert.Equal("https://example.test/sharing/retry", await service.PublishAsync(CreateNote(notePath), vault.Path));
+        Assert.Equal(Url, await service.PublishAsync(CreateNote(notePath), vault.Path));
         Assert.Equal(2, handler.RequestCount);
     }
 
@@ -816,22 +1237,15 @@ public sealed class InfostackerPublishingServiceTests
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, pendingDirectory);
         var note = CreateNote(notePath);
 
-        var firstFailure = await Assert.ThrowsAsync<InfostackerPublishingException>(() => service.PublishAsync(note, vault.Path));
+        var firstFailure = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
         Assert.Equal(sentBody, firstFailure.OutcomeUnknown);
 
         var restarted = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, pendingDirectory);
-        if (sentBody)
-        {
-            var failure = await Assert.ThrowsAsync<InfostackerPublishingException>(() => restarted.PublishAsync(note, vault.Path));
-            Assert.True(failure.OutcomeUnknown);
-            Assert.Equal(1, handler.RequestCount);
-        }
-        else
-        {
-            Assert.Equal("https://example.test/sharing/retry", await restarted.PublishAsync(note, vault.Path));
-            Assert.Equal(2, handler.RequestCount);
-        }
+        Assert.Equal(Url, await restarted.PublishAsync(note, vault.Path));
+        Assert.Equal(2, handler.RequestCount);
+        Assert.Equal(sentBody, handler.Keys[0] == handler.Keys[1]);
     }
+
 
     [Fact]
     public async Task PublishReviewedNoteAsync_SameLengthAttachmentReplacement_RequiresNewReview()
@@ -986,8 +1400,32 @@ public sealed class InfostackerPublishingServiceTests
         Assert.False(viewModel.IsIndexing);
     }
 
+    private static HttpResponseMessage Success(string body = SuccessJson, string version = "\"v1\"")
+        => new(HttpStatusCode.OK)
+        {
+            Headers = { ETag = new(version) },
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+
+    private sealed record SentRequest(HttpMethod Method, string Path, string? Key, string? Fingerprint,
+        string? IfMatch, bool NoCache, string? Body);
+
+    private sealed class ProtocolHandler(params HttpResponseMessage[] responses) : HttpMessageHandler
+    {
+        public List<SentRequest> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            string? Header(string name) => request.Headers.TryGetValues(name, out var values) ? Assert.Single(values) : null;
+            Requests.Add(new(request.Method, request.RequestUri!.AbsolutePath, Header("Idempotency-Key"),
+                Header("Infostacker-Note-Fingerprint"), Header("If-Match"), request.Headers.CacheControl?.NoCache == true,
+                request.Content is null ? null : await request.Content.ReadAsStringAsync(token)));
+            return responses[Requests.Count - 1];
+        }
+    }
+
     private sealed class CapturingHandler(
-        string responseBody = "{\"id\":\"public-note\"}", Action? beforeRead = null) : HttpMessageHandler
+        string responseBody = SuccessJson, Action? beforeRead = null) : HttpMessageHandler
     {
         public int RequestCount { get; private set; }
         public string? RequestBody { get; private set; }
@@ -1001,13 +1439,10 @@ public sealed class InfostackerPublishingServiceTests
             RequestBody = request.Content is null
                 ? null
                 : await request.Content.ReadAsStringAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                // A configurable response body makes protocol-shape regressions testable without a live service.
-                Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
-            };
+            return Success(responseBody);
         }
     }
+
 
     private sealed class PausingUploadHandler : HttpMessageHandler
     {
@@ -1023,19 +1458,19 @@ public sealed class InfostackerPublishingServiceTests
         {
             _started.TrySetResult();
             await _continue.Task.WaitAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"id\":\"public-note\"}", Encoding.UTF8, "application/json")
-            };
+            return Success();
         }
     }
 
+
     private sealed class SimulatedPublishingHandler(bool loseResponse) : HttpMessageHandler
     {
+        public List<string> Keys { get; } = [];
         public int RequestCount { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Keys.Add(Assert.Single(request.Headers.GetValues("Idempotency-Key")));
             await request.Content!.CopyToAsync(Stream.Null, cancellationToken);
             if (++RequestCount == 1)
             {
@@ -1047,16 +1482,18 @@ public sealed class InfostackerPublishingServiceTests
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
             }
 
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"retry\"}") };
+            return Success();
         }
     }
 
     private sealed class SimulatedConnectionFailureHandler(bool sentBody, HttpRequestError error) : HttpMessageHandler
     {
+        public List<string> Keys { get; } = [];
         public int RequestCount { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Keys.Add(Assert.Single(request.Headers.GetValues("Idempotency-Key")));
             if (++RequestCount == 1)
             {
                 if (sentBody)
@@ -1069,7 +1506,7 @@ public sealed class InfostackerPublishingServiceTests
                     : null);
             }
 
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"retry\"}") };
+            return Success();
         }
     }
 

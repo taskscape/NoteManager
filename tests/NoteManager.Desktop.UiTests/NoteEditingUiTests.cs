@@ -51,7 +51,7 @@ internal sealed class NoteEditingUiTests : UiTestBase
         var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
         editor.Focus();
         Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.END);
-        Keyboard.Press(VirtualKeyShort.RETURN);
+        Keyboard.Type(VirtualKeyShort.RETURN);
         Keyboard.Type("third");
         UiWait.Until(() => editor.Text.EndsWith("third", StringComparison.Ordinal), "the new line to be entered");
 
@@ -115,12 +115,12 @@ internal sealed class NoteEditingUiTests : UiTestBase
         var editor = app.WaitForByAutomationId("MarkdownEditor").AsTextBox();
         editor.Focus();
 
-        Keyboard.Press(VirtualKeyShort.END);
+        Keyboard.Type(VirtualKeyShort.END);
         Keyboard.Type("X");
         UiWait.Until(() => editor.Text == matchingText, "the edited first note to match the second");
         Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_Z);
         UiWait.Until(() => editor.Text == original, "undo to work within the first note");
-        Keyboard.Press(VirtualKeyShort.END);
+        Keyboard.Type(VirtualKeyShort.END);
         Keyboard.Type("X");
         UiWait.Until(() => editor.Text == matchingText, "the first note to match the second again");
 

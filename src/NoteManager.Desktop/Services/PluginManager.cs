@@ -66,7 +66,7 @@ public sealed class PluginListItemViewModel : ObservableObject
 public sealed class PluginManager
 {
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
-    private readonly PluginActivationStore _activationStore = new();
+    private readonly PluginActivationStore _activationStore;
     private readonly ApplicationActivityLog _activityLog;
     // Each host callback carries its originating vault so the desktop can reject stale plugin work.
     private readonly Func<string, CancellationToken, Task<bool>> _saveActiveNoteAsync;
@@ -110,12 +110,33 @@ public sealed class PluginManager
             discoveredPlugins
                 .Select(plugin => new PluginListItemViewModel(plugin))
                 .OrderBy(plugin => plugin.Name, StringComparer.OrdinalIgnoreCase));
+        _activationStore = new PluginActivationStore(Plugins
+            .Where(entry => entry.DiscoveredPlugin.Instance?.Metadata.EnabledByDefault == true)
+            .Select(entry => entry.Id));
     }
 
     public ObservableCollection<PluginListItemViewModel> Plugins { get; }
 
     public string? VaultPath => _vaultPath;
+    internal Uri? InfostackerBaseUri { get; init; }
+    internal INotePublisher? ActivePublisher { get; private set; }
+    internal event Action<string, INotePublisher?>? PublisherChanged;
     internal long ActivationGeneration => Volatile.Read(ref _activationGeneration);
+
+    private void RefreshPublisher()
+    {
+        var publisher = Plugins
+            .Where(entry => entry.IsEnabled && entry.IsRunning)
+            .Select(entry => entry.DiscoveredPlugin.Instance)
+            .OfType<INoteSharingPlugin>()
+            .Select(plugin => plugin.Publisher)
+            .FirstOrDefault(service => service is not null);
+        if (!ReferenceEquals(publisher, ActivePublisher))
+        {
+            ActivePublisher = publisher;
+            PublisherChanged?.Invoke(_vaultPath ?? string.Empty, publisher);
+        }
+    }
 
     public async Task SetVaultAsync(
         string vaultPath,
@@ -171,6 +192,7 @@ public sealed class PluginManager
         finally
         {
             _lifecycleLock.Release();
+            RefreshPublisher();
         }
     }
 
@@ -261,6 +283,7 @@ public sealed class PluginManager
         finally
         {
             _lifecycleLock.Release();
+            RefreshPublisher();
         }
     }
 
@@ -275,6 +298,7 @@ public sealed class PluginManager
         finally
         {
             _lifecycleLock.Release();
+            RefreshPublisher();
         }
     }
 
@@ -356,7 +380,10 @@ public sealed class PluginManager
                     ? null
                     : cancellation => IsCurrentRun()
                         ? _refreshDocumentsAsync(contextVaultPath, cancellation)
-                        : Task.CompletedTask);
+                        : Task.CompletedTask)
+            {
+                InfostackerBaseUri = InfostackerBaseUri
+            };
             await entry.DiscoveredPlugin.Instance.StartAsync(context, cancellationToken);
             var inactiveReason = (entry.DiscoveredPlugin.Instance as INoteManagerPluginState)?.InactiveReason;
             entry.IsRunning = inactiveReason is null;

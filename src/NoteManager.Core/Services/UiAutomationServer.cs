@@ -11,12 +11,14 @@ public sealed class UiAutomationServer : IDisposable
     private const string ImportPdfCommandPrefix = "import-pdf|";
     private const string OpenShareCommand = "open-share";
     private const string ShowPluginsCommand = "show-plugins";
+    private const string ShowPdfPickerCommand = "show-pdf-picker";
 
     private readonly string _pipeName;
     private readonly Func<string, CancellationToken, Task> _changeFolder;
     private readonly Func<string, CancellationToken, Task>? _importPdf;
     private readonly Func<CancellationToken, Task>? _openShare;
     private readonly Func<CancellationToken, Task>? _showPlugins;
+    private readonly Func<CancellationToken, Task>? _showPdfPicker;
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _listenerTask;
 
@@ -35,12 +37,24 @@ public sealed class UiAutomationServer : IDisposable
         Func<string, CancellationToken, Task>? importPdf,
         Func<CancellationToken, Task>? openShare,
         Func<CancellationToken, Task>? showPlugins)
+        : this(pipeName, changeFolder, importPdf, openShare, showPlugins, showPdfPicker: null)
+    {
+    }
+
+    public UiAutomationServer(
+        string pipeName,
+        Func<string, CancellationToken, Task> changeFolder,
+        Func<string, CancellationToken, Task>? importPdf,
+        Func<CancellationToken, Task>? openShare,
+        Func<CancellationToken, Task>? showPlugins,
+        Func<CancellationToken, Task>? showPdfPicker)
     {
         _pipeName = pipeName;
         _changeFolder = changeFolder;
         _importPdf = importPdf;
         _openShare = openShare;
         _showPlugins = showPlugins;
+        _showPdfPicker = showPdfPicker;
     }
 
     public void Start()
@@ -136,6 +150,14 @@ public sealed class UiAutomationServer : IDisposable
             var showPlugins = _showPlugins
                 ?? throw new NotSupportedException("The Plugins dialog is unavailable for this automation server.");
             await showPlugins(cancellationToken);
+            return;
+        }
+
+        if (command.Equals(ShowPdfPickerCommand, StringComparison.Ordinal))
+        {
+            var showPdfPicker = _showPdfPicker
+                ?? throw new NotSupportedException("The PDF document picker is unavailable for this automation server.");
+            await showPdfPicker(cancellationToken);
             return;
         }
 

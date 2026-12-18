@@ -14,6 +14,39 @@ namespace NoteManager.Desktop.UiTests;
 internal sealed class PluginUiTests : UiTestBase
 {
     [Test]
+    public async Task InfostackerSharing_DefaultsOnAndFollowsTheCurrentVault()
+    {
+        var app = Launch(enableAutomation: true);
+        app.WaitForByAutomationId("ShareToolbarButton");
+        await app.ToggleInfostackerAsync(enable: false);
+        Assert.That(await app.OpenShareAsync(), Does.StartWith("ERROR|NotSupportedException|"));
+
+        var other = Directory.CreateDirectory(Path.Combine(Vault.WorkspacePath, "other")).FullName;
+        File.WriteAllText(Path.Combine(other, "Note.md"), "Another note");
+        Assert.That(await app.ChangeFolderAsync(other), Is.EqualTo("OK"));
+        app.WaitForByAutomationId("ShareToolbarButton");
+        Assert.That(await app.ChangeFolderAsync(Vault.RootPath), Is.EqualTo("OK"));
+        app.WaitForShareVisibility(visible: false);
+
+        await app.ToggleInfostackerAsync(enable: true);
+        Assert.That(await app.OpenShareAsync(), Is.EqualTo("OK"));
+        app.WaitForWindow("Share note").Close();
+    }
+
+    [Test]
+    public async Task InfostackerSharing_WithoutALoadedPluginHasNoPublisher()
+    {
+        var manager = new PluginManager(
+            [new DiscoveredPlugin("NoteManager.Plugin.Infostacker.dll", null, "Could not load")],
+            (_, _) => Task.FromResult(true), (_, _) => { }, (_, _) => { }, (_, _, _) => { },
+            refreshDocumentsAsync: null, activityLog: new ApplicationActivityLog(Vault.WorkspacePath));
+        new PluginActivationStore().Save(Vault.RootPath, ["infostacker"]);
+        await manager.SetVaultAsync(Vault.RootPath);
+        Assert.That(manager.ActivePublisher is null, Is.True);
+        Assert.That(manager.Plugins.Single().IsRunning, Is.False);
+    }
+
+    [Test]
     public async Task StopAllAsync_LogsAPluginFailureAndStopsTheRemainingPlugin()
     {
         var stopCalls = new List<string>();

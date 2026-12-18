@@ -5,3 +5,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("NoteManager")]
 [assembly: InternalsVisibleTo("NoteManager.Plugin.DocumentConversion")]
 [assembly: InternalsVisibleTo("NoteManager.Plugin.GitIntegration")]
+[assembly: InternalsVisibleTo("NoteManager.Plugin.Infostacker")]

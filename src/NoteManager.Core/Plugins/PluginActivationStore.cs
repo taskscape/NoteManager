@@ -7,6 +7,14 @@ public sealed class PluginActivationStore
     public const string VaultMetadataFolderName = ".note";
     public const string PluginConfigurationFolderName = "plugins";
     public const string ActivationFileName = "activated.json";
+    private readonly HashSet<string> _defaults;
+
+    public PluginActivationStore() : this([]) { }
+
+    internal PluginActivationStore(IEnumerable<string> defaults)
+    {
+        _defaults = defaults.ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -14,21 +22,31 @@ public sealed class PluginActivationStore
     };
 
     public IReadOnlySet<string> Load(string vaultPath)
-        => LoadActivation(GetActivationFilePath(vaultPath));
+        => EffectiveIds(LoadActivation(GetActivationFilePath(vaultPath)));
 
-    private static HashSet<string> LoadActivation(string activationPath)
+    private HashSet<string> EffectiveIds(ActivationDocument activation)
+    {
+        // Older vaults only list opt-in plugins. An absent ID is not a decision
+        // to disable a newly bundled default.
+        var ids = new HashSet<string>(_defaults, StringComparer.OrdinalIgnoreCase);
+        ids.UnionWith(activation.EnabledPluginIds ?? []);
+        ids.ExceptWith(activation.DisabledPluginIds ?? []);
+        return ids;
+    }
+
+    private static ActivationDocument LoadActivation(string activationPath)
     {
         try
         {
             using var stream = new FileStream(activationPath, FileMode.Open, FileAccess.Read,
                 FileShare.Read | FileShare.Delete);
             using var reader = new StreamReader(stream);
-            var document = JsonSerializer.Deserialize<ActivationDocument>(reader.ReadToEnd(), JsonOptions);
-            return new HashSet<string>(document?.EnabledPluginIds ?? [], StringComparer.OrdinalIgnoreCase);
+            return JsonSerializer.Deserialize<ActivationDocument>(reader.ReadToEnd(), JsonOptions)
+                ?? throw new JsonException("Invalid plugin activation document.");
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return new();
         }
     }
 
@@ -38,7 +56,8 @@ public sealed class PluginActivationStore
 
         var activationPath = GetActivationFilePath(vaultPath);
         using var writeLock = AcquireWriteLock(activationPath);
-        SaveActivation(activationPath, enabledPluginIds);
+        var enabled = enabledPluginIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        SaveActivation(activationPath, enabled, _defaults.Except(enabled, StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -51,7 +70,9 @@ public sealed class PluginActivationStore
         var activationPath = GetActivationFilePath(vaultPath);
         using var writeLock = await AcquireWriteLockAsync(activationPath, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var activation = LoadActivation(activationPath);
+        var document = LoadActivation(activationPath);
+        var activation = EffectiveIds(document);
+        var disabled = new HashSet<string>(document.DisabledPluginIds ?? [], StringComparer.OrdinalIgnoreCase);
         var wasEnabled = activation.Contains(pluginId);
         if (enabled == wasEnabled)
         {
@@ -61,13 +82,18 @@ public sealed class PluginActivationStore
         if (enabled)
         {
             activation.Add(pluginId);
+            disabled.Remove(pluginId);
         }
         else
         {
             activation.Remove(pluginId);
+            if (_defaults.Contains(pluginId))
+            {
+                disabled.Add(pluginId);
+            }
         }
 
-        SaveActivation(activationPath, activation);
+        SaveActivation(activationPath, activation, disabled);
         return wasEnabled;
     }
 
@@ -97,7 +123,8 @@ public sealed class PluginActivationStore
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
     }
 
-    private static void SaveActivation(string activationPath, IEnumerable<string> enabledPluginIds)
+    private static void SaveActivation(string activationPath, IEnumerable<string> enabledPluginIds,
+        IEnumerable<string> disabledPluginIds)
     {
         var directory = Path.GetDirectoryName(activationPath)!;
         var document = new ActivationDocument
@@ -106,7 +133,8 @@ public sealed class PluginActivationStore
                 .Where(id => !string.IsNullOrWhiteSpace(id))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
-                .ToArray()
+                .ToArray(),
+            DisabledPluginIds = disabledPluginIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray()
         };
         var temporaryPath = Path.Combine(
             directory,
@@ -161,5 +189,6 @@ public sealed class PluginActivationStore
     private sealed class ActivationDocument
     {
         public string[] EnabledPluginIds { get; set; } = [];
+        public string[] DisabledPluginIds { get; set; } = [];
     }
 }

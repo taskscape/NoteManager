@@ -28,6 +28,7 @@
           RowSpacing="10">
       <Grid>
         <TextBox x:Name="SearchBox"
+                 AutomationProperties.AutomationId="TagFilter"
                  Padding="32,5,8,5"
                  PlaceholderText="Filter tags"
                  TextChanged="SearchBox_OnTextChanged" />
@@ -47,6 +48,7 @@
           <ItemsControl.ItemTemplate>
             <DataTemplate>
               <CheckBox Margin="10,0"
+                        AutomationProperties.Name="{Binding Name}"
                         Content="{Binding Name}"
                         IsChecked="{Binding IsSelected, Mode=TwoWay}" />
             </DataTemplate>
@@ -57,9 +59,11 @@
       <StackPanel Grid.Row="2" Spacing="6">
         <TextBlock Classes="section" Text="ADD NEW TAGS" />
         <TextBox x:Name="NewTagsBox"
+                 AutomationProperties.AutomationId="NewTags"
                  PlaceholderText="Separate tags with spaces, commas, or semicolons" />
       </StackPanel>
       <TextBlock x:Name="ValidationText"
+                 AutomationProperties.AutomationId="TagValidation"
                  Grid.Row="3"
                  Foreground="{DynamicResource DangerBrush}"
                  TextWrapping="Wrap" />

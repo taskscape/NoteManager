@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NoteManager.Core\NoteManager.Core.csproj" />
+    <InternalsVisibleTo Include="NoteManager.App.Tests" />
+  </ItemGroup>
+
+  <Target Name="DeployPluginBesideDesktop" AfterTargets="Build">
+    <PropertyGroup>
+      <PluginDeploymentDirectory>$(MSBuildThisFileDirectory)..\NoteManager.Desktop\bin\$(Configuration)\net10.0\Plugins\Infostacker</PluginDeploymentDirectory>
+    </PropertyGroup>
+    <ItemGroup>
+      <PluginDeploymentFile Include="$(TargetPath)" />
+      <PluginDeploymentFile Include="$(TargetDir)$(TargetName).pdb" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PluginDeploymentFile)" DestinationFolder="$(PluginDeploymentDirectory)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

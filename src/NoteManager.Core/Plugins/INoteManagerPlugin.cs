@@ -1,3 +1,5 @@
+using NoteManager.App.Services;
+
 namespace NoteManager.Plugins;
 
 public interface INoteManagerPlugin : IAsyncDisposable
@@ -28,11 +30,19 @@ public interface IDocumentConversionTrigger
         CancellationToken cancellationToken = default);
 }
 
+internal interface INoteSharingPlugin : INoteManagerPlugin
+{
+    INotePublisher? Publisher { get; }
+}
+
 public sealed record PluginMetadata(
     string Id,
     string Name,
     string Description,
-    string Version);
+    string Version)
+{
+    internal bool EnabledByDefault { get; init; }
+}
 
 public sealed record PluginIndicatorStatus(
     string PluginId,
@@ -44,4 +54,7 @@ public sealed record PluginHostContext(
     Func<CancellationToken, Task<bool>> SaveActiveNoteAsync,
     Action<string> ReportStatus,
     Action<PluginIndicatorStatus>? ReportIndicatorStatus = null,
-    Func<CancellationToken, Task>? RefreshDocumentsAsync = null);
+    Func<CancellationToken, Task>? RefreshDocumentsAsync = null)
+{
+    internal Uri? InfostackerBaseUri { get; init; }
+}

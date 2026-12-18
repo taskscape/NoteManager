@@ -1008,6 +1008,29 @@ public sealed class DocumentConversionServiceTests
         }
     }
 
+    [Theory]
+    [InlineData("""{"succeeded":false,"error":"Invalid PDF offset."}""", "")]
+    [InlineData("""{"succeeded":false,"stderr":"Invalid PDF offset."}""", "")]
+    [InlineData("""{"succeeded":false}""", "Invalid PDF offset.")]
+    public async Task ConvertPendingAsync_ReportsTheConverterDiagnosticInTheFinalStatus(string json, string stderr)
+    {
+        using var folder = new TemporaryFolder();
+        File.WriteAllText(Path.Combine(folder.Path, "report.pdf"), "invalid input");
+        var statuses = new List<string>();
+        var context = CreateContext(folder.Path, statuses.Add);
+        var runner = new StubRunner((_, _) => new Doc2MdProcessResult(
+            1, json, stderr, TimeSpan.Zero, false, false));
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+
+        var result = await service.ConvertPendingAsync(context);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(1, result.Failures);
+        Assert.Equal("Document conversion failed for 'report.pdf': Invalid PDF offset.", statuses[^1]);
+        Assert.Equal(statuses[^1], result.Message);
+        Assert.False(File.Exists(Path.Combine(folder.Path, "report.md")));
+    }
+
     [Fact]
     public async Task ConvertPendingAsync_ReportsConvertedSkippedAndFailedItems()
     {

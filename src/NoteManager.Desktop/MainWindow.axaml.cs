@@ -84,8 +84,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         markdownFontFamilies = GetMarkdownFontFamilies();
         ApplyMarkdownFont(LoadMarkdownFont());
-        DataContext = new MainViewModel(
-            new InfostackerPublishingService(baseUri: options.InfostackerBaseUri));
+        DataContext = new MainViewModel();
         ViewModel.PropertyChanged += ViewModel_OnPropertyChanged;
         NotesList.SelectionChanged += NotesList_OnSelectionChanged;
         _pluginManager = new PluginManager(
@@ -94,7 +93,17 @@ public partial class MainWindow : Window
             ReportPluginStatus,
             ReportPluginIndicatorStatus,
             ReportPluginIndicatorVisibility,
-            RefreshDocumentsForPluginAsync);
+            RefreshDocumentsForPluginAsync)
+        {
+            InfostackerBaseUri = options.InfostackerBaseUri
+        };
+        _pluginManager.PublisherChanged += (vault, publisher) =>
+        {
+            if (IsCurrentPluginVault(vault))
+            {
+                ViewModel.SetPublisher(publisher);
+            }
+        };
         Opened += MainWindow_OnOpened;
         Closing += MainWindow_OnClosing;
         KeyDown += MainWindow_OnKeyDown;
@@ -367,6 +376,7 @@ public partial class MainWindow : Window
                 _activityLog.TryWriteFolderRestoredFromPreviousSession(ViewModel.CurrentFolderPath);
             }
 
+            ViewModel.SetPublisher(null);
             ViewModel.GitStatusText = "GIT pending";
             var startPlugins = StartVaultPluginsAsync(ViewModel.CurrentFolderPath, ViewModel.VaultGeneration);
             if (!cancellationToken.CanBeCanceled)
@@ -461,6 +471,9 @@ public partial class MainWindow : Window
     }
 
     private async void ImportPdfDocuments_OnClick(object? sender, RoutedEventArgs e)
+        => await ShowPdfDocumentPickerAsync();
+
+    private async Task ShowPdfDocumentPickerAsync()
     {
         if (!ViewModel.CanImportPdfDocuments)
         {
@@ -738,8 +751,10 @@ public partial class MainWindow : Window
 
         var dialog = new ConfirmDialog(
             "Delete note",
-            $"Permanently delete “{Path.GetFileName(target.SourceFilePath)}”?\n\n"
-            + "This removes the Markdown file from disk and cannot be undone.");
+            "Delete this note?",
+            $"Permanently delete “{Path.GetRelativePath(target.VaultPath, target.SourceFilePath)}”?\n\n"
+            + "This removes the Markdown file from disk and cannot be undone.",
+            "Delete note");
         if (await dialog.ShowDialog<bool>(this))
         {
             // Delete only the note named by this confirmation, even if selection changed during the modal dialog.
@@ -763,12 +778,19 @@ public partial class MainWindow : Window
             return;
         }
 
+        var path = Path.GetRelativePath(ViewModel.CurrentFolderPath, conflict.SourceFilePath);
         var dialog = conflict.Kind == NoteSaveConflictKind.ExternalDeletion
-            ? new ConfirmDialog("Recreate note", $"Recreate “{conflict.FileName}” from your local draft?")
+            ? new ConfirmDialog(
+                "Recreate note",
+                "Recreate this note?",
+                $"Recreate “{path}” from your local draft? This will write the file back to disk.",
+                "Recreate note")
             : new ConfirmDialog(
-            "Overwrite external revision",
-            $"Replace the current disk revision of “{conflict.FileName}” with your draft?\n\n"
-            + "The disk revision will be replaced only if it has not changed again.");
+                "Overwrite external revision",
+                "Overwrite the disk version?",
+                $"Replace the current disk revision of “{path}” with your draft?\n\n"
+                + "The disk revision will be replaced only if it has not changed again.",
+                "Overwrite disk");
         if (await dialog.ShowDialog<bool>(this))
         {
             // Confirmation makes recreation after deletion and replacement after modification intentional.
@@ -784,9 +806,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        var path = Path.GetRelativePath(ViewModel.CurrentFolderPath, conflict.SourceFilePath);
         var dialog = new ConfirmDialog(
             "Discard local draft",
-            $"Accept the deletion of “{conflict.FileName}” and discard your unsaved draft?");
+            "Discard your local draft?",
+            $"Accept the deletion of “{path}” and discard your unsaved draft? This cannot be undone.",
+            "Accept deletion");
         if (await dialog.ShowDialog<bool>(this))
         {
             ViewModel.TryAcceptExternalDeletion(conflict);
@@ -814,7 +839,23 @@ public partial class MainWindow : Window
             }
 
             var dialog = new ShareDialog(ViewModel, review);
-            await dialog.ShowDialog(this);
+            ViewModel.PropertyChanged += CloseWhenSharingStops;
+            try
+            {
+                await dialog.ShowDialog(this);
+            }
+            finally
+            {
+                ViewModel.PropertyChanged -= CloseWhenSharingStops;
+            }
+
+            void CloseWhenSharingStops(object? sender, PropertyChangedEventArgs args)
+            {
+                if (args.PropertyName == nameof(MainViewModel.IsSharingAvailable) && !ViewModel.IsSharingAvailable)
+                {
+                    dialog.Close();
+                }
+            }
         }
         finally
         {
@@ -1007,6 +1048,10 @@ public partial class MainWindow : Window
             cancellationToken => RunOnUiThreadAsync(
                 () =>
                 {
+                    if (!ViewModel.IsSharingAvailable)
+                    {
+                        throw new NotSupportedException("Sharing is unavailable for this folder.");
+                    }
                     _ = ShowShareDialogAsync();
                     return Task.CompletedTask;
                 },
@@ -1016,6 +1061,14 @@ public partial class MainWindow : Window
                 {
                     // The client drives the modal dialog after receiving the pipe response.
                     _ = ShowPluginsDialogAsync();
+                    return Task.CompletedTask;
+                },
+                cancellationToken),
+            showPdfPicker: cancellationToken => RunOnUiThreadAsync(
+                () =>
+                {
+                    // This opens the File menu's picker. The client still chooses the documents.
+                    _ = ShowPdfDocumentPickerAsync();
                     return Task.CompletedTask;
                 },
                 cancellationToken));

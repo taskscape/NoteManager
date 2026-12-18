@@ -139,6 +139,11 @@ dotnet publish "$project" \
   -p:ContinuousIntegrationBuild=true \
   -p:Deterministic=true
 
+if [[ ! -f "$publish_dir/Plugins/Infostacker/NoteManager.Plugin.Infostacker.dll" ]]; then
+  echo "Publish did not produce the Infostacker Sharing plugin." >&2
+  exit 1
+fi
+
 if [[ ! -x "$publish_dir/NoteManager" ]]; then
   echo "Publish did not produce the NoteManager executable." >&2
   exit 1

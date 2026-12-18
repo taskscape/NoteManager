@@ -68,8 +68,8 @@ is stored outside the selected repository:
 It records application startup, a repository folder selected by the user, a
 repository folder restored from a previous session, and unhandled exceptions
 (type, message, and stack). Crash records are flushed to disk immediately.
-Each enabled plugin
-writes its own daily log inside the selected vault:
+When enabled, Git Integration and Document Conversion each write a daily log
+inside the selected vault.
 
 ```text
 <vault>\.note\plugins\git-integration\logs\GitSync-YYYY-MM-DD.log
@@ -216,7 +216,7 @@ for credential setup and Intel Mac builds.
   saving, or click **Open PDF** to use the default desktop application. Viewer
   toolbar capabilities vary by operating system; PDF text-search parity is not
   a migration requirement.
-- Click **Share** to open a public-link panel directly beneath the main toolbar button. Publishing sends the selected note and its embedded attachments to Infostacker, then copies the returned public URL to the clipboard.
+- With [Infostacker Sharing](#infostacker-sharing-plugin) enabled, click **Share** to review attachments, publish or update the selected note, and copy its public link.
 - Click **Create** (or press `Ctrl+N`) to create and select an empty `Untitled note.md` in the selected folder's root. Numbered names are used when needed.
 - Click **Delete**, then confirm the warning, to permanently remove the selected Markdown file from disk.
 - Click **Tags** to assign or remove tags on the selected note. The dialog offers the 50 most recently used repository tags, a searchable list of every repository tag, and entry of several new tags at once.
@@ -521,18 +521,31 @@ input.
 The current Avalonia UI suite creates its own disposable vaults and runs through
 `tests/Run-UiTests.ps1`; it does not require a repository-level sample vault.
 
-## Infostacker public links
+## Infostacker Sharing plugin
 
-Use **Publish and copy public link** to send the note and its reviewed attachments to Infostacker. Referenced PDFs are required. Share preselects optional files that fit after the required PDFs and lets you change that selection. Suggested matching PDFs and conversion sources start unchecked.
+The Windows installer and macOS package include **Infostacker Sharing** in `Plugins/Infostacker`. It starts enabled for new and existing vaults. To turn it off for the current vault, open **Tools → Plugins…** and uncheck **Infostacker Sharing**. NoteManager remembers this choice in `.note/plugins/activated.json`.
 
-Following the [`taskscape/InfostackerPlugin`](https://github.com/taskscape/InfostackerPlugin) implementation, NoteManager:
+The **Share** toolbar button and **Note → Publish public link** appear only while the plugin is running. Disabling it or removing the plugin hides both controls. Enabling the plugin never publishes a note automatically.
 
-1. Reads the selected Markdown file and prefixes it with the filename without `.md`.
-2. Resolves files referenced by active Obsidian `![[...]]` embeds from the selected vault. Embeds shown as code or stored in HTML comments do not publish files.
-3. Sends a multipart `POST` to `https://shr.infostacker.com/sharing/uploadmarkdownwithfiles` using the `markdown` field and repeated `files` fields.
-4. Reads the returned post `id`, constructs `https://shr.infostacker.com/sharing/{id}`, and copies it to the platform clipboard.
+Open **Share** to review the saved note and choose attachments. **Publish and copy public link** creates a link. On subsequent shares, **Update and copy public link** replaces the text and selected attachments at that link. Anyone with the link sees the update. Opening the dialog alone sends no requests.
 
-The request is made only after the user presses the publish button. The note and combined attachments are checked against the plugin's 100 MB limit before upload. Share lists optional files that cannot be read or fit within the limit and skips them. A required PDF that cannot be included blocks publishing and shows the reason beside the file. A DNS failure or refused connection before sending the request body allows a retry. If the upload outcome is uncertain, check Infostacker before sharing that version again.
+- Referenced PDFs are required. Optional files that fit are selected by default. Suggested matching PDFs and conversion sources start unchecked. Check the selection each time, since an update removes attachments you leave out.
+- Infostacker accepts PDF, DOC, DOCX, JPG, JPEG, PNG, GIF and MP4 files. The default limits are 20 files, 1,000,000 Markdown characters including the title, and 100 MiB for the multipart request.
+- NoteManager resolves active Obsidian `![[...]]` embeds inside the vault. Code examples and HTML comments do not select files. Names that would collide on the server are disambiguated in the uploaded copy. The service matches attachments by filename and does not support a PDF page fragment.
+
+### Reusing a link across devices
+
+NoteManager keeps the link and version in local application data, keyed by server and absolute note path. To carry the link across devices or a rename, choose **Save link in note** after publishing and sync the Markdown file. This optional action adds the [Infostacker plugin](https://github.com/taskscape/InfostackerPlugin) comment `%% infostacker:published <id> %%`. Treat the file as private. Anyone who can read the marker can reconstruct the link.
+
+On a device that sees the marker for the first time, **Verify and copy existing link** checks the link with GET and saves its version without uploading. Reopen Share to publish local edits. Pending plugin markers supply the original retry key. Both kinds of marker are excluded from the uploaded text. If another device published first, sync the winning device’s marked file before retrying.
+
+### Service contract and recovery
+
+The default endpoint is `https://shr.infostacker.com/`. Use `--infostacker-base-url` for another deployment. New links require multipart `POST /sharing/publish` with `markdown`, repeated `files`, a private random `Idempotency-Key` and an `Infostacker-Note-Fingerprint`. The fingerprint is SHA-256 over UTF-8 `JSON.stringify([path, body])` using an NFC vault-relative path with forward slashes and NFC original text with LF endings. The filename title and generated attachment embeds are added only to the upload. There is no fallback to the legacy upload endpoint.
+
+If the response is lost, reopen Share with the same text, attachment selection and files. NoteManager saves the key before sending and reuses it across restarts. For HTTP 429 or 503, wait for the displayed retry period.
+
+Updates send the stored strong `ETag` as `If-Match` on `PUT /sharing/{id}`. If the public copy has changed, compare the linked version with your draft before confirming replacement. This also lets you check whether an interrupted update already succeeded. A missing version or a removed link never triggers an automatic replacement.
 
 ## Automatic note saving
 

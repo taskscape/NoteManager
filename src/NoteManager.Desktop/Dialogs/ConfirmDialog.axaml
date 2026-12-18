@@ -19,14 +19,17 @@
               CornerRadius="16">
         <icons:FluentIcon HorizontalAlignment="Center"
                           VerticalAlignment="Center"
-                          Icon="Delete"
+                          Icon="Warning"
                           IconSize="Size16"
                           Foreground="{DynamicResource DangerBrush}" />
       </Border>
       <StackPanel Grid.Column="1" Spacing="4">
-        <TextBlock Classes="dialogTitle"
-                   Text="Delete this note?" />
+        <TextBlock x:Name="HeadingText"
+                   Classes="dialogTitle"
+                   AutomationProperties.AutomationId="ConfirmationHeading"
+                   TextWrapping="Wrap" />
         <TextBlock x:Name="MessageText"
+                   AutomationProperties.AutomationId="ConfirmationMessage"
                    Classes="secondary"
                    TextWrapping="Wrap" />
       </StackPanel>
@@ -40,11 +43,13 @@
                   Orientation="Horizontal"
                   Spacing="6">
         <Button Classes="command"
+                AutomationProperties.AutomationId="CancelButton"
                 Click="Cancel_OnClick"
                 Content="Cancel" />
-        <Button Classes="destructive"
-                Click="Confirm_OnClick"
-                Content="Delete note" />
+        <Button x:Name="ConfirmButton"
+                Classes="destructive"
+                AutomationProperties.AutomationId="ConfirmButton"
+                Click="Confirm_OnClick" />
       </StackPanel>
     </Border>
   </Grid>

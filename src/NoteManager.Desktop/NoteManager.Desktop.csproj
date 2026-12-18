@@ -34,6 +34,7 @@
     <ProjectReference Include="..\NoteManager.Core\NoteManager.Core.csproj" />
     <ProjectReference Include="..\NoteManager.Plugin.DocumentConversion\NoteManager.Plugin.DocumentConversion.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\NoteManager.Plugin.GitIntegration\NoteManager.Plugin.GitIntegration.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\NoteManager.Plugin.Infostacker\NoteManager.Plugin.Infostacker.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <Target Name="PublishBundledPlugins" AfterTargets="Publish">
@@ -43,6 +44,11 @@
     </ItemGroup>
     <MakeDir Directories="$(PublishDir)Plugins\GitIntegration" />
     <Copy SourceFiles="@(BundledPluginFile)" DestinationFolder="$(PublishDir)Plugins\GitIntegration" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <InfostackerPluginFile Include="..\NoteManager.Plugin.Infostacker\bin\$(Configuration)\net10.0\NoteManager.Plugin.Infostacker.dll" />
+      <InfostackerPluginFile Include="..\NoteManager.Plugin.Infostacker\bin\$(Configuration)\net10.0\NoteManager.Plugin.Infostacker.pdb" Condition="Exists('..\NoteManager.Plugin.Infostacker\bin\$(Configuration)\net10.0\NoteManager.Plugin.Infostacker.pdb')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(InfostackerPluginFile)" DestinationFolder="$(PublishDir)Plugins\Infostacker" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="PublishDocumentConversionPlugin" AfterTargets="PublishBundledPlugins"

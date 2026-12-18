@@ -99,6 +99,7 @@ public sealed class DocumentConversionService(
         }
 
         var converted = 0;
+        string? singleFailure = null;
         try
         {
             return await ConvertBatchAsync();
@@ -252,9 +253,10 @@ public sealed class DocumentConversionService(
                     }
 
                     failures++;
-                    var failureDetail = string.IsNullOrWhiteSpace(process.StandardError)
+                    var diagnostic = item.Error ?? process.StandardError;
+                    var failureDetail = string.IsNullOrWhiteSpace(diagnostic)
                         ? "DOC2MD reported that the document was not converted"
-                        : Bound(process.StandardError);
+                        : Bound(diagnostic);
                     await LogItemFailureAsync(relativePath, failureDetail);
                 }
                 catch (Exception exception) when (
@@ -273,6 +275,14 @@ public sealed class DocumentConversionService(
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            // For a single failed import the diagnostic is already logged and displayed.
+            // Keep it visible instead of immediately replacing it with a count.
+            if (singleFailure is not null && collisions.Count == 0)
+            {
+                return new DocumentConversionResult(false, false, singleFailure,
+                    pendingDocuments.Count, converted, skipped, failures);
+            }
+
             var resultMessage = failures == 0
                 ? $"Document conversion complete: {converted:N0} converted, {skipped:N0} already converted or skipped."
                 : $"Document conversion completed with {failures:N0} failure(s): "
@@ -307,7 +317,11 @@ public sealed class DocumentConversionService(
 
         async Task LogItemFailureAsync(string path, string detail)
         {
-            var message = $"Document conversion failed for '{path}': {detail}.";
+            var message = $"Document conversion failed for '{path}': {detail.TrimEnd('.')}.";
+            if (pendingDocuments.Count == 1)
+            {
+                singleFailure = message;
+            }
             await log.TryWriteAsync(message, CancellationToken.None);
             context.ReportStatus(message);
         }
@@ -707,14 +721,17 @@ public sealed class DocumentConversionService(
                 return false;
             }
 
-            result = new CliItemResult(
-                succeeded,
-                skipped,
-                root.TryGetProperty("error", out var error)
-                && error.ValueKind == JsonValueKind.String
-                    ? error.GetString()
-                    : null);
+            // DOC2MD reports command errors in "error" and converter errors in "stderr".
+            result = new CliItemResult(succeeded, skipped, ReadDiagnostic("error") ?? ReadDiagnostic("stderr"));
             return true;
+
+            string? ReadDiagnostic(string name)
+            {
+                var text = root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+                return string.IsNullOrWhiteSpace(text) ? null : text;
+            }
         }
         catch (JsonException)
         {

@@ -18,5 +18,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\NoteManager.Core\NoteManager.Core.csproj" />
+    <ProjectReference Include="..\..\src\NoteManager.Plugin.Infostacker\NoteManager.Plugin.Infostacker.csproj" />
   </ItemGroup>
 </Project>
