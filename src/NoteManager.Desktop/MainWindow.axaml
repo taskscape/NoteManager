@@ -76,7 +76,7 @@
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto"
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto"
             ColumnSpacing="2">
         <Button Classes="command"
                 Command="{Binding NewNoteCommand}">
@@ -99,35 +99,9 @@
             <TextBlock VerticalAlignment="Center" Text="Delete" />
           </StackPanel>
         </Button>
-        <Border Grid.Column="2"
-                Width="1"
-                Height="18"
-                Margin="8,0"
-                VerticalAlignment="Center"
-                Background="{DynamicResource BorderBrush}" />
-        <!-- The open folder reads as context for the toolbar, aligned with the commands it affects. -->
-        <Grid Grid.Column="3"
-              Margin="2,0,12,0"
-              VerticalAlignment="Center"
-              Background="Transparent"
-              ColumnDefinitions="Auto,*"
-              ColumnSpacing="6"
-              ToolTip.Tip="{Binding CurrentFolderPath}">
-          <icons:FluentIcon VerticalAlignment="Center"
-                            Icon="Folder"
-                            IconSize="Size16"
-                            Foreground="{DynamicResource TextTertiaryBrush}" />
-          <TextBlock Grid.Column="1"
-                     VerticalAlignment="Center"
-                     Classes="secondary"
-                     FontSize="{StaticResource SmallUiFontSize}"
-                     Text="{Binding CurrentFolderPath}"
-                     TextTrimming="PrefixCharacterEllipsis" />
-        </Grid>
-
         <Button x:Name="ShareToolbarButton"
                 AutomationProperties.AutomationId="ShareToolbarButton"
-                Grid.Column="4"
+                Grid.Column="3"
                 Classes="command"
                 Click="Share_OnClick"
                 IsVisible="{Binding IsSharingAvailable}"
@@ -664,32 +638,30 @@
             Background="{DynamicResource PanelBackgroundBrush}"
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
-      <Grid ColumnDefinitions="Auto,*,Auto"
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto"
             ColumnSpacing="6">
-        <icons:FluentIcon VerticalAlignment="Center"
-                          Icon="CheckmarkCircle"
-                          IconSize="Size16"
-                          Foreground="{DynamicResource SuccessBrush}" />
-        <TextBlock Grid.Column="1"
-                   x:Name="StatusText"
-                   VerticalAlignment="Center"
-                   AutomationProperties.AutomationId="StatusText"
-                   Classes="secondary"
-                   FontSize="{StaticResource SmallUiFontSize}"
-                   Text="{Binding StatusText}"
-                   TextTrimming="CharacterEllipsis" />
-        <StackPanel Grid.Column="2"
+        <StackPanel Margin="0,0,6,0"
                     VerticalAlignment="Center"
                     Orientation="Horizontal"
-                    Spacing="6">
-          <Border Classes="chip"
-                  IsVisible="{Binding IsGitStatusVisible}">
-            <TextBlock x:Name="GitStatusText"
-                       AutomationProperties.AutomationId="GitStatusText"
+                    Spacing="8"
+                    IsVisible="{Binding IsFolderMode}">
+          <Grid MaxWidth="380"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                ColumnDefinitions="Auto,*"
+                ColumnSpacing="6"
+                ToolTip.Tip="{Binding CurrentFolderPath}">
+            <icons:FluentIcon VerticalAlignment="Center"
+                              Icon="Folder"
+                              IconSize="Size16"
+                              Foreground="{DynamicResource TextTertiaryBrush}" />
+            <TextBlock Grid.Column="1"
+                       VerticalAlignment="Center"
                        Classes="secondary"
                        FontSize="{StaticResource SmallUiFontSize}"
-                       Text="{Binding GitStatusText}" />
-          </Border>
+                       Text="{Binding CurrentFolderPath}"
+                       TextTrimming="PrefixCharacterEllipsis" />
+          </Grid>
           <Border Classes="chip">
             <TextBlock x:Name="SearchIndexStatusText"
                        AutomationProperties.AutomationId="SearchIndexStatusText"
@@ -705,6 +677,30 @@
                   Content="Rebuild index"
                   IsVisible="{Binding CanRetrySearchIndex}" />
         </StackPanel>
+        <icons:FluentIcon Grid.Column="1"
+                          VerticalAlignment="Center"
+                          Icon="CheckmarkCircle"
+                          IconSize="Size16"
+                          Foreground="{DynamicResource SuccessBrush}" />
+        <TextBlock Grid.Column="2"
+                   x:Name="StatusText"
+                   VerticalAlignment="Center"
+                   AutomationProperties.AutomationId="StatusText"
+                   Classes="secondary"
+                   FontSize="{StaticResource SmallUiFontSize}"
+                   Text="{Binding StatusText}"
+                   TextTrimming="CharacterEllipsis"
+                   ToolTip.Tip="{Binding StatusText}" />
+        <Border Grid.Column="3"
+                VerticalAlignment="Center"
+                Classes="chip"
+                IsVisible="{Binding IsGitStatusVisible}">
+          <TextBlock x:Name="GitStatusText"
+                     AutomationProperties.AutomationId="GitStatusText"
+                     Classes="secondary"
+                     FontSize="{StaticResource SmallUiFontSize}"
+                     Text="{Binding GitStatusText}" />
+        </Border>
       </Grid>
     </Border>
   </Grid>
