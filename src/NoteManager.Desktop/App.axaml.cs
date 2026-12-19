@@ -29,13 +29,20 @@ public partial class App : Application
 
     private static Window CreateStartupErrorWindow(string message)
     {
-        var close = new Button { Content = "Close", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var close = new Button
+        {
+            Classes = { "textOnly" },
+            Content = "Close",
+            IsDefault = true,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
         var window = new Window
         {
             Title = "NoteManager could not start",
             Width = 480,
             SizeToContent = SizeToContent.Height,
             CanResize = false,
+            CanMinimize = false,
             Content = new StackPanel
             {
                 Margin = new Thickness(18),

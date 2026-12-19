@@ -59,6 +59,7 @@ public partial class MainWindow : Window
 
     private readonly ApplicationOptions _options;
     private readonly LastOpenedFolderService _lastOpenedFolderService = new();
+    private readonly MainWindowSizeStore _windowSizeStore;
     private readonly ApplicationActivityLog _activityLog = new();
     private readonly PluginManager _pluginManager;
     private readonly MarkdownFontPreferenceStore markdownFontStore = new();
@@ -70,6 +71,8 @@ public partial class MainWindow : Window
     private bool _isCommittingTitleEdit;
     private bool _shutdownInProgress;
     private bool _shutdownCompleted;
+    private PixelSize _lastNormalWindowSize;
+    private PixelSize _currentNormalWindowSize;
     private NoteItem? _editorNote;
     private MainViewModel.NoteOperationTarget? _titleEditTarget;
 
@@ -79,9 +82,16 @@ public partial class MainWindow : Window
     }
 
     public MainWindow(ApplicationOptions options)
+        : this(options, new MainWindowSizeStore())
+    {
+    }
+
+    internal MainWindow(ApplicationOptions options, MainWindowSizeStore windowSizeStore)
     {
         _options = options;
+        _windowSizeStore = windowSizeStore;
         InitializeComponent();
+        RestoreWindowSize();
         markdownFontFamilies = GetMarkdownFontFamilies();
         ApplyMarkdownFont(LoadMarkdownFont());
         DataContext = new MainViewModel();
@@ -106,6 +116,8 @@ public partial class MainWindow : Window
         };
         Opened += MainWindow_OnOpened;
         Closing += MainWindow_OnClosing;
+        // Some window managers send the resize notification before the new window state.
+        Resized += (_, _) => Dispatcher.UIThread.Post(RememberNormalWindowSize);
         KeyDown += MainWindow_OnKeyDown;
         NoteScrollViewer.AddHandler(
             PointerWheelChangedEvent,
@@ -121,6 +133,48 @@ public partial class MainWindow : Window
     }
 
     private MainViewModel ViewModel => (MainViewModel)DataContext!;
+
+    private void RestoreWindowSize()
+    {
+        _lastNormalWindowSize = _windowSizeStore.Load() ?? new PixelSize((int)Width, (int)Height);
+        var target = _lastNormalWindowSize;
+        var primary = Screens.Primary;
+        if (primary is not null)
+        {
+            // CenterScreen chooses its display from Position before centering in the working area.
+            var area = primary.WorkingArea;
+            Position = area.Position;
+            target = new PixelSize(Math.Min(target.Width, area.Width), Math.Min(target.Height, area.Height));
+        }
+
+        var scaling = primary?.Scaling ?? RenderScaling;
+        var decorationSize = FrameSize is { } frame ? frame - ClientSize : default;
+        Width = Math.Max(1, target.Width / scaling - decorationSize.Width);
+        Height = Math.Max(1, target.Height / scaling - decorationSize.Height);
+        MinWidth = Math.Min(MinWidth, Width);
+        MinHeight = Math.Min(MinHeight, Height);
+    }
+
+    private void RememberNormalWindowSize()
+    {
+        if (IsVisible && WindowState == WindowState.Normal)
+        {
+            var size = GetWindowSize();
+            if (size != _currentNormalWindowSize)
+            {
+                _currentNormalWindowSize = size;
+                _lastNormalWindowSize = size;
+            }
+        }
+    }
+
+    private PixelSize GetWindowSize()
+    {
+        var size = FrameSize ?? ClientSize;
+        return new PixelSize(
+            (int)Math.Round(size.Width * RenderScaling),
+            (int)Math.Round(size.Height * RenderScaling));
+    }
 
     private void ViewModel_OnPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -295,6 +349,8 @@ public partial class MainWindow : Window
         }
 
         _started = true;
+        // A smaller display can limit the launch size without changing the saved preference.
+        _currentNormalWindowSize = GetWindowSize();
         try
         {
             StartAutomationServer();
@@ -998,6 +1054,16 @@ public partial class MainWindow : Window
             _automationServer?.Dispose();
             _automationServer = null;
             ViewModel.Dispose();
+            RememberNormalWindowSize();
+            try
+            {
+                _windowSizeStore.Save(_lastNormalWindowSize);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                _activityLog.TryWriteOperationFailure("Save main window size", exception);
+            }
+
             _shutdownCompleted = true;
             Close();
         }

@@ -111,6 +111,16 @@
       <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
     </Style>
 
+    <!-- Offset Inter's text-only labels below the line-box center while keeping total padding. -->
+    <Style Selector="Button.textOnly">
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Padding" Value="10,5,10,3" />
+    </Style>
+
+    <Style Selector="Button.command.textOnly">
+      <Setter Property="Padding" Value="8,5,8,3" />
+    </Style>
+
     <Style Selector="Button.danger">
       <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
     </Style>
@@ -143,6 +153,11 @@
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
       <Setter Property="FontSize" Value="12" />
       <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+
+    <Style Selector="Button.editorAction.textOnly">
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="Padding" Value="8,4,8,2" />
     </Style>
 
     <Style Selector="Button.editorAction:pointerover">

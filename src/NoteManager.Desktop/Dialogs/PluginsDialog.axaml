@@ -7,6 +7,8 @@
         MinWidth="560"
         MinHeight="360"
         CanResize="True"
+        CanMinimize="False"
+        CanMaximize="False"
         ShowInTaskbar="False"
         Background="{DynamicResource AppBackgroundBrush}"
         Title="Plugins"
@@ -96,7 +98,7 @@
               MinWidth="80"
               HorizontalContentAlignment="Center"
               AutomationProperties.AutomationId="ClosePluginsButton"
-              Classes="primary"
+              Classes="primary textOnly"
               IsDefault="True"
               Click="Close_OnClick"
               Content="Close" />

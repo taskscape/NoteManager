@@ -4,10 +4,11 @@
         xmlns:desktop="using:NoteManager.Desktop"
         xmlns:icons="using:FluentIcons.Avalonia"
         x:Class="NoteManager.Desktop.MainWindow"
-        Width="1480"
-        Height="940"
+        Width="1820"
+        Height="980"
         MinWidth="1040"
         MinHeight="680"
+        WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBackgroundBrush}"
         DragDrop.AllowDrop="True"
         Icon="/Assets/NoteManager.ico"
@@ -475,30 +476,30 @@
                     <StackPanel HorizontalAlignment="Right"
                                 Orientation="Horizontal"
                                 Spacing="7">
-                      <Button Classes="editorAction"
+                      <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="ReloadDiskAfterSaveConflict"
                               Click="ReloadConflictNote_OnClick">
                         <TextBlock Text="Reload disk" />
                       </Button>
-                      <Button Classes="editorAction"
+                      <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="SaveMergedDraft"
                               IsVisible="{Binding HasExternalRevision}"
                               Click="SaveMergedConflictDraft_OnClick">
                         <TextBlock Text="Save merged draft" />
                       </Button>
-                      <Button Classes="editorAction"
+                      <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="OverwriteDisk"
                               IsVisible="{Binding HasExternalRevision}"
                               Click="OverwriteConflictNote_OnClick">
                         <TextBlock Text="Overwrite disk" />
                       </Button>
-                      <Button Classes="editorAction"
+                      <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="RecreateNote"
                               IsVisible="{Binding CanAcceptExternalDeletion}"
                               Click="OverwriteConflictNote_OnClick">
                         <TextBlock Text="Recreate note" />
                       </Button>
-                      <Button Classes="editorAction"
+                      <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="AcceptDeletion"
                               IsVisible="{Binding CanAcceptExternalDeletion}"
                               Click="AcceptExternalDeletion_OnClick">
@@ -522,7 +523,7 @@
                                Text="{Binding SelectedNote.ContentLoadError}"
                                TextWrapping="Wrap" />
                     <Button HorizontalAlignment="Right"
-                            Classes="editorAction"
+                            Classes="editorAction textOnly"
                             AutomationProperties.AutomationId="RetryLoadSelectedNote"
                             Command="{Binding RetryLoadSelectedNoteCommand}">
                       <TextBlock Text="Retry reading note" />
@@ -699,6 +700,7 @@
           </Border>
           <!-- A failed search index can be rebuilt immediately instead of leaving the user with an unavailable search box. -->
           <Button x:Name="RetrySearchIndexButton"
+                  Classes="textOnly"
                   AutomationProperties.AutomationId="RetrySearchIndexButton"
                   Command="{Binding RetrySearchIndexCommand}"
                   Content="Rebuild index"

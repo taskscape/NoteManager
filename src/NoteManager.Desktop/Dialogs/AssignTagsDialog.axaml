@@ -5,6 +5,8 @@
         Width="560"
         Height="680"
         MinHeight="520"
+        CanMinimize="False"
+        CanMaximize="False"
         Background="{DynamicResource AppBackgroundBrush}"
         WindowStartupLocation="CenterOwner"
         Title="Assign tags">
@@ -78,10 +80,10 @@
                 HorizontalAlignment="Right"
                 Orientation="Horizontal"
                 Spacing="6">
-      <Button Classes="command"
+      <Button Classes="command textOnly"
               Click="Cancel_OnClick"
               Content="Cancel" />
-      <Button Classes="primary"
+      <Button Classes="primary textOnly"
               Click="Save_OnClick"
               Content="Save tags" />
       </StackPanel>

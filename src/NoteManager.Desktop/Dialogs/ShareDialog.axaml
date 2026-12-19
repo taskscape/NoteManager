@@ -95,7 +95,7 @@
           <StackPanel Spacing="4" IsVisible="{Binding CanSavePublicLinkInNote}">
             <TextBlock Classes="secondary" TextWrapping="Wrap"
                        Text="To reuse this link on other devices, save a private marker in the Markdown. Anyone with the file can read the link." />
-            <Button Classes="command" Click="SaveLink_OnClick" Content="Save link in note" />
+            <Button Classes="command textOnly" Click="SaveLink_OnClick" Content="Save link in note" />
           </StackPanel>
         </StackPanel>
       </Grid>
@@ -110,23 +110,23 @@
                   Orientation="Horizontal"
                   Spacing="6">
         <Button x:Name="CloseSharePanelButton"
-                Classes="command"
+                Classes="command textOnly"
                 Click="Close_OnClick"
                 Content="Close"
                 IsEnabled="{Binding IsPublishing, Converter={StaticResource NotBool}}" />
         <!-- Keep a visible escape route while publication is active instead of trapping the modal behind a disabled Close button. -->
         <Button x:Name="CancelPublishingButton"
-                Classes="command"
+                Classes="command textOnly"
                 Click="CancelPublishing_OnClick"
                 Content="Cancel"
                 IsVisible="{Binding IsPublishing}" />
         <Button x:Name="PublishPublicLinkButton"
-                Classes="primary"
+                Classes="primary textOnly"
                 Click="Publish_OnClick"
                 Content="{Binding ShareActionText}"
                 IsVisible="{Binding HasPublishedPublicUrl, Converter={StaticResource NotBool}}"
                 IsEnabled="{Binding CanSubmitPublication}" />
-        <Button Classes="primary"
+        <Button Classes="primary textOnly"
                 Click="CopyLink_OnClick"
                 Content="Copy link"
                 IsVisible="{Binding HasPublishedPublicUrl}" />

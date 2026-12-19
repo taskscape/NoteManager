@@ -4,6 +4,7 @@
         Width="440"
         SizeToContent="Height"
         CanResize="False"
+        CanMinimize="False"
         ShowInTaskbar="False"
         Background="{DynamicResource AppBackgroundBrush}"
         Title="Preferences"
@@ -46,12 +47,12 @@
             BorderBrush="{DynamicResource BorderBrush}"
             BorderThickness="0,1,0,0">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
-        <Button Classes="command"
+        <Button Classes="command textOnly"
                 Content="Cancel"
                 IsCancel="True"
                 AutomationProperties.AutomationId="CancelPreferencesButton"
                 Click="Cancel_OnClick" />
-        <Button Classes="primary"
+        <Button Classes="primary textOnly"
                 Content="Save"
                 IsDefault="True"
                 AutomationProperties.AutomationId="SavePreferencesButton"
