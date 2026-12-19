@@ -388,7 +388,6 @@
                 <TextBox x:Name="SelectedNoteTitleEditor"
                          MinHeight="0"
                          Padding="2,0"
-                         VerticalContentAlignment="Center"
                          Background="{DynamicResource SubtleSurfaceBrush}"
                          BorderBrush="{DynamicResource StrongBorderBrush}"
                          BorderThickness="1"

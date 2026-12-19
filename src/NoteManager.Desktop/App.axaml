@@ -194,6 +194,10 @@
       <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
     </Style>
 
+    <Style Selector="TextBox[AcceptsReturn=False]">
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
     <Style Selector="TextBox:focus">
       <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
     </Style>
@@ -226,7 +230,7 @@
 
     <!-- Keyboard shortcut hint drawn as a key cap. -->
     <Style Selector="Border.keycap">
-      <Setter Property="Padding" Value="5,1" />
+      <Setter Property="Padding" Value="5,2,5,1" />
       <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
