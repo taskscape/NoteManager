@@ -1,0 +1,51 @@
+using System.Net;
+using NoteManager.Desktop.Services;
+using NUnit.Framework;
+
+namespace NoteManager.Desktop.UiTests;
+
+[TestFixture]
+[Category("Unit")]
+internal sealed class GitHubReleaseServiceTests
+{
+    [TestCase("v1.0.10", true)]
+    [TestCase("1.0.9.1", true)]
+    [TestCase("v1.0.9", false)]
+    [TestCase("v1.0.9.0", false)]
+    [TestCase("v1.0.8", false)]
+    [TestCase("v1.0.10-beta", false)]
+    public async Task OnlyANewerInstallerVersionReturnsItsReleasePage(string tag, bool isNewer)
+    {
+        using var client = new HttpClient(new LatestReleaseHandler(HttpStatusCode.OK, $$"""{"tag_name":"{{tag}}"}"""));
+        var service = new GitHubReleaseService(client);
+
+        var updateUri = await service.GetUpdateUriAsync(new Version(1, 0, 9, 0), CancellationToken.None);
+
+        var expectedUri = isNewer ? new Uri($"https://github.com/taskscape/NoteManager/releases/tag/{tag}") : null;
+        Assert.That(updateUri, Is.EqualTo(expectedUri));
+    }
+
+    [Test]
+    public async Task NoPublishedReleaseReturnsNoUpdate()
+    {
+        using var client = new HttpClient(new LatestReleaseHandler(HttpStatusCode.NotFound, ""));
+        var service = new GitHubReleaseService(client);
+
+        var updateUri = await service.GetUpdateUriAsync(new Version(1, 0, 9, 0), CancellationToken.None);
+
+        Assert.That(updateUri, Is.Null);
+    }
+
+    private sealed class LatestReleaseHandler(HttpStatusCode status, string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.That(request.Method, Is.EqualTo(HttpMethod.Get));
+            Assert.That(request.RequestUri, Is.EqualTo(new Uri("https://api.github.com/repos/taskscape/NoteManager/releases/latest")));
+            Assert.That(request.Headers.UserAgent.ToString(), Is.EqualTo("NoteManager"));
+
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body) });
+        }
+    }
+}

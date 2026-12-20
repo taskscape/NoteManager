@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -350,6 +351,7 @@ public partial class MainWindow : Window
         }
 
         _started = true;
+        _ = MonitorForUpdatesAsync();
         // A smaller display can limit the launch size without changing the saved preference.
         _currentNormalWindowSize = GetWindowSize();
         try
@@ -377,6 +379,42 @@ public partial class MainWindow : Window
         {
             ReportUnhandled("MainWindow.Opened", exception);
         }
+    }
+
+    private async Task MonitorForUpdatesAsync()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var timer = new PeriodicTimer(TimeSpan.FromHours(1));
+        Closed += CancelUpdateChecks;
+        try
+        {
+            var installedVersion = typeof(MainWindow).Assembly.GetName().Version!;
+            do
+            {
+                try
+                {
+                    var updateUri = await GitHubReleaseService.Default.GetUpdateUriAsync(
+                        installedVersion, cancellation.Token);
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    UpdateAvailableLink.NavigateUri = updateUri;
+                    UpdateAvailableLink.IsVisible = updateUri is not null;
+                }
+                catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
+                    || exception is OperationCanceledException && !cancellation.IsCancellationRequested)
+                {
+                    // Keep the last confirmed result if GitHub is temporarily unavailable.
+                }
+            } while (await timer.WaitForNextTickAsync(cancellation.Token));
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            Closed -= CancelUpdateChecks;
+        }
+
+        void CancelUpdateChecks(object? sender, EventArgs args) => cancellation.Cancel();
     }
 
     private async void OpenFolder_OnClick(object? sender, RoutedEventArgs e)
