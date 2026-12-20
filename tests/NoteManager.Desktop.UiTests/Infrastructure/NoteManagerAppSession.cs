@@ -45,7 +45,7 @@ internal sealed class NoteManagerAppSession : IDisposable
 
     public static NoteManagerAppSession Launch(
         string folderPath, bool enableAutomation = false, Uri? infostackerBaseUri = null,
-        string? executablePath = null)
+        string? executablePath = null, Uri? httpsProxy = null)
     {
         var executable = executablePath ?? UiTestPaths.ApplicationExecutable;
         var startInfo = new ProcessStartInfo(executable)
@@ -64,8 +64,12 @@ internal sealed class NoteManagerAppSession : IDisposable
             startInfo.ArgumentList.Add("--infostacker-base-url");
             startInfo.ArgumentList.Add(infostackerBaseUri.AbsoluteUri);
             // Keep the test local even if a regression makes the plugin use its HTTPS default.
-            startInfo.Environment["HTTPS_PROXY"] = infostackerBaseUri.AbsoluteUri;
-            startInfo.Environment["NO_PROXY"] = infostackerBaseUri.Host;
+            httpsProxy ??= infostackerBaseUri;
+        }
+        if (httpsProxy is not null)
+        {
+            startInfo.Environment["HTTPS_PROXY"] = httpsProxy.AbsoluteUri;
+            startInfo.Environment["NO_PROXY"] = httpsProxy.Host;
         }
         var automationPipeName = enableAutomation ? $"nm-ui-{Guid.NewGuid():N}"[..32] : null;
         if (automationPipeName is not null)

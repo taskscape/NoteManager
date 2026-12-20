@@ -1,0 +1,56 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NoteManager.Desktop.Dialogs.AboutDialog"
+        Width="360"
+        SizeToContent="Height"
+        CanResize="False"
+        CanMinimize="False"
+        ShowInTaskbar="False"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Title="About NoteManager"
+        WindowStartupLocation="CenterOwner">
+  <Grid RowDefinitions="Auto,Auto">
+    <StackPanel Margin="16" Spacing="12">
+      <StackPanel Spacing="4">
+        <TextBlock Classes="dialogTitle" Text="NoteManager" />
+        <TextBlock x:Name="InstalledVersionText"
+                   AutomationProperties.AutomationId="InstalledVersionText"
+                   Classes="secondary"
+                   TextWrapping="Wrap" />
+      </StackPanel>
+      <TextBlock x:Name="UpdateCheckStatusText"
+                 AutomationProperties.AutomationId="UpdateCheckStatusText"
+                 IsVisible="False"
+                 TextWrapping="Wrap" />
+      <StackPanel x:Name="AvailableReleasePanel" IsVisible="False" Spacing="4">
+        <TextBlock x:Name="AvailableVersionText" TextWrapping="Wrap" />
+        <HyperlinkButton x:Name="ReleaseLink"
+                         Content="View release on GitHub"
+                         HorizontalAlignment="Left"
+                         Padding="0,2" />
+      </StackPanel>
+    </StackPanel>
+
+    <Border Grid.Row="1"
+            Padding="16,10"
+            Background="{DynamicResource PanelBackgroundBrush}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <Button x:Name="CheckForUpdatesButton"
+                Classes="command textOnly"
+                Content="Check for updates"
+                HorizontalAlignment="Left"
+                AutomationProperties.AutomationId="CheckForUpdatesButton"
+                Click="CheckForUpdates_OnClick" />
+        <Button Grid.Column="1"
+                Classes="command textOnly"
+                Content="Close"
+                IsCancel="True"
+                IsDefault="True"
+                AutomationProperties.AutomationId="CloseAboutButton"
+                Click="Close_OnClick" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

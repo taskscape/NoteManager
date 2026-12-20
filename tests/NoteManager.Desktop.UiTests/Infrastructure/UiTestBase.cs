@@ -45,9 +45,10 @@ internal abstract class UiTestBase
         bool waitForIndex = true,
         bool enableAutomation = false,
         Uri? infostackerBaseUri = null,
-        string? executablePath = null)
+        string? executablePath = null,
+        Uri? httpsProxy = null)
     {
-        Session = NoteManagerAppSession.Launch(Vault.RootPath, enableAutomation, infostackerBaseUri, executablePath);
+        Session = NoteManagerAppSession.Launch(Vault.RootPath, enableAutomation, infostackerBaseUri, executablePath, httpsProxy);
         Session.WaitForNoteCount(expectedNoteCount);
         if (waitForIndex)
         {

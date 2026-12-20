@@ -64,10 +64,15 @@ public partial class MainWindow : Window
     private readonly MainWindowSizeStore _windowSizeStore;
     private readonly ApplicationActivityLog _activityLog = new();
     private readonly PluginManager _pluginManager;
+    private readonly CancellationTokenSource _updateCheckCancellation = new();
     private readonly MarkdownFontPreferenceStore markdownFontStore = new();
     private readonly string[] markdownFontFamilies;
     private MarkdownFontPreferences markdownFont = MarkdownFontPreferences.PlatformDefault;
     private UiAutomationServer? _automationServer;
+    private Task? _updateCheckTask;
+    private GitHubRelease? _availableRelease;
+    private string? _updateCheckMessage;
+    private AboutDialog? _aboutDialog;
     private bool _started;
     private bool _storagePickerOpen;
     private bool _isCommittingTitleEdit;
@@ -383,27 +388,14 @@ public partial class MainWindow : Window
 
     private async Task MonitorForUpdatesAsync()
     {
-        using var cancellation = new CancellationTokenSource();
+        using var cancellation = _updateCheckCancellation;
         using var timer = new PeriodicTimer(TimeSpan.FromHours(1));
         Closed += CancelUpdateChecks;
         try
         {
-            var installedVersion = typeof(MainWindow).Assembly.GetName().Version!;
             do
             {
-                try
-                {
-                    var updateUri = await GitHubReleaseService.Default.GetUpdateUriAsync(
-                        installedVersion, cancellation.Token);
-                    cancellation.Token.ThrowIfCancellationRequested();
-                    UpdateAvailableLink.NavigateUri = updateUri;
-                    UpdateAvailableLink.IsVisible = updateUri is not null;
-                }
-                catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
-                    || exception is OperationCanceledException && !cancellation.IsCancellationRequested)
-                {
-                    // Keep the last confirmed result if GitHub is temporarily unavailable.
-                }
+                await CheckForUpdatesAsync();
             } while (await timer.WaitForNextTickAsync(cancellation.Token));
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -412,9 +404,53 @@ public partial class MainWindow : Window
         finally
         {
             Closed -= CancelUpdateChecks;
+            if (_updateCheckTask is { IsCompleted: false } pendingCheck)
+            {
+                await pendingCheck;
+            }
         }
 
         void CancelUpdateChecks(object? sender, EventArgs args) => cancellation.Cancel();
+    }
+
+    private Task CheckForUpdatesAsync()
+        => _updateCheckTask is { IsCompleted: false } pendingCheck
+            ? pendingCheck
+            : _updateCheckTask = RefreshUpdateInformationAsync(_updateCheckCancellation.Token);
+
+    private async Task RefreshUpdateInformationAsync(CancellationToken cancellationToken)
+    {
+        SetUpdateCheckMessage("Checking for updates…", isChecking: true);
+        try
+        {
+            var latestRelease = await GitHubReleaseService.Default.GetLatestReleaseAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (latestRelease is null)
+            {
+                SetUpdateCheckMessage("No release information is available.");
+                return;
+            }
+
+            var installedVersion = typeof(MainWindow).Assembly.GetName().Version!;
+            _availableRelease = latestRelease.IsNewerThan(installedVersion) ? latestRelease : null;
+            UpdateAvailableLink.NavigateUri = _availableRelease?.ReleaseUri;
+            UpdateAvailableLink.IsVisible = _availableRelease is not null;
+            SetUpdateCheckMessage(_availableRelease is null ? "You're up to date." : null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
+            or OperationCanceledException)
+        {
+            SetUpdateCheckMessage("Couldn't check for updates. Try again.");
+        }
+    }
+
+    private void SetUpdateCheckMessage(string? message, bool isChecking = false)
+    {
+        _updateCheckMessage = message;
+        _aboutDialog?.SetUpdateCheckState(_availableRelease, message, isChecking);
     }
 
     private async void OpenFolder_OnClick(object? sender, RoutedEventArgs e)
@@ -799,6 +835,22 @@ public partial class MainWindow : Window
         if (await dialog.ShowDialog<MarkdownFontPreferences?>(this) is { } savedFont)
         {
             ApplyMarkdownFont(savedFont);
+        }
+    }
+
+    private async void About_OnClick(object? sender, RoutedEventArgs e)
+    {
+        var dialog = new AboutDialog();
+        dialog.SetUpdateCheckState(_availableRelease, _updateCheckMessage, _updateCheckTask is { IsCompleted: false });
+        dialog.CheckForUpdatesRequested += async (_, _) => await CheckForUpdatesAsync();
+        _aboutDialog = dialog;
+        try
+        {
+            await dialog.ShowDialog(this);
+        }
+        finally
+        {
+            _aboutDialog = null;
         }
     }
 

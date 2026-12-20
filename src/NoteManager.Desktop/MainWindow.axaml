@@ -69,6 +69,11 @@
         <MenuItem Header="_Plugins…"
                   Click="Plugins_OnClick" />
       </MenuItem>
+      <MenuItem Header="_Help" AutomationProperties.AutomationId="HelpMenu">
+        <MenuItem Header="_About"
+                  AutomationProperties.AutomationId="AboutMenuItem"
+                  Click="About_OnClick" />
+      </MenuItem>
     </Menu>
 
     <Border Grid.Row="1"

@@ -8,32 +8,36 @@ namespace NoteManager.Desktop.UiTests;
 [Category("Unit")]
 internal sealed class GitHubReleaseServiceTests
 {
-    [TestCase("v1.0.10", true)]
-    [TestCase("1.0.9.1", true)]
-    [TestCase("v1.0.9", false)]
-    [TestCase("v1.0.9.0", false)]
-    [TestCase("v1.0.8", false)]
-    [TestCase("v1.0.10-beta", false)]
-    public async Task OnlyANewerInstallerVersionReturnsItsReleasePage(string tag, bool isNewer)
+    [TestCase("v1.0.10", "1.0.10", true)]
+    [TestCase("1.0.9.1", "1.0.9.1", true)]
+    [TestCase("v1.0.9", "1.0.9", false)]
+    [TestCase("v1.0.9.0", "1.0.9.0", false)]
+    [TestCase("v1.0.8", "1.0.8", false)]
+    public async Task LatestInstallerReleaseCanBeComparedWithTheInstalledVersion(
+        string tag, string expectedVersion, bool isNewer)
     {
         using var client = new HttpClient(new LatestReleaseHandler(HttpStatusCode.OK, $$"""{"tag_name":"{{tag}}"}"""));
         var service = new GitHubReleaseService(client);
 
-        var updateUri = await service.GetUpdateUriAsync(new Version(1, 0, 9, 0), CancellationToken.None);
+        var release = await service.GetLatestReleaseAsync(CancellationToken.None);
 
-        var expectedUri = isNewer ? new Uri($"https://github.com/taskscape/NoteManager/releases/tag/{tag}") : null;
-        Assert.That(updateUri, Is.EqualTo(expectedUri));
+        var expectedRelease = new GitHubRelease(Version.Parse(expectedVersion),
+            new Uri($"https://github.com/taskscape/NoteManager/releases/tag/{tag}"));
+        Assert.That(release, Is.EqualTo(expectedRelease));
+        Assert.That(release!.IsNewerThan(new Version(1, 0, 9, 0)), Is.EqualTo(isNewer));
     }
 
-    [Test]
-    public async Task NoPublishedReleaseReturnsNoUpdate()
+    [TestCase(HttpStatusCode.NotFound, "")]
+    [TestCase(HttpStatusCode.OK, """{"tag_name":"v1.0.10-beta"}""")]
+    [TestCase(HttpStatusCode.OK, "{}")]
+    public async Task NoComparableReleaseReturnsNoReleaseInformation(HttpStatusCode status, string body)
     {
-        using var client = new HttpClient(new LatestReleaseHandler(HttpStatusCode.NotFound, ""));
+        using var client = new HttpClient(new LatestReleaseHandler(status, body));
         var service = new GitHubReleaseService(client);
 
-        var updateUri = await service.GetUpdateUriAsync(new Version(1, 0, 9, 0), CancellationToken.None);
+        var release = await service.GetLatestReleaseAsync(CancellationToken.None);
 
-        Assert.That(updateUri, Is.Null);
+        Assert.That(release, Is.Null);
     }
 
     private sealed class LatestReleaseHandler(HttpStatusCode status, string body) : HttpMessageHandler
