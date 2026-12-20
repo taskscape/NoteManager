@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -795,6 +796,56 @@ public partial class MainWindow : Window
         markdownFont = preferences;
         Resources["MarkdownFontFamily"] = new FontFamily(preferences.FontFamily);
         Resources["MarkdownFontSize"] = (double)preferences.SizeInPoints * (96d / 72d);
+    }
+
+    private void OpenNoteFile_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { CommandParameter: NoteItem note }) return;
+        if (!ViewModel.TrySaveVaultDrafts()) return;
+
+        try
+        {
+            if (!File.Exists(note.SourceFilePath)) throw new FileNotFoundException("The note file no longer exists.");
+            Process.Start(new ProcessStartInfo(note.SourceFilePath) { UseShellExecute = true });
+        }
+        catch (Exception exception)
+        {
+            ViewModel.StatusText = $"Could not open {note.FileName}: {exception.Message}";
+        }
+    }
+
+    private void OpenNotePath_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { CommandParameter: NoteItem note }) return;
+
+        try
+        {
+            var path = note.SourceFilePath;
+            if (!File.Exists(path)) throw new FileNotFoundException("The note file no longer exists.");
+            ProcessStartInfo start;
+            if (OperatingSystem.IsWindows())
+            {
+                start = new ProcessStartInfo("explorer.exe");
+                start.ArgumentList.Add("/select,");
+                start.ArgumentList.Add(path);
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                start = new ProcessStartInfo("open");
+                start.ArgumentList.Add("-R");
+                start.ArgumentList.Add(path);
+            }
+            else
+            {
+                start = new ProcessStartInfo("xdg-open");
+                start.ArgumentList.Add(Path.GetDirectoryName(path)!);
+            }
+            Process.Start(start);
+        }
+        catch (Exception exception)
+        {
+            ViewModel.StatusText = $"Could not open the file location for {note.FileName}: {exception.Message}";
+        }
     }
 
     private async void Delete_OnClick(object? sender, RoutedEventArgs e)

@@ -17,6 +17,19 @@ internal sealed class NoteManagementUiTests : UiTestBase
     private string InvoicePath => Path.Combine(Vault.RootPath, Invoice);
 
     [Test]
+    public void NoteContextMenuOffersFileAndLocationActions()
+    {
+        var app = Launch();
+        var row = app.WaitForNoteItem(OtherInvoice);
+        row.ScrollIntoView();
+        row.RightClick();
+
+        UiWait.Until(() => app.MainWindow.FindFirstDescendant(cf => cf.ByName("Open file in editor")) is not null,
+            "open file context menu item");
+        Assert.That(app.MainWindow.FindFirstDescendant(cf => cf.ByName("Open file path")), Is.Not.Null);
+    }
+
+    [Test]
     public void CtrlNWhileFilteredSavesDraftClearsFiltersAndOpensUniqueNoteForEditing()
     {
         var existing = Path.Combine(Vault.RootPath, "Untitled note.md");

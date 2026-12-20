@@ -291,6 +291,12 @@
                         RowSpacing="3"
                         DragDrop.DragOver="NoteRow_OnDragOver"
                         DragDrop.Drop="NoteRow_OnDrop">
+                    <Grid.ContextMenu>
+                      <ContextMenu>
+                        <MenuItem Header="Open file in editor" CommandParameter="{Binding}" Click="OpenNoteFile_OnClick" />
+                        <MenuItem Header="Open file path" CommandParameter="{Binding}" Click="OpenNotePath_OnClick" />
+                      </ContextMenu>
+                    </Grid.ContextMenu>
                     <TextBlock FontSize="{StaticResource ListTitleFontSize}"
                                FontWeight="SemiBold"
                                Text="{Binding Title}"

@@ -219,6 +219,39 @@ public sealed class EmbeddedMediaReferenceTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LoadFolder_PdfMarkdownNote_FindsPdfAndPreservesExistingMatches(bool explicitEmbed)
+    {
+        var root = Directory.CreateTempSubdirectory("NoteManager.PdfMarkdown").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "note.pdf"), "PDF");
+            File.WriteAllText(Path.Combine(root, "note.pdf.pdf"), "second PDF");
+            File.WriteAllText(Path.Combine(root, "note.pdf.md.pdf"), "third PDF");
+            File.WriteAllText(Path.Combine(root, "note.docx"), "unrelated document");
+            File.WriteAllText(Path.Combine(root, "note.pdf.md"),
+                explicitEmbed ? "![[./note.pdf]]" : "# Extracted text");
+            File.WriteAllText(Path.Combine(root, "ordinary.md"), "# Ordinary note");
+            File.WriteAllText(Path.Combine(root, "ordinary.pdf"), "PDF");
+
+            var notes = MarkdownFolderService.LoadFolder(root).Notes;
+            var companion = notes.Single(note => note.FileName == "note.pdf.md");
+            Assert.Equal(3, companion.EmbeddedMediaReferences.Length);
+            Assert.Equal(1, companion.EmbeddedMediaReferences.Count(reference => reference.FileName == "note.pdf"));
+            Assert.Contains(companion.EmbeddedMediaReferences, reference => reference.FileName == "note.pdf.pdf");
+            Assert.Contains(companion.EmbeddedMediaReferences, reference => reference.FileName == "note.pdf.md.pdf");
+            Assert.All(companion.EmbeddedMediaReferences, reference => Assert.Equal(EmbeddedMediaKind.Pdf, reference.Kind));
+            var ordinary = notes.Single(note => note.FileName == "ordinary.md");
+            Assert.Equal("ordinary.pdf", Assert.Single(ordinary.EmbeddedMediaReferences).FileName);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Ensures a related PDF already authored as an inline embed is rendered
     /// once rather than repeated by automatic sibling discovery.

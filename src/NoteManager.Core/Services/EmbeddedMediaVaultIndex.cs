@@ -149,7 +149,12 @@ public sealed class EmbeddedMediaVaultIndex
             }
 
             var usesMarkdownStem = MatchesSiblingName(path, noteFolder, candidateStem, markdownStem, extension);
-            if (usesMarkdownStem || MatchesSiblingName(path, noteFolder, candidateStem, markdownFileName, extension))
+            var isPdfCompanion = extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                && Path.GetExtension(markdownStem).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                && MatchesSiblingName(path, noteFolder, candidateStem,
+                    Path.GetFileNameWithoutExtension(markdownStem), extension);
+            if (usesMarkdownStem || MatchesSiblingName(path, noteFolder, candidateStem, markdownFileName, extension)
+                || isPdfCompanion)
             {
                 matches.Add((path, extension, usesMarkdownStem));
             }
