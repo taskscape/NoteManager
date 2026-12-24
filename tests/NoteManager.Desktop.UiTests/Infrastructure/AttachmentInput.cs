@@ -56,9 +56,10 @@ internal static class AttachmentInput
                 input.Focus();
                 input.Text = value;
                 UiWait.Until(() => input.Text == value, "picker file name", TimeSpan.FromSeconds(3));
-                // Invoke IDOK in this dialog so submission doesn't depend on keyboard focus.
+                // Windows can expose IDOK as either a button or a split button.
                 UiWait.UntilNotNull(() => picker.FindFirstDescendant(cf => cf.ByAutomationId("1")
-                    .And(cf.ByControlType(ControlType.Button))), "the file picker's Open button").AsButton().Invoke();
+                    .And(cf.ByControlType(ControlType.Button).Or(cf.ByControlType(ControlType.SplitButton)))),
+                    "the file picker's Open button").AsButton().Invoke();
             }
         }
         finally
@@ -70,11 +71,14 @@ internal static class AttachmentInput
         }
     }
 
-    public static void DropFiles(NoteManagerAppSession app, ListBoxItem row, params string[] paths)
+    public static void DropFiles(NoteManagerAppSession app, AutomationElement target, params string[] paths)
     {
         app.MainWindow.Focus();
-        row.ScrollIntoView();
-        var bounds = row.BoundingRectangle;
+        if (target is ListBoxItem row)
+        {
+            row.ScrollIntoView();
+        }
+        var bounds = Rectangle.Intersect(target.BoundingRectangle, app.MainWindow.BoundingRectangle);
         var center = Center(bounds);
 
         // Run the drag source on its own STA so the test thread can perform the mouse gesture.
@@ -109,7 +113,7 @@ internal static class AttachmentInput
                 UiWait.Until(() => started.Task.IsCompleted, "the mouse press on the file source", TimeSpan.FromSeconds(3));
                 Mouse.MoveTo(center);
                 UiWait.Until(() => canCopy.Task.IsCompleted || result.Task.IsCompleted,
-                    "the row to allow a copy", TimeSpan.FromSeconds(5));
+                    "the drop target to allow a copy", TimeSpan.FromSeconds(5));
             }
             finally
             {
@@ -118,7 +122,7 @@ internal static class AttachmentInput
             var effect = result.Task.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
             if (effect != Forms.DragDropEffects.Copy)
             {
-                throw new InvalidOperationException($"The note row did not accept the files ({effect}).");
+                throw new InvalidOperationException($"The drop target did not accept the files ({effect}).");
             }
         }
         finally

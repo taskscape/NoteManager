@@ -202,16 +202,21 @@ for credential setup and Intel Mac builds.
 - Type in **Search notes** (or press `Ctrl+F`) to search note file names, tags, relative paths, and complete Markdown contents using strict or best-match expressions described below.
 - Select a note to display its original Markdown source as plain, selectable text.
 - Edit Markdown directly; dirty notes are saved atomically when selecting another note or view, changing folders, publishing, or closing the application.
-- Use **Import attachments** from the **File** menu or the editor, or drag
-  files onto a note row or into the Markdown editor. NoteManager inserts
-  Obsidian `![[...]]` embeds for PDF, DOC, DOCX, XLS, XLSX, PPT, and PPTX files.
-  A row drop appends to that note, and an editor drop inserts at the caret.
-  Files already in the vault are linked in place. Files from outside the vault
-  are copied to its root and receive `(1)`, `(2)`, and later suffixes when
-  names collide.
-- View Obsidian embeds beneath the note in Markdown order. PDFs and supported
-  images have inline previews, and Word, Excel, and PowerPoint files appear as
-  attachment cards. Images are scaled to fit while preserving their aspect ratio.
+- In **Edit**, place the caret in the note and drop one or more PDF, JPG,
+  JPEG, PNG, GIF, DOC, DOCX, XLS, XLSX, PPT, or PPTX files into the editor.
+  NoteManager copies each file beside the Markdown note, even when the source
+  is already in the vault. If `file.png` exists, the next copy becomes
+  `file 1.png`, then `file 2.png`, and so on. The source stays intact.
+- The editor inserts a block of Obsidian embeds such as `![[./file 1.png]]`
+  at the caret in drop order. It keeps metadata and code blocks intact by
+  placing the block outside them. Dropping onto a note row appends to that note.
+- The **Import attachments** picker in the **File** menu and editor accepts
+  the same formats. It links vault files in place and copies external files
+  to the vault root, using `(1)`, `(2)`, and later suffixes for collisions.
+- Switch to **View** to see previews where the embeds were inserted. PDFs
+  are interactive, images scale to fit, GIFs show a still frame, and Office
+  files show a short text excerpt when available. Choose **Open** on an
+  Office attachment to see its full layout in the associated application.
 - Use the platform PDF viewer for scrolling, zooming, selection, printing, and
   saving, or click **Open PDF** to use the default desktop application. Viewer
   toolbar capabilities vary by operating system; PDF text-search parity is not
@@ -512,11 +517,9 @@ dotnet run --project .\src\NoteManager.Desktop\NoteManager.Desktop.csproj -- `
 
 The pipe listener is disabled unless `--automation-pipe` is explicitly supplied. Both the injected startup path and runtime commands call the same `ChangeFolderAsync` path as the production folder picker.
 
-The FlaUI suite also uses an `import-pdf|<path>` automation command. It is
-available only when the opt-in pipe is enabled, is dispatched on the Avalonia UI
-thread, and calls the same PDF import path as a real drop. This makes collision,
-copy, embed, save, and viewer assertions deterministic without synthetic mouse
-input.
+The opt-in pipe also accepts `import-pdf|<path>` on the Avalonia UI thread.
+This PDF-only command uses the picker's vault linking and copy conventions.
+The FlaUI suite exercises editor and row drops through native file drags.
 
 The current Avalonia UI suite creates its own disposable vaults and runs through
 `tests/Run-UiTests.ps1`; it does not require a repository-level sample vault.
@@ -587,11 +590,13 @@ or semicolons.
 
 ### Attachments and related files
 
-NoteManager displays attachments below the selected note's content. It adds
+In **Edit**, the Markdown source stays editable and all previews appear below
+it. In **View**, paragraphs consisting of supported embeds display previews
+in place. Remaining attachments appear below the note. NoteManager resolves
 files in this order.
 
 1. **Explicit embeds.** Obsidian-style embeds appear in the order they occur in
-   the Markdown. Supported formats are PDF, PNG, JPG, JPEG, BMP, DOC, DOCX, XLS,
+   the Markdown. Supported formats are PDF, PNG, JPG, JPEG, GIF, BMP, DOC, DOCX, XLS,
    XLSX, PPT, and PPTX. For example, `![[Documents/Proposal.docx]]` and
    `![[Slides/Briefing.pptx]]` attach files whose names can differ from the
    note's name.
@@ -622,8 +627,12 @@ files in this order.
 
 If several rules find the same file, it appears once. PDFs have inline
 previews, as do supported images found through an embed or conversion source.
-Other files, including `Report.pdf.md` and images matched by filename alone,
-appear as attachment cards that open in the associated application.
+Word, Excel, and PowerPoint cards show up to six lines of text extracted
+locally with [NewLife.Office](https://github.com/NewLifeX/NewLife.Office).
+Files over 32 MiB, protected documents, and files without readable
+preview text retain the card and **Open** button. Other files, including
+`Report.pdf.md` and images matched by filename alone, appear as attachment
+cards that open in the associated application.
 
 ## Sample documents
 

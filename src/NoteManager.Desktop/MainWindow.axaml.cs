@@ -40,6 +40,9 @@ public partial class MainWindow : Window
         MimeTypes =
         [
             "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/gif",
             "application/msword",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.ms-excel",
@@ -50,6 +53,9 @@ public partial class MainWindow : Window
         AppleUniformTypeIdentifiers =
         [
             "com.adobe.pdf",
+            "public.jpeg",
+            "public.png",
+            "com.compuserve.gif",
             "com.microsoft.word.doc",
             "org.openxmlformats.wordprocessingml.document",
             "com.microsoft.excel.xls",

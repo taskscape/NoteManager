@@ -257,6 +257,23 @@ public sealed class PdfDropImportServiceTests
         Assert.Equal("# Body\n\n![[file.pdf]]\n\n<!-- temporary notes\n", updated);
     }
 
+    [Theory]
+    [InlineData("---\ntitle: sample\n---\n\nBody", "title: sample")]
+    [InlineData("Body\n\ntags:\n  - sample", "tags:\n  - sample")]
+    [InlineData("Body\n\n```\nsample\n```", "```\nsample\n```")]
+    [InlineData("Body\n\n```\nsample", "```\nsample")]
+    [InlineData("Before `sample` after", "`sample`")]
+    [InlineData("Before [sample](https://example.org) after", "[sample](https://example.org)")]
+    [InlineData("Before ![[./sample.png]] after", "![[./sample.png]]")]
+    public void EditorDropPreservesProtectedMarkdown(string markdown, string protectedText)
+    {
+        var caret = markdown.IndexOf("sample", StringComparison.Ordinal) + 2;
+        var updated = AttachmentDropImportService.InsertMarkdownEmbeds(markdown, ["![[./new.GIF]]"], caret, atCaret: true);
+
+        Assert.Contains(protectedText, updated);
+        Assert.Contains("./new.GIF", MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(updated));
+    }
+
     private static string CreateTestRoot()
     {
         var path = Path.Combine(

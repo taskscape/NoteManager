@@ -21,7 +21,7 @@ The suite verifies:
 - recovery of a pending query after a missing or corrupt search index;
 - physical note-title renaming behavior
 - draft recovery, shutdown after a failed save, conflict resolution and safe deletion
-- creating a note under active filters, tag assignment, attachment import and row drops
+- creating a note under active filters, tag assignment, attachment import, and editor and row drops
 - Tools → Plugins discovery and vault-local Git Integration activation
 - PDF import, local Document Conversion and preservation of edited notes during rescans
 - Infostacker publishing, retries, conflict handling and attachment privacy
@@ -54,21 +54,40 @@ temporary vault and check the editor and saved Markdown.
 
 ## Everyday note management
 
-Run scenarios 15–18 from an unlocked Windows desktop with the WebView2
+Run the note management scenarios from an unlocked Windows desktop with the WebView2
 runtime available for PDF previews.
 
 ```powershell
 .\tests\Run-UiTests.ps1 -Configuration Release -Filter "FullyQualifiedName~NoteManagementUiTests"
 ```
 
-The four cases exercise Ctrl+N during a filtered search, the Assign tags
-dialog, a multi-file import at the editor caret and a drop onto an unselected
-note. They check saved Markdown, tag counts and search results, collision-safe
-copies, and the PDF preview and document card after a restart.
+The cases exercise the note context menu, Ctrl+N during a filtered search,
+the Assign tags dialog, the file picker, and drag and drop.
 
-The import uses the native Windows file picker. The drop uses a small
-temporary window labelled **Test files** to drag two documents onto a note
-row. Leave the mouse and keyboard free during these tests.
+### Drag and drop
+
+Run just the four drag-and-drop scenarios with
+
+```powershell
+.\tests\Run-UiTests.ps1 -Filter "Category=AttachmentDrop"
+```
+
+Leave the mouse and keyboard free. The tests drag files from a temporary
+**Test files** window into the running application. They generate image and
+Office samples locally and use the repository's sample PDF. No Office
+installation is required.
+
+- Drop PDF, JPG, JPEG, PNG, GIF, DOC, DOCX, XLS, XLSX, PPT, and PPTX files
+  together into a nested note. Verify the copied bytes, mid-paragraph caret
+  insertion, and inline previews in drop order. Delete the original samples
+  and reopen the app to check the previews again.
+- Drop two files named `file.png`, including one already beside the note,
+  along with an unsupported file. Verify `file 1.png` and `file 2.png`,
+  both originals, and the unsaved draft around the embeds.
+- Drop a vault GIF into a folder with two occupied names. Check that the
+  existing files survive and the next numbered copy renders after restart.
+- Drop onto an unselected note row. Verify that only that note receives
+  the embeds and the current draft is saved.
 
 ## Search recovery and document conversion
 

@@ -1,15 +1,18 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using NoteManager.Desktop.Services;
 
 namespace NoteManager.Desktop.Controls;
 
 /// <summary>
-/// Displays a related document that has no inline renderer and delegates
-/// opening it to the operating system's registered application.
+/// Shows a local Office excerpt when available and keeps the original file openable.
 /// </summary>
 public partial class DocumentAttachmentViewer : UserControl
 {
+    private CancellationTokenSource? _preview;
+
     public static readonly StyledProperty<string?> DocumentPathProperty =
         AvaloniaProperty.Register<DocumentAttachmentViewer, string?>(
             nameof(DocumentPath));
@@ -19,10 +22,6 @@ public partial class DocumentAttachmentViewer : UserControl
         InitializeComponent();
     }
 
-    /// <summary>
-    /// Identifies the automatically discovered sibling document represented by
-    /// this attachment card.
-    /// </summary>
     public string? DocumentPath
     {
         get => GetValue(DocumentPathProperty);
@@ -32,18 +31,29 @@ public partial class DocumentAttachmentViewer : UserControl
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == DocumentPathProperty)
+        if (change.Property == DocumentPathProperty && this.IsAttachedToVisualTree())
         {
-            ShowDocument(change.NewValue as string);
+            ShowDocument(DocumentPath);
         }
     }
 
-    /// <summary>
-    /// Shows enough file metadata to make an otherwise non-previewable
-    /// attachment identifiable before the user opens it externally.
-    /// </summary>
-    private void ShowDocument(string? path)
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        base.OnAttachedToVisualTree(e);
+        ShowDocument(DocumentPath);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _preview?.Cancel();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private async void ShowDocument(string? path)
+    {
+        _preview?.Cancel();
+        PreviewText.IsVisible = false;
+        PreviewText.Text = null;
         FileNameText.Text = Path.GetFileName(path);
         // A control can receive a null path while bindings are changing, so use
         // an empty extension until a concrete related document is assigned.
@@ -51,6 +61,33 @@ public partial class DocumentAttachmentViewer : UserControl
         FileTypeText.Text = extension.Length == 0
             ? "Related document"
             : $"{extension.ToUpperInvariant()} document";
+        if (path is null || !OfficeTextPreview.Supports(path))
+        {
+            return;
+        }
+
+        using var request = new CancellationTokenSource();
+        _preview = request;
+        try
+        {
+            var text = await OfficeTextPreview.ReadAsync(path, request.Token);
+            if (!request.IsCancellationRequested && !string.IsNullOrEmpty(text))
+            {
+                PreviewText.Text = text;
+                PreviewText.IsVisible = true;
+            }
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            // The user selected another note or switched between View and Edit.
+        }
+        finally
+        {
+            if (ReferenceEquals(_preview, request))
+            {
+                _preview = null;
+            }
+        }
     }
 
     /// <summary>

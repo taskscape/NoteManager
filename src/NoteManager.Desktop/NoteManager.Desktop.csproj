@@ -23,6 +23,7 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.1" />
     <PackageReference Include="FluentIcons.Avalonia" Version="2.1.333" />
     <PackageReference Include="Markdig" Version="1.6.0" />
+    <PackageReference Include="NewLife.Office" Version="1.6.2026.1201" />
     <PackageReference Include="AvaloniaUI.DiagnosticsSupport" Version="2.2.3">
       <IncludeAssets Condition="'$(Configuration)' != 'Debug'">None</IncludeAssets>
       <PrivateAssets Condition="'$(Configuration)' != 'Debug'">All</PrivateAssets>

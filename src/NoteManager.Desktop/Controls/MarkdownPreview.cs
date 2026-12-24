@@ -14,6 +14,8 @@ using Markdig.Extensions.TaskLists;
 using Markdig.Extensions.Yaml;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
+using NoteManager.App.Models;
+using NoteManager.App.Services;
 using Inline = Avalonia.Controls.Documents.Inline;
 using MarkdownParser = Markdig.Markdown;
 
@@ -23,6 +25,13 @@ public sealed class MarkdownPreview : Border
 {
     public static readonly StyledProperty<string?> MarkdownProperty =
         AvaloniaProperty.Register<MarkdownPreview, string?>(nameof(Markdown));
+
+    public static readonly StyledProperty<EmbeddedMediaReference[]?> AttachmentsProperty =
+        AvaloniaProperty.Register<MarkdownPreview, EmbeddedMediaReference[]?>(nameof(Attachments));
+
+    public static readonly DirectProperty<MarkdownPreview, EmbeddedMediaReference[]> TrailingAttachmentsProperty =
+        AvaloniaProperty.RegisterDirect<MarkdownPreview, EmbeddedMediaReference[]>(
+            nameof(TrailingAttachments), preview => preview.TrailingAttachments);
 
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UseYamlFrontMatter()
@@ -45,6 +54,8 @@ public sealed class MarkdownPreview : Border
     private const int MaximumTableCells = 512;
 
     private string? _renderedMarkdown;
+    private EmbeddedMediaReference[]? _renderedAttachments;
+    private EmbeddedMediaReference[] _trailingAttachments = [];
     private CancellationTokenSource? _previewCancellation;
 
     public string? Markdown
@@ -53,11 +64,23 @@ public sealed class MarkdownPreview : Border
         set => SetValue(MarkdownProperty, value);
     }
 
+    public EmbeddedMediaReference[]? Attachments
+    {
+        get => GetValue(AttachmentsProperty);
+        set => SetValue(AttachmentsProperty, value);
+    }
+
+    public EmbeddedMediaReference[] TrailingAttachments
+    {
+        get => _trailingAttachments;
+        private set => SetAndRaise(TrailingAttachmentsProperty, ref _trailingAttachments, value);
+    }
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
 
-        if (change.Property == MarkdownProperty || change.Property == IsVisibleProperty)
+        if (change.Property == MarkdownProperty || change.Property == IsVisibleProperty || change.Property == AttachmentsProperty)
         {
             RefreshPreview();
         }
@@ -80,19 +103,23 @@ public sealed class MarkdownPreview : Border
         if (!IsVisible)
         {
             ClearPreview();
+            TrailingAttachments = Attachments ?? [];
             return;
         }
 
         var source = Markdown;
-        if (string.Equals(_renderedMarkdown, source, StringComparison.Ordinal))
+        if (string.Equals(_renderedMarkdown, source, StringComparison.Ordinal)
+            && ReferenceEquals(_renderedAttachments, Attachments))
         {
             return;
         }
 
         ClearPreview();
         _renderedMarkdown = source;
+        _renderedAttachments = Attachments;
         if (string.IsNullOrEmpty(source))
         {
+            TrailingAttachments = Attachments ?? [];
             return;
         }
 
@@ -106,6 +133,7 @@ public sealed class MarkdownPreview : Border
         }
         else
         {
+            TrailingAttachments = [];
             var cancellation = new CancellationTokenSource();
             _previewCancellation = cancellation;
             _ = ParsePreviewAsync(source, cancellation);
@@ -118,6 +146,7 @@ public sealed class MarkdownPreview : Border
         _previewCancellation?.Dispose();
         _previewCancellation = null;
         _renderedMarkdown = null;
+        _renderedAttachments = null;
         Child = null;
     }
 
@@ -143,7 +172,9 @@ public sealed class MarkdownPreview : Border
         }
     }
 
-    private static MarkdownDocument? ParseBounded(string source, CancellationToken cancellationToken)
+    private sealed record ParsedPreview(MarkdownDocument Document, Dictionary<int, string[]> EmbedBlocks);
+
+    private static ParsedPreview? ParseBounded(string source, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var document = MarkdownParser.Parse(source, Pipeline);
@@ -158,13 +189,44 @@ public sealed class MarkdownPreview : Border
             }
         }
 
-        return document;
+        // Only replace paragraphs made entirely of active embeds. The metadata parser
+        // excludes examples inside code and comments, while preserving escaped filenames.
+        var blocks = new Dictionary<int, string[]>();
+        var embeds = MarkdownMetadataParser.ParseActiveEmbeds(source).ToDictionary(embed => embed.Start);
+        foreach (var paragraph in document.OfType<ParagraphBlock>())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var position = paragraph.Span.Start;
+            if (!embeds.ContainsKey(position))
+            {
+                continue;
+            }
+
+            var targets = new List<string>();
+            while (position <= paragraph.Span.End && embeds.TryGetValue(position, out var embed))
+            {
+                targets.Add(ObsidianEmbedTarget.GetRawPath(embed.ResolutionTarget));
+                position += embed.Length;
+                while (position <= paragraph.Span.End && char.IsWhiteSpace(source[position]))
+                {
+                    position++;
+                }
+            }
+
+            if (position > paragraph.Span.End)
+            {
+                blocks.Add(paragraph.Span.Start, targets.ToArray());
+            }
+        }
+
+        return new ParsedPreview(document, blocks);
     }
 
-    private void ShowDocument(MarkdownDocument? document)
+    private void ShowDocument(ParsedPreview? document)
     {
         if (document is null)
         {
+            TrailingAttachments = Attachments ?? [];
             Child = new TextBlock
             {
                 Text = "This note is too large or complex to preview. Select Edit to read the Markdown source.",
@@ -173,13 +235,28 @@ public sealed class MarkdownPreview : Border
             return;
         }
 
-        var preview = RenderBlocks(document);
+        // Use the vault's resolved references only. Never open a path taken directly from Markdown.
+        var attachments = Attachments ?? [];
+        var byTarget = attachments.ToLookup(media => media.Target, StringComparer.Ordinal);
+        var shown = new HashSet<EmbeddedMediaReference>();
+        var inline = new Dictionary<int, EmbeddedMediaReference[]>();
+        foreach (var (position, targets) in document.EmbedBlocks)
+        {
+            if (targets.All(byTarget.Contains))
+            {
+                inline[position] = targets.Select(target => byTarget[target].First()).Where(shown.Add).ToArray();
+            }
+        }
+
+        TrailingAttachments = attachments.Where(media => !shown.Contains(media)).ToArray();
+        var preview = RenderBlocks(document.Document, inline: inline);
         preview.MaxWidth = ReadableWidth;
-        preview.HorizontalAlignment = HorizontalAlignment.Left;
+        preview.HorizontalAlignment = inline.Count == 0 ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
         Child = preview;
     }
 
-    private static StackPanel RenderBlocks(ContainerBlock blocks, double spacing = 10)
+    private static StackPanel RenderBlocks(ContainerBlock blocks, double spacing = 10,
+        Dictionary<int, EmbeddedMediaReference[]>? inline = null)
     {
         var panel = new StackPanel { Spacing = spacing };
         foreach (var block in blocks)
@@ -201,6 +278,12 @@ public sealed class MarkdownPreview : Border
                     headingText.Margin = new Thickness(0, panel.Children.Count == 0 ? 0 : heading.Level <= 2 ? 10 : 4, 0, 0);
                     AutomationProperties.SetHeadingLevel(headingText, heading.Level);
                     panel.Children.Add(headingText);
+                    break;
+                case ParagraphBlock paragraph when inline?.TryGetValue(paragraph.Span.Start, out var media) == true:
+                    foreach (var attachment in media)
+                    {
+                        panel.Children.Add(new EmbeddedMediaViewer { Media = attachment });
+                    }
                     break;
                 case ParagraphBlock paragraph:
                     panel.Children.Add(RenderText(paragraph.Inline));

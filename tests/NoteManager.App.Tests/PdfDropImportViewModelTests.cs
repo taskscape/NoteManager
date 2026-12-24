@@ -757,7 +757,7 @@ public sealed class PdfDropImportViewModelTests
     }
 
     [Fact]
-    public async Task ImportDroppedAttachmentsAsync_MixedFiles_CopiesAndReusesFilesInDropOrder()
+    public async Task ImportDroppedAttachmentsAsync_MixedFiles_CopiesBesideNestedNoteInDropOrder()
     {
         var root = CreateTestRoot();
         var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
@@ -767,12 +767,14 @@ public sealed class PdfDropImportViewModelTests
         var wordSource = Path.Combine(root, "Brief.docx");
         var pdfSource = Path.Combine(root, "Report.pdf");
         var spreadsheetPath = Path.Combine(data, "Budget.xlsx");
-        var existingWordPath = Path.Combine(vault, "Brief.docx");
-        var copiedWordPath = Path.Combine(vault, "Brief (1).docx");
-        var copiedPdfPath = Path.Combine(vault, "Report.pdf");
-        string[] additionalFileNames = ["Legacy.doc", "Finance.xls", "Pitch.ppt", "Slides.pptx"];
+        var existingWordPath = Path.Combine(projects, "Brief.docx");
+        var copiedWordPath = Path.Combine(projects, "Brief 1.docx");
+        var copiedPdfPath = Path.Combine(projects, "Report.pdf");
+        var copiedSpreadsheetPath = Path.Combine(projects, "Budget.xlsx");
+        string[] additionalFileNames = ["Legacy.DOC", "Finance.xls", "Pitch.ppt", "Slides.PPTX",
+            "Sun.JPG", "Sea.jPeG", "Diagram.PNG", "Animation.GIF"];
         var additionalPaths = additionalFileNames.Select(fileName => Path.Combine(data, fileName)).ToArray();
-        File.WriteAllText(notePath, "# Plan");
+        File.WriteAllText(notePath, "BeforeAfter");
         File.WriteAllText(wordSource, "dropped Word document");
         File.WriteAllText(pdfSource, "dropped PDF");
         File.WriteAllText(spreadsheetPath, "vault spreadsheet");
@@ -791,19 +793,23 @@ public sealed class PdfDropImportViewModelTests
             await viewModel.ImportDroppedAttachmentsAsync(
                 viewModel.SelectedNote!,
                 [wordSource, pdfSource, spreadsheetPath, .. additionalPaths],
-                insertionIndex: null);
+                insertionIndex: "Before".Length);
             await WaitForIndexAsync(viewModel);
 
             Assert.Equal("existing Word document", File.ReadAllText(existingWordPath));
             Assert.Equal("dropped Word document", File.ReadAllText(copiedWordPath));
             Assert.Equal("dropped PDF", File.ReadAllText(copiedPdfPath));
             Assert.Equal("vault spreadsheet", File.ReadAllText(spreadsheetPath));
-            Assert.Equal([spreadsheetPath], Directory.GetFiles(vault, "Budget.xlsx", SearchOption.AllDirectories));
+            Assert.Equal("vault spreadsheet", File.ReadAllText(copiedSpreadsheetPath));
+            Assert.Empty(Directory.GetFiles(vault));
+            Assert.All(additionalPaths, path => Assert.Equal("vault document", File.ReadAllText(path)));
+            var additionalCopies = additionalFileNames.Select(name => Path.Combine(projects, name)).ToArray();
+            Assert.All(additionalCopies, path => Assert.Equal("vault document", File.ReadAllText(path)));
 
             string[] expectedLines =
             [
-                "# Plan", "", "![[../Brief (1).docx]]", "![[../Report.pdf]]", "![[./data/Budget.xlsx]]",
-                .. additionalFileNames.Select(fileName => $"![[./data/{fileName}]]")
+                "Before", "", "![[./Brief 1.docx]]", "![[./Report.pdf]]", "![[./Budget.xlsx]]",
+                .. additionalFileNames.Select(fileName => $"![[./{fileName}]]"), "", "After"
             ];
             var expectedMarkdown = string.Join(Environment.NewLine, expectedLines);
             Assert.Equal(expectedMarkdown, File.ReadAllText(notePath));
@@ -812,11 +818,50 @@ public sealed class PdfDropImportViewModelTests
             Assert.Equal(expectedMarkdown, note.PlainTextContent);
             Assert.False(note.IsDirty);
             Assert.Equal(
-                [copiedWordPath, copiedPdfPath, spreadsheetPath, .. additionalPaths],
+                [copiedWordPath, copiedPdfPath, copiedSpreadsheetPath, .. additionalCopies],
                 note.EmbeddedMediaReferences.Select(reference => reference.ResolvedPath));
             Assert.Equal(
-                [EmbeddedMediaKind.Document, EmbeddedMediaKind.Pdf, .. Enumerable.Repeat(EmbeddedMediaKind.Document, 5)],
+                [EmbeddedMediaKind.Document, EmbeddedMediaKind.Pdf, .. Enumerable.Repeat(EmbeddedMediaKind.Document, 5),
+                    .. Enumerable.Repeat(EmbeddedMediaKind.Image, 4)],
                 note.EmbeddedMediaReferences.Select(reference => reference.Kind));
+        }
+        finally
+        {
+            viewModel.Dispose();
+            SqliteConnection.ClearAllPools();
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task DroppingSameFolderFileAndNamesakesClaimsSuccessiveFreeNamesWithoutReplacingSources()
+    {
+        var root = CreateTestRoot();
+        var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+        var notePath = Path.Combine(vault, "plan.md");
+        var local = Path.Combine(vault, "map #1.png");
+        var external = Path.Combine(root, "map #1.png");
+        var other = Path.Combine(vault, "map #1 1.png");
+        Directory.CreateDirectory(Path.Combine(vault, "map #1 2.png"));
+        File.WriteAllText(notePath, "One\nTwo");
+        File.WriteAllText(local, "local");
+        File.WriteAllText(external, "external");
+        File.WriteAllText(other, "keep");
+        using var viewModel = new MainViewModel();
+        try
+        {
+            await viewModel.LoadMarkdownFolderAsync(vault, notePath);
+            await WaitForIndexAsync(viewModel);
+            await viewModel.ImportDroppedAttachmentsAsync(viewModel.SelectedNote!, [local, external, notePath], 4);
+            await WaitForIndexAsync(viewModel);
+
+            Assert.Equal("One\n\n![[./map %231 3.png]]\n![[./map %231 4.png]]\n\nTwo", File.ReadAllText(notePath));
+            Assert.Equal("keep", File.ReadAllText(other));
+            Assert.Equal("local", File.ReadAllText(local));
+            Assert.Equal("external", File.ReadAllText(external));
+            var copies = viewModel.SelectedNote!.EmbeddedMediaReferences.Select(media => media.ResolvedPath!).ToArray();
+            Assert.Equal([Path.Combine(vault, "map #1 3.png"), Path.Combine(vault, "map #1 4.png")], copies);
+            Assert.Equal(["local", "external"], copies.Select(File.ReadAllText));
         }
         finally
         {
@@ -890,11 +935,12 @@ public sealed class PdfDropImportViewModelTests
     {
         var root = CreateTestRoot();
         var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
-        var notePath = Path.Combine(vault, "plan.md");
+        var folder = Directory.CreateDirectory(Path.Combine(vault, "projects")).FullName;
+        var notePath = Path.Combine(folder, "plan.md");
         var wordSource = Path.Combine(root, "Brief.docx");
         var spreadsheetSource = Path.Combine(root, "Budget.xlsx");
-        var copiedWordPath = Path.Combine(vault, "Brief.docx");
-        var copiedSpreadsheetPath = Path.Combine(vault, "Budget.xlsx");
+        var copiedWordPath = Path.Combine(folder, "Brief.docx");
+        var copiedSpreadsheetPath = Path.Combine(folder, "Budget.xlsx");
         File.WriteAllText(notePath, "# Plan");
         File.WriteAllText(wordSource, "Word document");
         File.WriteAllText(spreadsheetSource, "spreadsheet");

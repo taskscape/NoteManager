@@ -2,14 +2,13 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:icons="using:FluentIcons.Avalonia"
              x:Class="NoteManager.Desktop.Controls.DocumentAttachmentViewer">
-  <!-- Related files without an inline renderer remain visible and can be
-       opened with the operating system's associated application. -->
   <Border Padding="8,6"
           Background="{DynamicResource PanelBackgroundBrush}"
           BorderBrush="{DynamicResource BorderBrush}"
           BorderThickness="1"
           CornerRadius="8">
-    <Grid ColumnDefinitions="Auto,*,Auto"
+    <Grid RowDefinitions="Auto,Auto"
+          ColumnDefinitions="Auto,*,Auto"
           ColumnSpacing="7">
       <Border Width="28"
               Height="28"
@@ -39,6 +38,14 @@
           <TextBlock VerticalAlignment="Center" Text="Open" />
         </StackPanel>
       </Button>
+      <TextBlock x:Name="PreviewText"
+                 Grid.Row="1"
+                 Grid.ColumnSpan="3"
+                 Margin="0,8,0,2"
+                 IsVisible="False"
+                 TextWrapping="Wrap"
+                 MaxLines="6"
+                 TextTrimming="CharacterEllipsis" />
     </Grid>
   </Border>
 </UserControl>

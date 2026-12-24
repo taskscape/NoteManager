@@ -8,13 +8,14 @@ internal static class NumberedFileName
 
     // The operation must exclusively claim the name. An existence check alone cannot
     // reserve it or distinguish a racing file from a racing directory.
-    public static string Claim(string folder, string fileName, Action<string> claim)
+    public static string Claim(string folder, string fileName, Action<string> claim, bool useParentheses = true)
     {
         var stem = Path.GetFileNameWithoutExtension(fileName);
         var extension = Path.GetExtension(fileName);
         for (var suffix = 0; suffix <= MaximumSuffix; suffix++)
         {
-            var name = suffix == 0 ? fileName : $"{stem} ({suffix}){extension}";
+            var name = suffix == 0 ? fileName
+                : useParentheses ? $"{stem} ({suffix}){extension}" : $"{stem} {suffix}{extension}";
             var candidate = Path.Combine(folder, name);
             if (GetEntryAttributes(candidate) is not null)
             {

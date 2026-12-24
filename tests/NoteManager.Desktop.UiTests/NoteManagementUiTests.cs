@@ -1,4 +1,6 @@
+using System.Drawing.Imaging;
 using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
 using FlaUI.Core.Input;
 using FlaUI.Core.WindowsAPI;
 using NoteManager.Desktop.UiTests.Infrastructure;
@@ -143,7 +145,7 @@ internal sealed class NoteManagementUiTests : UiTestBase
         AttachmentInput.ChooseFiles(app, brief, guide);
         WaitForSavedEmbeds(app, InvoicePath, expected);
         Assert.That(editor.Text, Is.EqualTo(expected));
-        CheckPreviews(app);
+        CheckPreviews(app, "NoteAttachments");
         foreach (var name in occupied)
         {
             Assert.That(File.ReadAllText(Path.Combine(Vault.RootPath, name)), Is.EqualTo("Keep " + name));
@@ -157,13 +159,132 @@ internal sealed class NoteManagementUiTests : UiTestBase
         File.Delete(guide);
         app = Launch();
         app.SelectNote(Invoice);
-        CheckPreviews(app);
+        CheckPreviews(app, "NoteMarkdownPreview");
         Assert.That(OpenEditor(app).Text, Is.EqualTo(expected));
         Assert.That(File.ReadAllBytes(Path.Combine(Vault.RootPath, "Brief (1).doc")), Is.EqualTo(document));
         Assert.That(File.ReadAllBytes(Path.Combine(Vault.RootPath, "Guide (2).pdf")), Is.EqualTo(pdf));
     }
 
     [Test]
+    [Category("AttachmentDrop")]
+    public void DropAllSupportedFormatsIntoEditorPreservesOrderAndInlinePreviewsAfterRestart()
+    {
+        const string note = "05 Archived roadmap.md";
+        var folder = Path.Combine(Vault.RootPath, "Archive");
+        var path = Path.Combine(folder, note);
+        File.WriteAllText(path, "BeforeAfter");
+        var incoming = Directory.CreateDirectory(Path.Combine(Vault.WorkspacePath, "incoming files"));
+        var samples = AttachmentSamples.CreateBatch(incoming.FullName);
+        var sources = samples.Select(sample => sample.Path).ToArray();
+        string[] formats = [".pdf", ".jpg", ".jpeg", ".png", ".gif", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"];
+        Assert.That(sources.Select(Path.GetExtension), Is.EquivalentTo(formats).IgnoreCase);
+        var originals = sources.ToDictionary(source => source, File.ReadAllBytes);
+        var embeds = string.Join("\r\n", sources.Select(source => $"![[./{Path.GetFileName(source)}]]"));
+        var expected = $"Before\r\n\r\n{embeds}\r\n\r\nAfter";
+        string[] preview =
+        [
+            "Before",
+            .. samples.SelectMany(sample => new[] { Path.GetFileName(sample.Path), sample.Preview }),
+            "After"
+        ];
+
+        var app = Launch();
+        app.SelectNote(note);
+        var editor = OpenEditor(app);
+        DropAtCaret(app, editor, "Before".Length, sources);
+        WaitForSavedEmbeds(app, path, expected);
+        Assert.That(editor.Text, Is.EqualTo(expected));
+        foreach (var (source, bytes) in originals)
+        {
+            var name = Path.GetFileName(source);
+            Assert.That(File.ReadAllBytes(source), Is.EqualTo(bytes), $"Original {name}");
+            Assert.That(File.ReadAllBytes(Path.Combine(folder, name)), Is.EqualTo(bytes), $"Copy of {name}");
+            Assert.That(File.Exists(Path.Combine(Vault.RootPath, name)), Is.False, $"Unexpected root copy of {name}");
+        }
+
+        app.WaitForByAutomationId("NoteViewButton").AsButton().Invoke();
+        CheckInlinePreviews(app, preview);
+        app.Dispose();
+
+        // The reopened note must render each attachment from its saved sibling copy.
+        foreach (var source in sources)
+        {
+            File.Delete(source);
+        }
+        app = Launch();
+        app.SelectNote(note);
+        CheckInlinePreviews(app, preview);
+        Assert.That(OpenEditor(app).Text, Is.EqualTo(expected));
+    }
+
+    [Test]
+    [Category("AttachmentDrop")]
+    public void DropTwoFilesWithTheSameNameNumbersBothCopiesAndKeepsTheDraft()
+    {
+        const string expected = "Draft\r\n\r\n![[./file 1.png]]\r\n![[./file 2.png]]\r\n\r\nEnd";
+        var local = AttachmentSamples.WriteImage(Path.Combine(Vault.RootPath, "file.png"), ImageFormat.Png, 2);
+        var external = AttachmentSamples.WriteImage(Path.Combine(Vault.WorkspacePath, "file.png"), ImageFormat.Png, 7);
+        var ignored = Path.Combine(Vault.WorkspacePath, "ignore.txt");
+        File.WriteAllText(ignored, "Unsupported file");
+        var first = File.ReadAllBytes(local);
+        var second = File.ReadAllBytes(external);
+
+        var app = Launch();
+        app.SelectNote(Invoice);
+        var editor = OpenEditor(app);
+        var saved = File.ReadAllText(InvoicePath);
+        editor.Text = "DraftEnd";
+        Assert.That(File.ReadAllText(InvoicePath), Is.EqualTo(saved));
+        DropAtCaret(app, editor, "Draft".Length, local, ignored, external);
+        WaitForSavedEmbeds(app, InvoicePath, expected);
+        Assert.That(editor.Text, Is.EqualTo(expected));
+        Assert.That(File.ReadAllBytes(local), Is.EqualTo(first));
+        Assert.That(File.ReadAllBytes(external), Is.EqualTo(second));
+        Assert.That(File.ReadAllBytes(Path.Combine(Vault.RootPath, "file 1.png")), Is.EqualTo(first));
+        Assert.That(File.ReadAllBytes(Path.Combine(Vault.RootPath, "file 2.png")), Is.EqualTo(second));
+        Assert.That(File.Exists(Path.Combine(Vault.RootPath, "ignore.txt")), Is.False);
+        app.WaitForByAutomationId("NoteViewButton").AsButton().Invoke();
+        CheckInlinePreviews(app, ["Draft", "file 1.png", "Image ready · 2 × 3", "file 2.png", "Image ready · 7 × 8", "End"]);
+    }
+
+    [Test]
+    [Category("AttachmentDrop")]
+    public void DropIntoEditorCopiesBesideNoteAndRendersAtTheCaretAfterRestart()
+    {
+        const string note = "05 Archived roadmap.md";
+        const string expected = "Before\r\n\r\n![[./Photo 2.GIF]]\r\n\r\nAfter";
+        var folder = Path.Combine(Vault.RootPath, "Archive");
+        var path = Path.Combine(folder, note);
+        File.WriteAllText(path, "BeforeAfter");
+        var source = Path.Combine(Vault.RootPath, "Photo.GIF");
+        var image = Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+        File.WriteAllBytes(source, image);
+        File.WriteAllText(Path.Combine(folder, "Photo.GIF"), "keep original");
+        File.WriteAllText(Path.Combine(folder, "Photo 1.GIF"), "keep first copy");
+
+        var app = Launch();
+        app.SelectNote(note);
+        var editor = OpenEditor(app);
+        DropAtCaret(app, editor, "Before".Length, source);
+        WaitForSavedEmbeds(app, path, expected);
+        Assert.That(editor.Text, Is.EqualTo(expected));
+        Assert.That(File.ReadAllBytes(source), Is.EqualTo(image));
+        Assert.That(File.ReadAllBytes(Path.Combine(folder, "Photo 2.GIF")), Is.EqualTo(image));
+        Assert.That(File.ReadAllText(Path.Combine(folder, "Photo.GIF")), Is.EqualTo("keep original"));
+        Assert.That(File.ReadAllText(Path.Combine(folder, "Photo 1.GIF")), Is.EqualTo("keep first copy"));
+        app.WaitForByAutomationId("NoteViewButton").AsButton().Invoke();
+        string[] preview = ["Before", "Photo 2.GIF", "Image ready · 1 × 1", "After"];
+        CheckInlinePreviews(app, preview);
+        app.Dispose();
+
+        File.Delete(source);
+        app = Launch();
+        app.SelectNote(note);
+        CheckInlinePreviews(app, preview);
+    }
+
+    [Test]
+    [Category("AttachmentDrop")]
     public void DropOnUnselectedRowAppendsOnlyToThatNoteAndPreservesTheDraft()
     {
         const string draft = "Do not attach here\r\n\r\nKeep this unsaved edit";
@@ -204,6 +325,38 @@ internal sealed class NoteManagementUiTests : UiTestBase
         Assert.That(File.ReadAllText(targetPath), Is.EqualTo(appended));
     }
 
+    private static void DropAtCaret(NoteManagerAppSession app, TextBox editor, int offset, params string[] paths)
+    {
+        app.MainWindow.Focus();
+        editor.Focus();
+        Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.HOME);
+        for (var index = 0; index < offset; index++)
+        {
+            Keyboard.Type(VirtualKeyShort.RIGHT);
+        }
+        Wait.UntilInputIsProcessed();
+        AttachmentInput.DropFiles(app, editor, paths);
+    }
+
+    private static void CheckInlinePreviews(NoteManagerAppSession app, string[] expected)
+    {
+        var preview = app.WaitForByAutomationId("NoteMarkdownPreview");
+        // The native PDF web view can lead recursive UI Automation searches back to the
+        // main window. Read only the Markdown blocks and each viewer's own text fields.
+        string[] ReadBlocks() => preview.FindAllChildren()
+            .SelectMany(block => block.ControlType == ControlType.Text
+                ? new[] { block.Name }
+                : block.FindAllChildren()
+                    .SelectMany(viewer => viewer.FindAllChildren(cf => cf.ByControlType(ControlType.Text)))
+                    .Where(field => field.AutomationId is "FileNameText" or "PreviewText" or "StatusText")
+                    .Select(field => field.Name))
+            .ToArray();
+
+        Assert.That(ReadBlocks, Is.EqualTo(expected).After(15000, 200), "Inline filenames and decoded previews in note order");
+        Assert.That(app.WaitForByAutomationId("NoteAttachments").FindAllChildren(), Is.Empty,
+            "Inline previews must not appear a second time below the note");
+    }
+
     private static void WaitForSavedEmbeds(NoteManagerAppSession app, string path, string expected)
     {
         UiWait.Until(() => File.ReadAllText(path).Contains("![[", StringComparison.Ordinal),
@@ -212,9 +365,9 @@ internal sealed class NoteManagementUiTests : UiTestBase
         app.WaitForIndexReady();
     }
 
-    private static void CheckPreviews(NoteManagerAppSession app)
+    private static void CheckPreviews(NoteManagerAppSession app, string container)
     {
-        var attachments = app.WaitForByAutomationId("NoteAttachments");
+        var attachments = app.WaitForByAutomationId(container);
         foreach (var text in new[] { "Brief (1).doc", "DOC document", "Guide (2).pdf", "Interactive PDF ready" })
         {
             UiWait.UntilNotNull(() => attachments.FindFirstDescendant(cf => cf.ByName(text)),

@@ -1,8 +1,11 @@
 using System.Security.Cryptography;
 using Markdig.Extensions.Yaml;
 using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
 
 namespace NoteManager.App.Services;
+
+internal enum AttachmentImportMode { PdfOnly, Picker, Drop }
 
 internal sealed record AttachmentCopyRevision(long Length, DateTime LastWriteUtc, string Sha256);
 
@@ -35,7 +38,7 @@ internal sealed record ImportedAttachment(
 public static class AttachmentDropImportService
 {
     public static IReadOnlyList<string> SupportedExtensions { get; } =
-        Array.AsReadOnly<string>([".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"]);
+        Array.AsReadOnly<string>([".pdf", ".jpg", ".jpeg", ".png", ".gif", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"]);
 
     public static bool IsSupportedPath(string? path)
         => IsSupportedExtension(Path.GetExtension(path), pdfOnly: false);
@@ -76,14 +79,15 @@ public static class AttachmentDropImportService
         string vaultRoot,
         string? markdownFilePath,
         bool pdfOnly)
-        => ImportAsync(sourcePath, vaultRoot, markdownFilePath, pdfOnly, CancellationToken.None)
+        => ImportAsync(sourcePath, vaultRoot, markdownFilePath,
+                pdfOnly ? AttachmentImportMode.PdfOnly : AttachmentImportMode.Drop, CancellationToken.None)
             .GetAwaiter().GetResult();
 
     internal static async Task<ImportedAttachment> ImportAsync(
         string sourcePath,
         string vaultRoot,
         string? markdownFilePath,
-        bool pdfOnly,
+        AttachmentImportMode mode,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -92,6 +96,7 @@ public static class AttachmentDropImportService
 
         var fullSourcePath = Path.GetFullPath(sourcePath);
         var fullVaultRoot = Path.GetFullPath(vaultRoot);
+        var pdfOnly = mode == AttachmentImportMode.PdfOnly;
 
         if (!Directory.Exists(fullVaultRoot))
         {
@@ -116,16 +121,18 @@ public static class AttachmentDropImportService
 
         var embedBaseFolder = ResolveEmbedBaseFolder(markdownFilePath, fullVaultRoot);
         var canonicalSourcePath = Path.GetFullPath(Path.GetRelativePath(fullVaultRoot, fullSourcePath), fullVaultRoot);
-        var isInsideVault = VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, canonicalSourcePath)
-                            && FileSystemPathIdentity.AreSameFilePath(fullSourcePath, canonicalSourcePath);
-        if (isInsideVault)
+        // A drop always owns a new sibling, even if its source is already beside the note.
+        var isDrop = mode == AttachmentImportMode.Drop;
+        var linkInPlace = !isDrop && VaultFilePath.IsUnlinkedDescendant(fullVaultRoot, canonicalSourcePath)
+                                 && FileSystemPathIdentity.AreSameFilePath(fullSourcePath, canonicalSourcePath);
+        if (linkInPlace)
         {
             using var source = VaultRegularFile.OpenRead(canonicalSourcePath);
         }
 
-        var (destinationPath, revision) = isInsideVault
+        var (destinationPath, revision) = linkInPlace
             ? (canonicalSourcePath, null)
-            : await CopyToVaultRootWithUniqueNameAsync(fullSourcePath, fullVaultRoot, cancellationToken)
+            : await CopyWithUniqueNameAsync(fullSourcePath, isDrop ? embedBaseFolder : fullVaultRoot, isDrop, cancellationToken)
                 .ConfigureAwait(false);
         var relativePath = Path.GetRelativePath(embedBaseFolder, destinationPath);
         var isNoteRelative = !string.IsNullOrWhiteSpace(markdownFilePath);
@@ -148,7 +155,7 @@ public static class AttachmentDropImportService
             fullSourcePath,
             destinationPath,
             ObsidianEmbedTarget.EscapeLiteralPath(relativePath),
-            WasCopied: !isInsideVault)
+            WasCopied: !linkInPlace)
         {
             CopyRevision = revision
         };
@@ -157,7 +164,8 @@ public static class AttachmentDropImportService
     internal static string InsertMarkdownEmbeds(
         string markdown,
         IEnumerable<string> embeds,
-        int? insertionIndex = null)
+        int? insertionIndex = null,
+        bool atCaret = false)
     {
         ArgumentNullException.ThrowIfNull(markdown);
         ArgumentNullException.ThrowIfNull(embeds);
@@ -171,7 +179,8 @@ public static class AttachmentDropImportService
             return markdown;
         }
 
-        var index = FindEmbedBoundary(markdown, Math.Clamp(insertionIndex ?? markdown.Length, 0, markdown.Length));
+        var caret = Math.Clamp(insertionIndex ?? markdown.Length, 0, markdown.Length);
+        var index = FindEmbedBoundary(markdown, caret, atCaret && insertionIndex.HasValue);
         var prefix = markdown[..index];
         var suffix = markdown[index..];
 
@@ -192,8 +201,15 @@ public static class AttachmentDropImportService
         return string.Concat(prefix, embedBlock, suffix);
     }
 
-    private static int FindEmbedBoundary(string markdown, int caret)
+    private static int FindEmbedBoundary(string markdown, int caret, bool atCaret)
     {
+        if (caret > 0 && caret < markdown.Length
+            && (markdown[caret - 1] == '\r' && markdown[caret] == '\n'
+                || char.IsSurrogatePair(markdown, caret - 1)))
+        {
+            caret++;
+        }
+
         var tagBlocks = MarkdownTagBlocks.Find(markdown);
         foreach (var tagBlock in tagBlocks)
         {
@@ -227,11 +243,29 @@ public static class AttachmentDropImportService
 
             if (caret > start && caret <= end)
             {
-                return EndOfLine(markdown, end);
+                return atCaret && block is ParagraphBlock or HeadingBlock or ListBlock or QuoteBlock
+                    && CanSplitAtCaret(markdown, document, caret)
+                    ? caret
+                    : EndOfLine(markdown, end);
             }
         }
 
         return caret == markdown.Length ? caret : StartOfLine(markdown, caret);
+    }
+
+    private static bool CanSplitAtCaret(string markdown, MarkdownDocument document, int caret)
+    {
+        // A drop can split prose, but must not turn a code sample, link or existing
+        // embed into two fragments when the updated Markdown is saved.
+        if (document.Descendants().Any(node =>
+                node is CodeBlock or CodeInline or HtmlBlock or HtmlInline or LinkInline or AutolinkInline
+                && node.Span.Start < caret && caret <= node.Span.End))
+        {
+            return false;
+        }
+
+        return !MarkdownMetadataParser.ParseActiveEmbeds(markdown)
+            .Any(embed => embed.Start < caret && caret < embed.Start + embed.Length);
     }
 
     private static int StartOfLine(string markdown, int offset)
@@ -256,12 +290,13 @@ public static class AttachmentDropImportService
         return offset;
     }
 
-    private static async Task<(string Path, AttachmentCopyRevision Revision)> CopyToVaultRootWithUniqueNameAsync(
+    private static async Task<(string Path, AttachmentCopyRevision Revision)> CopyWithUniqueNameAsync(
         string sourcePath,
-        string vaultRoot,
+        string destinationFolder,
+        bool isDrop,
         CancellationToken cancellationToken)
     {
-        var stagedPath = Path.Combine(vaultRoot, $".notemanager-pdf-{Guid.NewGuid():N}.tmp");
+        var stagedPath = Path.Combine(destinationFolder, $".notemanager-pdf-{Guid.NewGuid():N}.tmp");
         try
         {
             var regularSourcePath = File.ResolveLinkTarget(sourcePath, returnFinalTarget: true)?.FullName ?? sourcePath;
@@ -284,12 +319,12 @@ public static class AttachmentDropImportService
                     Convert.ToHexString(await SHA256.HashDataAsync(copied, cancellationToken).ConfigureAwait(false)));
             }
 
-            var path = NumberedFileName.Claim(vaultRoot, Path.GetFileName(sourcePath), candidate =>
+            var path = NumberedFileName.Claim(destinationFolder, Path.GetFileName(sourcePath), candidate =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 // The vault sees a complete file, with ownership tied to the staged revision.
                 AtomicNoteFile.MoveWithoutReplacement(stagedPath, candidate);
-            });
+            }, useParentheses: !isDrop);
             return (path, revision);
         }
         finally

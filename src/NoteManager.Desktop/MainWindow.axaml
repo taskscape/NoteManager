@@ -557,7 +557,8 @@
                         </StackPanel>
                       </Button>
                     </Grid>
-                    <controls:MarkdownPreview Grid.Row="1"
+                    <controls:MarkdownPreview x:Name="NotePreview"
+                                              Grid.Row="1"
                                               MinHeight="430"
                                               Padding="20,14"
                                               Background="{DynamicResource PanelBackgroundBrush}"
@@ -569,6 +570,7 @@
                                               AutomationProperties.ControlTypeOverride="Group"
                                               AutomationProperties.Name="Markdown preview"
                                               IsVisible="{Binding !IsEditingMarkdown}"
+                                              Attachments="{Binding SelectedNote.EmbeddedMediaReferences}"
                                               Markdown="{Binding SelectedNote.PlainTextContent}" />
                     <TextBox x:Name="MarkdownEditor"
                              Grid.Row="1"
@@ -625,10 +627,10 @@
                 </ItemsControl>
               </StackPanel>
 
-              <!-- The shared attachment stream preserves explicit media order,
-                   then appends inferred sibling PDFs and document cards. -->
+              <!-- Edit shows every attachment below the source. View keeps only
+                   attachments without a rendered block here. -->
               <ItemsControl AutomationProperties.AutomationId="NoteAttachments"
-                            ItemsSource="{Binding SelectedNote.EmbeddedMediaReferences}">
+                            ItemsSource="{Binding #NotePreview.TrailingAttachments}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <controls:EmbeddedMediaViewer Margin="0,0,0,6"

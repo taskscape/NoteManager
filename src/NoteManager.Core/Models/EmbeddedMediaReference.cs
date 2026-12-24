@@ -39,6 +39,7 @@ public sealed record EmbeddedMediaReference(
                 StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".gif", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".bmp", StringComparison.OrdinalIgnoreCase):
                 kind = EmbeddedMediaKind.Image;
                 return true;
