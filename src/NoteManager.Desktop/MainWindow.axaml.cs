@@ -808,6 +808,39 @@ public partial class MainWindow : Window
         MarkdownEditor.Focus();
     }
 
+    private void BoldSelection_OnClick(object? sender, RoutedEventArgs e)
+        => EmphasizeSelection("**");
+
+    private void ItalicSelection_OnClick(object? sender, RoutedEventArgs e)
+        => EmphasizeSelection("*");
+
+    private void EmphasizeSelection(string marker)
+    {
+        if (MarkdownEditor.IsEffectivelyEnabled && MarkdownEditor.CanCut)
+        {
+            MarkdownEditor.SelectedText = MarkdownEditing.Emphasize(MarkdownEditor.SelectedText, marker);
+        }
+    }
+
+    private void InsertTable_OnClick(object? sender, RoutedEventArgs e)
+        => InsertAtCaret(MarkdownEditing.TableAt(
+            MarkdownEditor.Text ?? string.Empty, MarkdownEditor.SelectionEnd, MarkdownEditor.NewLine));
+
+    private void InsertLink_OnClick(object? sender, RoutedEventArgs e)
+        => InsertAtCaret(MarkdownEditing.LinkTemplate);
+
+    private void InsertAtCaret(string markdown)
+    {
+        if (!MarkdownEditor.IsEffectivelyEnabled || MarkdownEditor.IsReadOnly)
+        {
+            return;
+        }
+
+        // SelectionEnd follows the visible caret even when Shift+End leaves CaretIndex at the anchor.
+        MarkdownEditor.SelectionStart = MarkdownEditor.SelectionEnd;
+        MarkdownEditor.SelectedText = markdown;
+    }
+
     private async void Tags_OnClick(object? sender, RoutedEventArgs e)
     {
         var target = ViewModel.CreateSelectedNoteOperationTarget();

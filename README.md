@@ -200,8 +200,11 @@ for credential setup and Intel Mac builds.
 - Select a tag to filter the middle pane by exact tag membership.
 - Use the virtual **All notes** and **Untagged** tags to show the complete vault or notes without tags.
 - Type in **Search notes** (or press `Ctrl+F`) to search note file names, tags, relative paths, and complete Markdown contents using strict or best-match expressions described below.
-- Select a note to display its original Markdown source as plain, selectable text.
-- Edit Markdown directly; dirty notes are saved atomically when selecting another note or view, changing folders, publishing, or closing the application.
+- Select a note to preview it, then choose **Edit** to work with the Markdown source.
+- In **Edit**, right-click selected text and choose **Bold** or **Italic**.
+  At the caret, **Insert table** adds two columns and one blank row.
+  **Insert link** adds `[link text](<linked file>)`. Replace the label and file path directly in the editor.
+- Dirty notes are saved atomically when selecting another note or view, changing folders, publishing, or closing the application.
 - In **Edit**, place the caret in the note and drop one or more PDF, JPG,
   JPEG, PNG, GIF, DOC, DOCX, XLS, XLSX, PPT, or PPTX files into the editor.
   NoteManager copies each file beside the Markdown note, even when the source

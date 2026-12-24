@@ -181,24 +181,9 @@ public static class AttachmentDropImportService
 
         var caret = Math.Clamp(insertionIndex ?? markdown.Length, 0, markdown.Length);
         var index = FindEmbedBoundary(markdown, caret, atCaret && insertionIndex.HasValue);
-        var prefix = markdown[..index];
-        var suffix = markdown[index..];
-
-        if (prefix.Length > 0)
-        {
-            var before = prefix.EndsWith(newLine + newLine, StringComparison.Ordinal) ? ""
-                : prefix[^1] is '\r' or '\n' ? newLine : newLine + newLine;
-            embedBlock = before + embedBlock;
-        }
-
-        if (suffix.Length > 0)
-        {
-            var after = suffix.StartsWith(newLine + newLine, StringComparison.Ordinal) ? ""
-                : suffix[0] is '\r' or '\n' ? newLine : newLine + newLine;
-            embedBlock += after;
-        }
-
-        return string.Concat(prefix, embedBlock, suffix);
+        var insertion = MarkdownEditing.WithBlockSpacing(
+            markdown.AsSpan(0, index), embedBlock, markdown.AsSpan(index), newLine);
+        return markdown.Insert(index, insertion);
     }
 
     private static int FindEmbedBoundary(string markdown, int caret, bool atCaret)

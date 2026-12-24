@@ -587,7 +587,43 @@
                              IsVisible="{Binding IsEditingMarkdown}"
                              TextWrapping="Wrap"
                              VerticalContentAlignment="Top"
-                             Text="{Binding SelectedNote.PlainTextContent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                             Text="{Binding SelectedNote.PlainTextContent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                      <TextBox.ContextFlyout>
+                        <MenuFlyout>
+                          <MenuItem Header="{DynamicResource StringTextFlyoutCutText}"
+                                    AutomationProperties.AutomationId="MarkdownCut"
+                                    Command="{CompiledBinding #MarkdownEditor.Cut}"
+                                    IsEnabled="{Binding #MarkdownEditor.CanCut}"
+                                    InputGesture="{x:Static TextBox.CutGesture}" />
+                          <MenuItem Header="{DynamicResource StringTextFlyoutCopyText}"
+                                    AutomationProperties.AutomationId="MarkdownCopy"
+                                    Command="{CompiledBinding #MarkdownEditor.Copy}"
+                                    IsEnabled="{Binding #MarkdownEditor.CanCopy}"
+                                    InputGesture="{x:Static TextBox.CopyGesture}" />
+                          <MenuItem Header="{DynamicResource StringTextFlyoutPasteText}"
+                                    AutomationProperties.AutomationId="MarkdownPaste"
+                                    Command="{CompiledBinding #MarkdownEditor.Paste}"
+                                    IsEnabled="{Binding #MarkdownEditor.CanPaste}"
+                                    InputGesture="{x:Static TextBox.PasteGesture}" />
+                          <Separator />
+                          <MenuItem Header="Bold"
+                                    AutomationProperties.AutomationId="MarkdownBold"
+                                    IsEnabled="{Binding #MarkdownEditor.CanCut}"
+                                    Click="BoldSelection_OnClick" />
+                          <MenuItem Header="Italic"
+                                    AutomationProperties.AutomationId="MarkdownItalic"
+                                    IsEnabled="{Binding #MarkdownEditor.CanCut}"
+                                    Click="ItalicSelection_OnClick" />
+                          <Separator />
+                          <MenuItem Header="Insert table"
+                                    AutomationProperties.AutomationId="MarkdownInsertTable"
+                                    Click="InsertTable_OnClick" />
+                          <MenuItem Header="Insert link"
+                                    AutomationProperties.AutomationId="MarkdownInsertLink"
+                                    Click="InsertLink_OnClick" />
+                        </MenuFlyout>
+                      </TextBox.ContextFlyout>
+                    </TextBox>
                     <Button Grid.Row="2"
                             Margin="0,6,0,0"
                             HorizontalAlignment="Right"

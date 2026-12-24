@@ -16,14 +16,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.1.1" />
-    <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />
-    <PackageReference Include="Avalonia.Controls.WebView" Version="12.0.1" />
-    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.1" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.1" />
-    <PackageReference Include="FluentIcons.Avalonia" Version="2.1.333" />
-    <PackageReference Include="Markdig" Version="1.6.0" />
-    <PackageReference Include="NewLife.Office" Version="1.6.2026.1201" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Controls.WebView" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="FluentIcons.Avalonia" Version="2.1.348" />
+    <PackageReference Include="Markdig" Version="1.8.0" />
+    <PackageReference Include="NewLife.Office" Version="1.6.2026.1209-beta0807" />
     <PackageReference Include="AvaloniaUI.DiagnosticsSupport" Version="2.2.3">
       <IncludeAssets Condition="'$(Configuration)' != 'Debug'">None</IncludeAssets>
       <PrivateAssets Condition="'$(Configuration)' != 'Debug'">All</PrivateAssets>
@@ -52,8 +52,7 @@
     <Copy SourceFiles="@(InfostackerPluginFile)" DestinationFolder="$(PublishDir)Plugins\Infostacker" SkipUnchangedFiles="true" />
   </Target>
 
-  <Target Name="PublishDocumentConversionPlugin" AfterTargets="PublishBundledPlugins"
-          Condition="$(RuntimeIdentifier.StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+  <Target Name="PublishDocumentConversionPlugin" AfterTargets="PublishBundledPlugins" Condition="$(RuntimeIdentifier.StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
     <ItemGroup>
       <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.dll" />
       <BundledDocumentConversionPluginFile Include="..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb" Condition="Exists('..\NoteManager.Plugin.DocumentConversion\bin\$(Configuration)\net10.0\NoteManager.Plugin.DocumentConversion.pdb')" />
