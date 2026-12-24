@@ -26,12 +26,13 @@ internal sealed partial class InfostackerPublishingService
     }
 
     private HttpRequestMessage PublishRequest(
-        string location, PublicationState state, string payloadHash, string fingerprint)
+        string location, PublicationState state, string payloadHash, string fingerprint, PendingUpload original)
     {
-        if (state.PendingHash is not null && state.PendingHash != payloadHash)
+        if (state.PendingHash is not null && (state.PendingHash != payloadHash
+            || state.Original is { } previous && previous.Fingerprint != fingerprint))
         {
             throw new PublishingException(
-                "A previous upload is unconfirmed. Restore the original text and attachment selection to recover its link.");
+                "A previous upload is unconfirmed. Retry the original upload or restore the original text and attachment selection.");
         }
         if (state.Key is null && _publications.HasLegacyAttempt(payloadHash))
         {
@@ -42,7 +43,10 @@ internal sealed partial class InfostackerPublishingService
 
         // A crash between sending the body and receiving the ID must leave a replayable key.
         var key = state.Key ?? Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
-        _publications.Save(location, new(Key: key, PendingHash: payloadHash));
+        _publications.Save(location, state with
+        {
+            Key = key, PendingHash = payloadHash, Original = original, RetryAfter = null
+        });
         var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri, "sharing/publish"));
         request.Headers.Add("Idempotency-Key", key);
         request.Headers.Add("Infostacker-Note-Fingerprint", fingerprint);
@@ -79,6 +83,15 @@ internal sealed partial class InfostackerPublishingService
                 uncertain = response.StatusCode == HttpStatusCode.RequestTimeout
                     || (int)response.StatusCode < 400
                     || (int)response.StatusCode >= 500 && response.StatusCode != HttpStatusCode.ServiceUnavailable;
+                if (response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests)
+                {
+                    var pending = _publications.ReadLocal(location);
+                    if (pending.PendingHash is not null)
+                    {
+                        _publications.Save(location, pending with { RetryAfter = RetryTime(response) });
+                    }
+                }
+
                 if (state.Id is { } existingId && response.StatusCode == HttpStatusCode.PreconditionFailed)
                 {
                     // This GET never advances the saved tag. The user must review
@@ -111,7 +124,10 @@ internal sealed partial class InfostackerPublishingService
             }
 
             var version = RequireVersion(response);
-            _publications.Save(location, new(Id: id, ETag: version, Key: markerKey));
+            _publications.Save(location, new(Id: id, ETag: version, Key: markerKey)
+            {
+                NoteHash = state.NoteHash, FileIdentity = state.FileIdentity
+            });
             return NoteUri(id).AbsoluteUri;
         }
         catch (HttpRequestException exception) when (
@@ -134,9 +150,7 @@ internal sealed partial class InfostackerPublishingService
         }
         catch (PublishingException exception) when (exception.PublicationRemoved)
         {
-            // Only a confirmed removal allows the next review to start over.
-            // A proxy 404 must never turn an update into a creation.
-            _publications.Save(location, null);
+            RememberRemoval(location, state, markerKey);
             throw;
         }
         catch (PublishingException exception) when (uncertain)
@@ -149,6 +163,23 @@ internal sealed partial class InfostackerPublishingService
             throw UnknownOutcome("Failed to publish the note to Infostacker.", exception);
         }
     }
+
+    private void RememberRemoval(string location, PublicationState state, string? markerKey)
+    {
+        // Keep the removed identity so a synced pending marker cannot reactivate its key.
+        if (state.Id is not null || markerKey is not null)
+        {
+            _publications.Save(location, new(Id: state.Id, Key: markerKey ?? state.Key) { Removed = true });
+        }
+        else
+        {
+            _publications.Save(location, null);
+        }
+    }
+
+    private static DateTimeOffset? RetryTime(HttpResponseMessage response)
+        => response.Headers.RetryAfter?.Date ?? (response.Headers.RetryAfter?.Delta is { } delay
+            ? DateTimeOffset.UtcNow + delay : null);
 
     private static string RequireVersion(HttpResponseMessage response)
     {
@@ -213,7 +244,9 @@ internal sealed partial class InfostackerPublishingService
             HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable =>
                 response.Headers.RetryAfter?.Delta is { } delay
                     ? $"Infostacker is busy. Retry after {delay.TotalSeconds:0} seconds."
-                    : "Infostacker is busy. Try again later.",
+                    : response.Headers.RetryAfter?.Date is { } date
+                        ? $"Infostacker is busy. Retry after {date.ToLocalTime():g}."
+                        : "Infostacker is busy. Try again later.",
             _ => $"Infostacker returned HTTP {(int)response.StatusCode}."
         };
         return new PublishingException(message);

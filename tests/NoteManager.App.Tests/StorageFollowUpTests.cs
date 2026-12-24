@@ -199,7 +199,7 @@ public sealed class StorageFollowUpTests
             default:
                 Assert.False(restored.HasPendingSaveConflict);
                 Assert.Equal("Original plan.", File.ReadAllText(path));
-                Assert.True(restored.TrySaveSelectedNote());
+                Assert.True(restored.TrySaveSelectedNote(), restored.StatusText);
                 Assert.Equal("Unsaved work.", File.ReadAllText(path));
                 break;
         }
@@ -299,6 +299,140 @@ public sealed class StorageFollowUpTests
         Assert.Contains("hard links", failure.Message, StringComparison.Ordinal);
         Assert.Equal("Original plan.", File.ReadAllText(path));
         Assert.Equal("Original plan.", File.ReadAllText(alias));
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task ResolvedDraftDoesNotReactivateAnOlderSessionOrLockedCheckpoint()
+    {
+        using var root = new TestDirectory();
+        var vault = Directory.CreateDirectory(Path.Combine(root.Path, "vault")).FullName;
+        var store = Path.Combine(root.Path, "drafts");
+        var path = Path.Combine(vault, "note.md");
+        File.WriteAllText(path, "base");
+        var baseline = MarkdownFileRevision.Read(path);
+        foreach (var text in new[] { "older", "newest" })
+        {
+            using var writer = new DraftRecoveryStore(store);
+            writer.Write(DraftRecoveryStore.RecoveryDraft.Capture(vault, path, text, baseline), default);
+        }
+
+        using (var model = new MainViewModel(new DraftRecoveryStore(store)))
+        {
+            await model.LoadMarkdownFolderAsync(vault);
+            Assert.Equal("newest", model.SelectedNote!.PlainTextContent);
+            Assert.Equal("older", Assert.Single(model.OtherDrafts).Text);
+            var active = Directory.GetFiles(store, "*.json", SearchOption.AllDirectories)
+                .Single(file => file != model.OtherDrafts[0].Path);
+            using var held = File.Open(active, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Assert.True(model.TrySaveSelectedNote());
+            await WaitUntilAsync(() => !model.IsIndexing);
+        }
+
+        File.WriteAllText(path, "external");
+        using var reopened = new MainViewModel(new DraftRecoveryStore(store));
+        await reopened.LoadMarkdownFolderAsync(vault);
+        Assert.Equal("external", reopened.SelectedNote!.PlainTextContent);
+        Assert.False(reopened.HasPendingSaveConflict);
+        var other = Assert.Single(reopened.OtherDrafts);
+        Assert.Equal("older", other.Text);
+        reopened.DismissReviewedDraft(other);
+        Assert.Empty(reopened.OtherDrafts);
+        await WaitUntilAsync(() => !reopened.IsIndexing);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task CheckpointRetriesWithoutAnotherEditAfterSharingViolation()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "draft.md");
+        var recovery = Path.Combine(root.Path, "recovery");
+        File.WriteAllText(path, "base");
+        using var model = new MainViewModel(new DraftRecoveryStore(recovery));
+        await model.LoadMarkdownFolderAsync(root.Path);
+        model.SelectedNote!.PlainTextContent = "first";
+        await WaitUntilAsync(() => Directory.Exists(recovery)
+            && Directory.EnumerateFiles(recovery, "*.json", SearchOption.AllDirectories).Any());
+        var checkpoint = Directory.GetFiles(recovery, "*.json", SearchOption.AllDirectories).Single();
+        using (var held = File.Open(checkpoint, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            model.SelectedNote.PlainTextContent = "second";
+            await Task.Delay(580);
+        }
+
+        await WaitUntilAsync(() => File.ReadAllText(checkpoint).Contains("second", StringComparison.Ordinal));
+        Assert.True(model.TrySaveSelectedNote());
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.False(File.Exists(checkpoint));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void OversizedEncodedDraftPreservesTheLastReadableCheckpoint()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        File.WriteAllText(path, "base");
+        var baseline = MarkdownFileRevision.Read(path);
+        using (var writer = new DraftRecoveryStore(root.Path, maximumBytes: 1024))
+        {
+            writer.Write(DraftRecoveryStore.RecoveryDraft.Capture(root.Path, path, "valid", baseline), default);
+            Assert.Throws<DraftRecoveryStore.DraftTooLargeException>(() => writer.Write(
+                DraftRecoveryStore.RecoveryDraft.Capture(root.Path, path, new string('中', 256), baseline), default));
+        }
+
+        using var reader = new DraftRecoveryStore(root.Path, maximumBytes: 1024);
+        Assert.Equal("valid", Assert.Single(reader.ReadVault(root.Path)).Draft.Markdown);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task InitiallyLockedNoteCanBeRetriedAndBulkSaveUpdatesTheIndex()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "locked.md");
+        File.WriteAllText(path, "needle");
+        using var model = new MainViewModel(new DraftRecoveryStore(Path.Combine(root.Path, "recovery")));
+        using (var hold = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await model.LoadMarkdownFolderAsync(root.Path);
+            await WaitUntilAsync(() => !model.IsIndexing);
+            Assert.True(Assert.Single(model.NotesView).IsContentUnavailable);
+            Assert.True(model.CanRetrySearchIndex);
+            Assert.Contains("Partial", model.SearchIndexStatus);
+        }
+
+        model.RetrySearchIndexCommand.Execute(null);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.Equal("needle", model.SelectedNote!.PlainTextContent);
+        model.SelectedNote.PlainTextContent = "newterm";
+        Assert.True(model.TrySaveVaultDrafts());
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.Single(NoteSearchIndexService.Search(root.Path, "newterm", 10, default).Hits);
+        Assert.Empty(NoteSearchIndexService.Search(root.Path, "needle", 10, default).Hits);
+
+        await model.PauseAndWaitForPdfImportsAsync();
+        model.SelectedNote.PlainTextContent = "aftercancel";
+        Assert.True(model.TrySaveVaultDrafts());
+        Assert.False(model.IsIndexing);
+        model.ResumePdfImports();
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.Single(NoteSearchIndexService.Search(root.Path, "aftercancel", 10, default).Hits);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessCaptureRejectsIncompleteListingsAndKeepsDiagnosticTail()
+    {
+        var input = new string('a', 20000) + "last";
+        var listing = await NoteManager.Plugins.PluginProcessCompletion.ReadBoundedAsync(
+            new StringReader(input), 64, false, default);
+        Assert.True(listing.Overflow);
+        Assert.Empty(listing.Text);
+        var diagnostic = await NoteManager.Plugins.PluginProcessCompletion.ReadBoundedAsync(
+            new StringReader(input), 64, true, default);
+        Assert.Equal(input[^64..], diagnostic.Text);
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate)

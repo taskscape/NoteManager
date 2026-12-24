@@ -1,5 +1,6 @@
 using Markdig;
 using Markdig.Extensions.Yaml;
+using Markdig.Extensions.EmphasisExtras;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
 
@@ -11,6 +12,7 @@ internal static class MarkdownSourceRanges
 
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UseYamlFrontMatter()
+        .UseEmphasisExtras(EmphasisExtraOptions.Strikethrough)
         .UsePreciseSourceLocation()
         .Build();
 
@@ -53,6 +55,56 @@ internal static class MarkdownSourceRanges
         return terminator is not null && !source.Contains(terminator, StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static List<LiteralRange> FindObsidianComments(string markdown, List<LiteralRange> protectedRanges)
+    {
+        var comments = new List<LiteralRange>();
+        if (!markdown.Contains("%%", StringComparison.Ordinal))
+        {
+            return comments;
+        }
+
+        var ordered = protectedRanges.OrderBy(range => range.Start).ToArray();
+        var index = 0;
+        var start = -1;
+        var position = 0;
+        while ((position = markdown.IndexOf("%%", position, StringComparison.Ordinal)) >= 0)
+        {
+            while (index < ordered.Length && ordered[index].End <= position)
+            {
+                index++;
+            }
+
+            var escaped = position;
+            while (escaped > 0 && markdown[escaped - 1] == '\\')
+            {
+                escaped--;
+            }
+
+            if ((position - escaped) % 2 == 0 &&
+                (start >= 0 || index == ordered.Length || ordered[index].Start > position))
+            {
+                if (start < 0)
+                {
+                    start = position;
+                }
+                else
+                {
+                    comments.Add(new(start, position + 2));
+                    start = -1;
+                }
+            }
+
+            position += 2;
+        }
+
+        if (start >= 0)
+        {
+            comments.Add(new(start, markdown.Length));
+        }
+
+        return comments;
+    }
+
     internal static LiteralRange[] FindLiteralRanges(string markdown)
     {
         var ranges = new List<LiteralRange>();
@@ -85,6 +137,9 @@ internal static class MarkdownSourceRanges
             ranges.Add(new LiteralRange(codeRange.Start, codeRange.End));
         }
 
+        // Obsidian comments are invisible to Markdig. Delimiters in code and HTML
+        // samples cannot open a comment that hides the remainder of the note.
+        ranges.AddRange(FindObsidianComments(markdown, ranges));
         var merged = new List<LiteralRange>();
         foreach (var range in ranges.OrderBy(item => item.Start).ThenBy(item => item.End))
         {

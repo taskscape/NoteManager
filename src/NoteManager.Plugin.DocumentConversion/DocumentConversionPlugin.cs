@@ -17,6 +17,7 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
     private readonly IDoc2MdProcessRunner? _processRunner;
     private CancellationTokenSource? _cancellation;
     private Task? _scheduler;
+    private Task? _drain;
     private PluginHostContext? _context;
     private DocumentConversionService? _service;
     private DocumentConversionLog? _log;
@@ -213,34 +214,44 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
 
     private async Task StopCoreAsync(CancellationToken cancellationToken)
     {
-        var cancellation = _cancellation;
-        var scheduler = _scheduler;
-        _cancellation = null;
-        _scheduler = null;
-        var operations = _manualConversions.ToList();
-        _manualConversions.Clear();
-        if (scheduler is not null)
+        if (_cancellation is { } cancellation)
         {
-            operations.Add(scheduler);
+            _cancellation = null;
+            var operations = _manualConversions.ToList();
+            _manualConversions.Clear();
+            if (_scheduler is { } scheduler)
+            {
+                operations.Add(scheduler);
+            }
+
+            _scheduler = null;
+            _context = null;
+            _service = null;
+            _log = null;
+            _drain = DrainAsync(cancellation, Task.WhenAll(operations));
         }
 
-        _context = null;
-        _service = null;
-        _log = null;
-        cancellation?.Cancel();
-        try
+        // A caller can stop waiting, but the next stop or start must still join the worker.
+        if (_drain is { } drain)
         {
-            await Task.WhenAll(operations).WaitAsync(cancellationToken);
-        }
-        catch (OperationCanceledException) when (
-            cancellation?.IsCancellationRequested == true || cancellationToken.IsCancellationRequested)
-        {
-            // Cancellation is expected when the session or the caller is stopping.
-        }
-        finally
-        {
-            cancellation?.Dispose();
+            await drain.WaitAsync(cancellationToken);
+            _drain = null;
         }
     }
 
+    private static async Task DrainAsync(CancellationTokenSource session, Task workers)
+    {
+        using (session)
+        {
+            session.Cancel();
+            try
+            {
+                await workers;
+            }
+            catch (OperationCanceledException) when (session.IsCancellationRequested)
+            {
+                // A cancelled worker has finished its cleanup.
+            }
+        }
+    }
 }

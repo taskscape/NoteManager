@@ -774,6 +774,117 @@ public sealed class GitSynchronizationServiceTests
         {
             heldIndex?.Dispose();
         }
+
+        var retry = await CreateSynchronization(workingCopy).Service.SynchronizeAsync(
+            context with { ReportStatus = _ => { } });
+        Assert.True(retry.Succeeded, retry.Message);
+        Assert.Empty(RunGit(workingCopy, "status", "--porcelain", "--untracked-files=no"));
+        Assert.False(File.Exists(Path.Combine(gitDirectory, "notemanager-sync.json")));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_DoesNotReplaceLaterStagingDuringRecovery()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        var note = Path.Combine(working, "note.md");
+        File.WriteAllText(note, "automatic commit");
+        var (service, context) = CreateSynchronization(working);
+        FileStream? block = null;
+        try
+        {
+            var result = await service.SynchronizeAsync(context with
+            {
+                ReportStatus = message =>
+                {
+                    if (message.StartsWith("Committing ", StringComparison.Ordinal))
+                    {
+                        block = File.Open(Path.Combine(working, ".git", "index"), FileMode.Open,
+                            FileAccess.Read, FileShare.Read);
+                    }
+                }
+            });
+            Assert.False(result.Succeeded);
+        }
+        finally
+        {
+            block?.Dispose();
+        }
+
+        File.WriteAllText(note, "later user staging");
+        RunGit(working, "add", "note.md");
+        var retry = await CreateSynchronization(working).Service.SynchronizeAsync(context);
+        Assert.False(retry.Succeeded);
+        Assert.Contains("live Git index changed", retry.Message);
+        Assert.Equal("later user staging", RunGit(working, "show", ":note.md"));
+        Assert.Equal("initial note", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        Assert.Single(Directory.GetFiles(Path.Combine(working, ".git"), "notemanager-checkout-*.index"));
+    }
+
+    [Fact]
+    public async Task SynchronizeAsync_CommitsAStagedDeletionWithAnEmptyIndex()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        RunGit(working, "rm", "-r", "--", ".");
+        var (service, context) = CreateSynchronization(working);
+
+        var result = await service.SynchronizeAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Empty(RunGit(repository.BareRemote, "ls-tree", "HEAD"));
+        Assert.NotEmpty(RunGit(working, "for-each-ref", "refs/notemanager/recovery"));
+        Assert.True((await service.SynchronizeAsync(context)).Succeeded);
+    }
+
+    [Theory]
+    [InlineData(10, "remote changes")]
+    [InlineData(20, "local changes")]
+    [InlineData(30, "local changes")]
+    public async Task SynchronizeAsync_ResumesWithTheOriginalEditTime(int second, string expected)
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var working = repository.WorkingCopy;
+        var note = Path.Combine(working, "note.md");
+        File.WriteAllText(note, "local changes");
+        File.SetLastWriteTimeUtc(note, ConflictTime(second).UtcDateTime);
+        var remote = repository.RemoteWorkingCopy;
+        File.WriteAllText(Path.Combine(remote, "note.md"), "remote changes");
+        RunGit(remote, "add", "note.md");
+        var upstream = CommitAt(remote, "Remote edit", 20);
+        RunGit(remote, "push");
+        var (service, context) = CreateSynchronization(working);
+        var indexLock = Path.Combine(working, ".git", "index.lock");
+        var interrupted = await service.SynchronizeAsync(context with
+        {
+            ReportStatus = message =>
+            {
+                if (message.StartsWith("Integrating remote", StringComparison.Ordinal))
+                {
+                    File.WriteAllText(indexLock, "busy");
+                }
+            }
+        });
+        Assert.False(interrupted.Succeeded);
+        File.Delete(indexLock);
+        var local = RunGit(working, "rev-parse", "HEAD");
+        var restarted = await CreateSynchronization(working).Service.SynchronizeAsync(context);
+
+        Assert.True(restarted.Succeeded, restarted.Message);
+        Assert.Equal(expected, File.ReadAllText(note));
+        Assert.Equal(expected, RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        Assert.Equal(local, RunGit(working, "rev-parse", "HEAD^1"));
+        Assert.Equal(upstream, RunGit(working, "rev-parse", "HEAD^2"));
+        Assert.False(File.Exists(Path.Combine(working, ".git", "notemanager-sync.json")));
     }
 
     [Fact]

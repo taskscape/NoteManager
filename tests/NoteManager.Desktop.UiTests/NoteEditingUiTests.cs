@@ -12,6 +12,9 @@ namespace NoteManager.Desktop.UiTests;
 [NonParallelizable]
 internal sealed class NoteEditingUiTests : UiTestBase
 {
+    private const ushort HomeScanCode = 0x47;
+    private const ushort EndScanCode = 0x4F;
+
     [Test]
     public void MarkdownOpensInViewAndSwitchingModesKeepsTheDraft()
     {
@@ -52,10 +55,12 @@ internal sealed class NoteEditingUiTests : UiTestBase
 
         editor.Focus();
         Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.END);
-        Keyboard.TypeSimultaneously(VirtualKeyShort.SHIFT, VirtualKeyShort.HOME);
+        SelectToLineBoundary(HomeScanCode);
         Keyboard.Type(VirtualKeyShort.APPS);
-        Assert.That(MenuItem(app, "MarkdownCut").IsEnabled, Is.True);
-        Assert.That(MenuItem(app, "MarkdownCopy").IsEnabled, Is.True);
+        // The popup can be visible to automation before its bindings reflect the keyboard selection.
+        UiWait.Until(() => MenuItem(app, "MarkdownCut").IsEnabled &&
+                           MenuItem(app, "MarkdownCopy").IsEnabled &&
+                           MenuItem(app, command).IsEnabled, "selection commands to become enabled", TimeSpan.FromSeconds(5));
         MenuItem(app, command).Click();
         UiWait.Until(() => editor.Text == $"Before\n{marker}selected text{marker}", "only the selection to be formatted");
 
@@ -85,10 +90,18 @@ internal sealed class NoteEditingUiTests : UiTestBase
     {
         var (app, editor) = OpenMarkdownEditor("Before\nAfter");
         Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.HOME);
-        Keyboard.TypeSimultaneously(VirtualKeyShort.SHIFT, VirtualKeyShort.END);
+        SelectToLineBoundary(EndScanCode);
         Keyboard.Type(VirtualKeyShort.APPS);
         MenuItem(app, "MarkdownInsertLink").Click();
         UiWait.Until(() => editor.Text == "Before[link text](<linked file>)\nAfter", "the selection to stay intact");
+    }
+
+    private static void SelectToLineBoundary(ushort scanCode)
+    {
+        // Send the extended Home or End key. Windows can release Shift for the corresponding
+        // numeric keypad key, moving the caret without selecting the line.
+        using (Keyboard.Pressing(VirtualKeyShort.SHIFT))
+            Keyboard.TypeScanCode(scanCode, true);
     }
 
     private (NoteManagerAppSession App, TextBox Editor) OpenMarkdownEditor(string text)

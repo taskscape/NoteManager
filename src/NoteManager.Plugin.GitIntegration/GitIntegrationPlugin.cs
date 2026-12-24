@@ -9,6 +9,7 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin, INoteManagerPlugi
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private CancellationTokenSource? _cancellation;
     private Task? _scheduler;
+    private Task? _drain;
 
     public string? InactiveReason { get; private set; }
 
@@ -138,26 +139,35 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin, INoteManagerPlugi
 
     private async Task StopCoreAsync(CancellationToken cancellationToken)
     {
-        var cancellation = _cancellation;
-        var scheduler = _scheduler;
-        _cancellation = null;
-        _scheduler = null;
-        cancellation?.Cancel();
-
-        if (scheduler is not null)
+        if (_cancellation is { } cancellation)
         {
-            try
-            {
-                await scheduler.WaitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (
-                cancellation?.IsCancellationRequested == true
-                || cancellationToken.IsCancellationRequested)
-            {
-                // Expected when plugin activity is being stopped.
-            }
+            _cancellation = null;
+            var scheduler = _scheduler;
+            _scheduler = null;
+            _drain = DrainAsync(cancellation, scheduler ?? Task.CompletedTask);
         }
 
-        cancellation?.Dispose();
+        // A caller can stop waiting, but the next stop or start must still join the worker.
+        if (_drain is { } drain)
+        {
+            await drain.WaitAsync(cancellationToken);
+            _drain = null;
+        }
+    }
+
+    private static async Task DrainAsync(CancellationTokenSource session, Task workers)
+    {
+        using (session)
+        {
+            session.Cancel();
+            try
+            {
+                await workers;
+            }
+            catch (OperationCanceledException) when (session.IsCancellationRequested)
+            {
+                // A cancelled worker has finished its cleanup.
+            }
+        }
     }
 }

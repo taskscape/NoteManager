@@ -107,10 +107,15 @@ public sealed class DocumentConversionPluginTests
         File.WriteAllText(Path.Combine(folder.Path, "manual.pdf"), "PDF fixture");
         var manual = plugin.ConvertPendingDocumentsAsync();
         await runner.Started.Task.WaitAsync(deadline);
-        var stopping = plugin.StopAsync();
+        using var timeout = new CancellationTokenSource();
+        var stopping = plugin.StopAsync(timeout.Token);
         try
         {
             await runner.CancellationObserved.Task.WaitAsync(deadline);
+            Assert.False(stopping.IsCompleted);
+            timeout.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stopping);
+            stopping = plugin.StopAsync();
             Assert.False(stopping.IsCompleted);
         }
         finally

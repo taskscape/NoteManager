@@ -61,6 +61,50 @@ public partial class ShareDialog : Window
         }
     }
 
+    private async void RetryOriginal_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (_review is not { } review || review.Publication.Original is not { } original)
+        {
+            return;
+        }
+
+        var files = string.Join(", ", original.Attachments.Select(item => item.UploadName));
+        var dialog = new ConfirmDialog("Recover publication", "Retry the original upload?",
+            $"This sends the previously reviewed text and attachments. Your current edits stay in the editor. Files: {files}",
+            "Retry original");
+        if (await dialog.ShowDialog<bool>(this))
+        {
+            try
+            {
+                if (await ViewModel.RetryOriginalPublicationAsync(review) is not null)
+                {
+                    await CopyPublishedLinkAsync(review);
+                }
+            }
+            catch (Exception exception)
+            {
+                ViewModel.ReportUnexpectedPublishingFailure(exception);
+            }
+        }
+    }
+
+    private async void RetirePublication_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (_review is not { } review)
+        {
+            return;
+        }
+
+        var prompt = review.Publication.PendingHash is null
+            ? "The existing public link will keep its contents. Reopen Share to create a separate link."
+            : "Check Infostacker first. Confirm only if the previous upload did not publish. Reopen Share to start a new upload.";
+        if (await new ConfirmDialog("New link", "Start a separate publication?", prompt, "Confirm")
+                .ShowDialog<bool>(this) && ViewModel.RetirePublication(review))
+        {
+            Close();
+        }
+    }
+
     private void SaveLink_OnClick(object? sender, RoutedEventArgs e)
     {
         if (_review is { } review)

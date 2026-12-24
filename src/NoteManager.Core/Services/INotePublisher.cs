@@ -4,6 +4,12 @@ internal interface INotePublisher
 {
     (PublicationState State, bool HasMarker) GetPublication(string notePath, string markdown);
     Uri NoteUri(Guid id);
+    string? GetSaveIdentity(string path);
+    void RecordSave(string path, MarkdownFileRevision previous, MarkdownFileRevision saved, string? identity);
+    void RecordRename(string source, string destination, MarkdownFileRevision revision);
+    void RecordDeletion(string path, byte[] reviewedHash);
+    void RetireAssociation(string path, PublicationState expected);
+    Task<string> RetryOriginalAsync(string path, string vaultRoot, PublicationState expected, CancellationToken token);
     string AddLinkMarker(string markdown, string url);
 
     Task<IReadOnlyList<ReviewedAttachment>> ReviewAttachmentsAsync(
@@ -48,7 +54,19 @@ public sealed record PublicationAttachment(
 internal sealed record PublicationVersion(Guid Id, string ETag, string Url);
 
 internal sealed record PublicationState(
-    Guid? Id = null, string? ETag = null, string? Key = null, string? PendingHash = null);
+    Guid? Id = null, string? ETag = null, string? Key = null, string? PendingHash = null)
+{
+    public string? NoteHash { get; init; }
+    public string? FileIdentity { get; init; }
+    public bool Removed { get; init; }
+    public DateTimeOffset? RetryAfter { get; init; }
+    public PendingUpload? Original { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool RequiresConfirmation { get; init; }
+}
+
+internal sealed record PendingUpload(string Markdown, string Fingerprint, PendingAttachment[] Attachments);
+internal sealed record PendingAttachment(string RelativePath, string UploadName, string ContentHash);
 
 internal sealed record ReviewedAttachment(PublicationAttachment Attachment, string? ContentHash)
 {

@@ -122,6 +122,28 @@ public sealed class UiAutomationServerTests
         Assert.StartsWith("ERROR|NotSupportedException|", response);
     }
 
+    [Fact]
+    public async Task PartialAndOversizedRequests_DoNotBlockTheNextClient()
+    {
+        var name = $"nm-{Guid.NewGuid():N}"[..15];
+        var calls = 0;
+        using var server = new UiAutomationServer(name, (_, _) =>
+        {
+            calls++;
+            return Task.CompletedTask;
+        }) { ClientTimeout = TimeSpan.FromMilliseconds(300) };
+        server.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var partial = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await partial.ConnectAsync(deadline.Token);
+        await partial.WriteAsync("folder|"u8.ToArray(), deadline.Token);
+        Assert.Equal("OK", await SendCommandAsync(name, $"folder|{Path.GetTempPath()}", deadline.Token));
+        Assert.StartsWith("ERROR|InvalidDataException|",
+            await SendCommandAsync(name, new string('a', 128 * 1024 + 1), deadline.Token));
+        Assert.Equal("OK", await SendCommandAsync(name, $"folder|{Path.GetTempPath()}", deadline.Token));
+        Assert.Equal(2, calls);
+    }
+
     private static async Task<string?> SendCommandAsync(
         string pipeName,
         string command,

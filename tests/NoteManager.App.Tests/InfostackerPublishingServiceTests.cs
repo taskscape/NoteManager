@@ -148,9 +148,9 @@ public sealed class InfostackerPublishingServiceTests
         InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, storage);
 
         Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
-        vault.Write("Plan.md", "two");
+        SaveThroughEditor(Restart(), note.SourceFilePath, "two");
         Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
-        vault.Write("Plan.md", "three");
+        SaveThroughEditor(Restart(), note.SourceFilePath, "three");
         Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
 
         Assert.Matches("^[a-f0-9]{32}$", handler.Requests[0].Key);
@@ -349,7 +349,7 @@ public sealed class InfostackerPublishingServiceTests
         var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
 
         Assert.Equal(Url, await service.PublishAsync(note, vault.Path));
-        vault.Write("Note.md", "two");
+        SaveThroughEditor(service, note.SourceFilePath, "two");
         var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
         Assert.Equal(confirmed, error.PublicationRemoved);
         Assert.Equal(2, handler.Requests.Count);
@@ -1387,6 +1387,166 @@ public sealed class InfostackerPublishingServiceTests
         IsMarkdownFile = true,
         SourceFilePath = path
     };
+
+    private static void SaveThroughEditor(InfostackerPublishingService service, string path, string content)
+    {
+        var previous = MarkdownFileRevision.Read(path);
+        var identity = service.GetSaveIdentity(path);
+        var saved = AtomicNoteFile.Replace(path, content, previous);
+        service.RecordSave(path, previous, saved, identity);
+    }
+
+    [Fact]
+    public async Task ReusedPathRequiresExplicitReviewAndVerifiedRenameRetainsTheLink()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "original");
+        var handler = new ProtocolHandler(Success(), Success(version: "\"v2\""), Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null,
+            Path.Combine(vault.Path, "receipts"));
+        using var model = new MainViewModel(service, new ApplicationActivityLog(vault.Path));
+        await model.LoadMarkdownFolderAsync(vault.Path, path);
+        await WaitForIndexAsync(model);
+        Assert.Equal(Url, await model.PublishSelectedNoteAsync());
+        Assert.True(model.TryRenameNote(model.SelectedNote!, "renamed.md"));
+        await WaitForIndexAsync(model);
+        model.SelectedNote!.PlainTextContent = "verified edit";
+        Assert.Equal(Url, await model.PublishSelectedNoteAsync());
+        Assert.Equal(HttpMethod.Put, handler.Requests[1].Method);
+        await WaitForIndexAsync(model);
+        vault.Write("Plan.md", "new note");
+        await model.LoadMarkdownFolderAsync(vault.Path, path);
+        await WaitForIndexAsync(model);
+        Assert.Equal(Url, await model.PublishSelectedNoteAsync());
+        Assert.Equal(HttpMethod.Post, handler.Requests[2].Method);
+
+        File.Move(path, Path.Combine(vault.Path, "external.md"));
+        vault.Write("Plan.md", "replacement");
+        await model.LoadMarkdownFolderAsync(vault.Path, path);
+        await WaitForIndexAsync(model);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+        Assert.True(model.RequiresVersionReview);
+        Assert.Equal(Url, model.CurrentPublicVersionUrl);
+        Assert.Null(await model.PublishReviewedNoteAsync(review));
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.True(model.RetirePublication(review));
+    }
+
+    [Fact]
+    public async Task BusyUploadCanBeReplayedAfterEditsWithoutChangingTheNewDraft()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "original ![[chart.png]]");
+        vault.Write("chart.png", "chart");
+        var storage = Path.Combine(vault.Path, "receipts");
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable), Success());
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, storage);
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(CreateNote(path), vault.Path));
+        vault.Write("Plan.md", "edited");
+        using var model = new MainViewModel(Restart(), new ApplicationActivityLog(vault.Path));
+        await model.LoadMarkdownFolderAsync(vault.Path, path);
+        await WaitForIndexAsync(model);
+        var review = Assert.IsType<MainViewModel.PublicationReview>(await model.CreatePublicationReviewAsync());
+        Assert.True(model.CanRecoverPublication);
+        Assert.Equal(Url, await model.RetryOriginalPublicationAsync(review));
+        Assert.Equal("edited", File.ReadAllText(path));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+        Assert.Equal(handler.Requests[0].Fingerprint, handler.Requests[1].Fingerprint);
+        Assert.Contains("original", handler.Requests[1].Body);
+        Assert.Contains("chart.png", handler.Requests[1].Body);
+        Assert.DoesNotContain("edited", handler.Requests[1].Body);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemovedLinkCannotReuseItsMarkerAfterRestart(bool reconnect)
+    {
+        using var vault = new TestVault();
+        const string key = "1234567890abcdef1234567890abcdef";
+        var marker = reconnect ? $"%% infostacker:published {Id} %%" : $"%% infostacker:pending {key} %%";
+        var path = vault.Write("Plan.md", "body\n\n" + marker);
+        var storage = Path.Combine(vault.Path, "receipts");
+        var gone = new HttpResponseMessage(HttpStatusCode.Gone);
+        var handler = reconnect ? new ProtocolHandler(gone, Success()) : new ProtocolHandler(Success(), gone, Success());
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, storage);
+        var note = CreateNote(path);
+        if (!reconnect)
+        {
+            await Restart().PublishAsync(note, vault.Path);
+        }
+        var error = await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        Assert.True(error.PublicationRemoved);
+        var count = handler.Requests.Count;
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        Assert.Equal(count, handler.Requests.Count);
+        vault.Write("Plan.md", "body");
+        Assert.Equal(Url, await Restart().PublishAsync(note, vault.Path));
+        Assert.Equal(HttpMethod.Post, handler.Requests[^1].Method);
+        Assert.NotEqual(key, handler.Requests[^1].Key);
+    }
+
+    [Fact]
+    public async Task BusyResponseWithAnAbsoluteRetryTimeDefersReplayAcrossRestarts()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "body");
+        var date = DateTimeOffset.UtcNow.AddMinutes(10);
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Headers = { RetryAfter = new(date) }
+        });
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null,
+            Path.Combine(vault.Path, "receipts"));
+        var note = CreateNote(path);
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        var state = Restart().GetPublication(path, "body").State;
+        Assert.Equal(date.ToUnixTimeSeconds(), state.RetryAfter!.Value.ToUnixTimeSeconds());
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task ReusedFileWithTheSameBytesRequiresReviewAndCaseAliasesKeepTheSameLink()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "same bytes");
+        var handler = new ProtocolHandler(Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        await service.PublishAsync(CreateNote(path), vault.Path);
+        var alias = Path.Combine(vault.Path, "PLAN.md");
+        Assert.Equal(Id, service.GetPublication(alias, "same bytes").State.Id?.ToString());
+        File.Move(path, Path.Combine(vault.Path, "previous.md"));
+        vault.Write("Plan.md", "same bytes");
+        var review = service.GetPublication(path, "same bytes").State;
+        Assert.True(review.RequiresConfirmation);
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(path), vault.Path));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task InvalidRecordDirectoryReportsStorageFailureBeforeSending()
+    {
+        using var vault = new TestVault();
+        var note = CreateNote(vault.Write("Plan.md", "body"));
+        var occupied = vault.Write("receipts", "occupied");
+        var handler = new ProtocolHandler();
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"), null, occupied);
+        var error = await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(note, vault.Path));
+        Assert.Contains("local publication record", error.Message);
+        Assert.Empty(handler.Requests);
+    }
 
     private static async Task WaitForIndexAsync(MainViewModel viewModel)
     {

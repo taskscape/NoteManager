@@ -479,6 +479,13 @@ conflicts stop the cycle. Diverged branches require Git with
 `merge-tree --write-tree` support. A folder that is not a repository remains idle.
 [Git conflict resolution decision](docs/adr/0001-git-conflict-resolution.md)
 
+An interrupted checkout can leave `notemanager-sync.json` and a prepared index
+in the worktree’s Git directory. NoteManager verifies the branch, tip and both
+index hashes before completing a pending replacement. It also retains the
+original file times while a merge is pending. If the branch, upstream or staged
+contents have changed, inspect the reported recovery files and Git status before
+continuing. Keep the recovery refs until the competing revisions are accounted for.
+
 New, untracked files or folders whose names begin with a dot are excluded at
 every depth, including `.note`, `.env`, `.obsidian`, and `.github`. If a dot-
 prefixed file or a file below a dot-prefixed folder is already tracked, it stays
@@ -541,7 +548,7 @@ Open **Share** to review the saved note and choose attachments. **Publish and co
 
 ### Reusing a link across devices
 
-NoteManager keeps the link and version in local application data, keyed by server and absolute note path. To carry the link across devices or a rename, choose **Save link in note** after publishing and sync the Markdown file. This optional action adds the [Infostacker plugin](https://github.com/taskscape/InfostackerPlugin) comment `%% infostacker:published <id> %%`. Treat the file as private. Anyone who can read the marker can reconstruct the link.
+NoteManager keeps the link and version in local application data. It follows verified editor saves and renames. If the file changed outside NoteManager or a local record lacks an identity, review the existing link before replacing it or choose **Start a new link**. To carry the link across devices, choose **Save link in note** after publishing and sync the Markdown file. This optional action adds the [Infostacker plugin](https://github.com/taskscape/InfostackerPlugin) comment `%% infostacker:published <id> %%`. Treat the file as private. Anyone who can read the marker can reconstruct the link.
 
 On a device that sees the marker for the first time, **Verify and copy existing link** checks the link with GET and saves its version without uploading. Reopen Share to publish local edits. Pending plugin markers supply the original retry key. Both kinds of marker are excluded from the uploaded text. If another device published first, sync the winning device’s marked file before retrying.
 
@@ -549,7 +556,7 @@ On a device that sees the marker for the first time, **Verify and copy existing 
 
 The default endpoint is `https://shr.infostacker.com/`. Use `--infostacker-base-url` for another deployment. New links require multipart `POST /sharing/publish` with `markdown`, repeated `files`, a private random `Idempotency-Key` and an `Infostacker-Note-Fingerprint`. The fingerprint is SHA-256 over UTF-8 `JSON.stringify([path, body])` using an NFC vault-relative path with forward slashes and NFC original text with LF endings. The filename title and generated attachment embeds are added only to the upload. There is no fallback to the legacy upload endpoint.
 
-If the response is lost, reopen Share with the same text, attachment selection and files. NoteManager saves the key before sending and reuses it across restarts. For HTTP 429 or 503, wait for the displayed retry period.
+If the response is lost, reopen Share and choose **Retry original upload**. NoteManager saves the key, original publication text, selected paths and file hashes in local application data before sending. The retry verifies the attachment bytes and leaves later edits in the editor. For HTTP 429 or 503, wait for the displayed retry period. If the original files are unavailable, check the service before explicitly resetting the attempt. A confirmed removal requires clearing the old marker before creating a new link.
 
 Updates send the stored strong `ETag` as `If-Match` on `PUT /sharing/{id}`. If the public copy has changed, compare the linked version with your draft before confirming replacement. This also lets you check whether an interrupted update already succeeded. A missing version or a removed link never triggers an automatic replacement.
 
@@ -563,7 +570,7 @@ While you edit, NoteManager checkpoints the open draft under your local applicat
 
 Markdown files up to 8 MiB can be edited and indexed. Larger files remain listed with a diagnostic when selected, and the rest of the vault remains searchable.
 
-While a note remains open, NoteManager checkpoints edits in local application data. Reopening its vault can restore a draft after an interrupted session. If the saved file changed in the meantime, the draft opens as a save conflict so you can review both versions.
+Older drafts from other sessions remain available in the note’s recovery panel for review. If a checkpoint fails, use **Retry recovery save** or **Export draft** to save a separate copy. A partial search index keeps readable notes searchable and offers **Retry index**.
 
 Markdown files larger than 8 MiB remain listed with a size diagnostic and are skipped by the full-text index. Saving refuses to replace a file with multiple hard links because that would silently separate its filenames.
 

@@ -113,6 +113,44 @@ public sealed class GitSynchronizationService(
         }
 
         var pullBase = ReadRevision(pullBaseResult);
+        GitIndexTransaction.Pending? resume = null;
+        var journal = Path.Combine(state.GitDirectory, "notemanager-sync.json");
+        // Inspect the journal before the normal staging path. A stale live index
+        // is not evidence that the user deliberately staged a reversal.
+        if (GitIndexTransaction.HasPending(journal))
+        {
+            var recoveryFailure = await WithCheckoutLockAsync(async transaction =>
+            {
+                var pending = transaction.ReadPending();
+                if (pending is null)
+                {
+                    return null;
+                }
+
+                var branchFailure = await CheckBranchAsync();
+                var current = await GetBranchTipAsync();
+                if (branchFailure is not null || !current.Succeeded || ReadRevision(current) != pullBase)
+                {
+                    return branchFailure ?? await InterruptAsync("the branch changed during index recovery");
+                }
+
+                resume = transaction.Recover(pending, branchRef, pullBase);
+                if (pending.IsIntegration)
+                {
+                    foreach (var resolution in pending.Resolutions)
+                    {
+                        await log.TryWriteAsync(resolution, CancellationToken.None);
+                    }
+                }
+
+                return null;
+            });
+            if (recoveryFailure is not null)
+            {
+                return recoveryFailure;
+            }
+        }
+
         // Reject prohibited pre-staged paths before taking a recovery snapshot or changing the index.
         var (_, prePullFailure) = await CheckStagedPathsAsync(pullBase);
         if (prePullFailure is not null)
@@ -121,7 +159,9 @@ public sealed class GitSynchronizationService(
         }
 
         IReadOnlyList<string> stagedPaths = [];
-        var localEditTimes = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        var localEditTimes = resume?.EditTimes ?? new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        var fetchedTip = string.Empty;
+        var needsIntegration = false;
         GitSynchronizationIndicators.ReportPulling(context);
         context.ReportStatus("Pulling remote Git changes…");
         var pullFailure = await PullSafelyAsync(pullBase);
@@ -146,6 +186,11 @@ public sealed class GitSynchronizationService(
             || refreshedState.UpstreamRef != state.UpstreamRef)
         {
             return await InterruptAsync("the checked-out branch, worktree, or upstream changed during pull");
+        }
+
+        if (GitIndexTransaction.HasPending(journal))
+        {
+            return await InterruptAsync("an unfinished Git transaction requires recovery before pushing");
         }
 
         var pushSource = await GetBranchTipAsync();
@@ -272,17 +317,20 @@ public sealed class GitSynchronizationService(
                 return interruption;
             }
 
-            var updateTracked = await RunLoggedAsync(
-                context.VaultPath,
-                ["add", "-u", "--", ".", .. excludeGitlinks],
-                cancellationToken, indexPath);
-            if (!updateTracked.Succeeded)
+            if (indexedPaths.StandardOutput.Length > 0)
             {
-                return await FailureAsync(
-                    context,
-                    "Git could not stage tracked path changes",
-                    updateTracked,
-                    cancellationToken);
+                var updateTracked = await RunLoggedAsync(
+                    context.VaultPath,
+                    ["add", "-u", "--", ".", .. excludeGitlinks],
+                    cancellationToken, indexPath);
+                if (!updateTracked.Succeeded)
+                {
+                    return await FailureAsync(
+                        context,
+                        "Git could not stage tracked path changes",
+                        updateTracked,
+                        cancellationToken);
+                }
             }
 
             interruption = await CheckBranchAsync();
@@ -291,24 +339,27 @@ public sealed class GitSynchronizationService(
                 return interruption;
             }
 
-            var addUntracked = await RunLoggedAsync(
-                context.VaultPath,
-                [
-                    "add", "-A", "--", ".",
-                    ":(exclude,glob).*",
-                    ":(exclude,glob)**/.*",
-                    ":(exclude,glob).*/**",
-                    ":(exclude,glob)**/.*/**",
-                    .. excludeGitlinks
-                ],
-                cancellationToken, indexPath);
-            if (!addUntracked.Succeeded)
+            if (SplitNullDelimited(untracked.StandardOutput).Any(path => !ContainsDotPrefixedSegment(path)))
             {
-                return await FailureAsync(
-                    context,
-                    "Git staging failed",
-                    addUntracked,
-                    cancellationToken);
+                var addUntracked = await RunLoggedAsync(
+                    context.VaultPath,
+                    [
+                        "add", "-A", "--", ".",
+                        ":(exclude,glob).*",
+                        ":(exclude,glob)**/.*",
+                        ":(exclude,glob).*/**",
+                        ":(exclude,glob)**/.*/**",
+                        .. excludeGitlinks
+                    ],
+                    cancellationToken, indexPath);
+                if (!addUntracked.Succeeded)
+                {
+                    return await FailureAsync(
+                        context,
+                        "Git staging failed",
+                        addUntracked,
+                        cancellationToken);
+                }
             }
 
             GitSynchronizationResult? stagingFailure;
@@ -363,6 +414,14 @@ public sealed class GitSynchronizationService(
                     }
 
                     var message = $"{commitMessagePrefix} {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}";
+                    var tree = await RunLoggedAsync(context.VaultPath, ["write-tree"], cancellationToken, indexPath);
+                    if (!tree.Succeeded)
+                    {
+                        return await FailureAsync(context, "Git could not verify the staged tree", tree, cancellationToken);
+                    }
+
+                    var transactionRecord = transaction.Begin(branchRef, stagingBase, null, fetchedTip,
+                        needsIntegration ? localEditTimes : [], integration: false, []);
                     var commit = await RunLoggedAsync(
                         context.VaultPath,
                         ["commit", "-m", message],
@@ -372,7 +431,26 @@ public sealed class GitSynchronizationService(
                         return await ReportMutationFailureAsync("Git commit failed", commit, transaction);
                     }
 
-                    transaction.Publish();
+                    var committed = await GetBranchTipAsync();
+                    if (!committed.Succeeded || ReadRevision(committed) == stagingBase)
+                    {
+                        return await InterruptAsync($"Git could not confirm the new commit. Review '{journal}'");
+                    }
+
+                    var tip = ReadRevision(committed);
+                    var identity = await RunLoggedAsync(context.VaultPath,
+                        ["rev-parse", $"{tip}^1", $"{tip}^{{tree}}"], cancellationToken);
+                    if (!identity.Succeeded || !identity.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                            .SequenceEqual([stagingBase, ReadRevision(tree)]))
+                    {
+                        return await InterruptAsync($"The automatic commit did not match the prepared tree. Review '{journal}'");
+                    }
+
+                    transaction.Complete(transactionRecord, tip);
+                    if (needsIntegration)
+                    {
+                        await log.TryWriteAsync($"Retained local edit times for integration of {tip} and {fetchedTip}.", CancellationToken.None);
+                    }
                 }
             }
 
@@ -503,6 +581,12 @@ public sealed class GitSynchronizationService(
                 }
 
                 var upstreamRevision = ReadRevision(upstream);
+                fetchedTip = upstreamRevision;
+                if (resume is not null && resume.Upstream != upstreamRevision)
+                {
+                    return await InterruptAsync($"the upstream changed during an unfinished integration. Review '{journal}'");
+                }
+
                 var mergeBase = await RunLoggedAsync(context.VaultPath,
                     ["merge-base", "--all", localRevision, upstreamRevision], cancellationToken);
                 if (!mergeBase.Succeeded)
@@ -512,6 +596,7 @@ public sealed class GitSynchronizationService(
 
                 var commonRevisions = mergeBase.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
                 var alreadyIntegrated = commonRevisions.Contains(upstreamRevision, StringComparer.Ordinal);
+                needsIntegration = !alreadyIntegrated;
                 var fastForward = commonRevisions.Contains(localRevision, StringComparer.Ordinal);
                 context.ReportStatus("Checking incoming Git changes…");
                 var branchFailure = await CheckBranchAsync();
@@ -540,10 +625,15 @@ public sealed class GitSynchronizationService(
                     }
                 }
 
-                var stagingFailure = await StageLocalChangesAsync(localRevision);
-                if (stagingFailure is not null)
+                // The interrupted cycle already committed the captured working copy.
+                // Re-staging could give a different revision its predecessor's timestamps.
+                if (resume is null)
                 {
-                    return stagingFailure;
+                    var stagingFailure = await StageLocalChangesAsync(localRevision);
+                    if (stagingFailure is not null)
+                    {
+                        return stagingFailure;
+                    }
                 }
 
                 if (!alreadyIntegrated)
@@ -556,6 +646,11 @@ public sealed class GitSynchronizationService(
                     }
 
                     var localTip = ReadRevision(current);
+                    if (resume is not null && localTip != resume.Target)
+                    {
+                        return await InterruptAsync("the local tip changed during recovery");
+                    }
+
                     var mergeFailure = await IntegrateAsync(
                         localTip, upstreamRevision, fastForward && localTip == localRevision);
                     if (mergeFailure is not null)
@@ -617,7 +712,7 @@ public sealed class GitSynchronizationService(
                 }
             }
 
-            var failure = await WithCheckoutLockAsync(transaction => ApplyIntegrationAsync(transaction, localTip, target));
+            var failure = await WithCheckoutLockAsync(transaction => ApplyIntegrationAsync(transaction, localTip, target, resolutions));
             if (failure is not null)
             {
                 return failure;
@@ -637,7 +732,7 @@ public sealed class GitSynchronizationService(
         }
 
         async Task<GitSynchronizationResult?> ApplyIntegrationAsync(
-            GitIndexTransaction transaction, string localTip, string target)
+            GitIndexTransaction transaction, string localTip, string target, IReadOnlyList<string> resolutions)
         {
             var indexPath = transaction.TemporaryIndexPath;
             var branchFailure = await CheckBranchAsync();
@@ -666,6 +761,8 @@ public sealed class GitSynchronizationService(
             }
 
             context.ReportStatus("Applying the Git fast-forward…");
+            var transactionRecord = transaction.Begin(branchRef, localTip, target, fetchedTip,
+                localEditTimes, integration: true, resolutions.ToArray());
             var integration = await RunLoggedAsync(context.VaultPath,
                 ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", target], cancellationToken, indexPath);
             if (!integration.Succeeded)
@@ -673,21 +770,28 @@ public sealed class GitSynchronizationService(
                 return await ReportMutationFailureAsync("Git pull failed", integration, transaction);
             }
 
-            transaction.Publish();
+            var applied = await GetBranchTipAsync();
+            if (!applied.Succeeded || ReadRevision(applied) != target)
+            {
+                return await InterruptAsync($"Git could not confirm the applied revision. Review '{journal}'");
+            }
+
+            var appliedTree = await RunLoggedAsync(context.VaultPath, ["write-tree"], cancellationToken, indexPath);
+            var expectedTree = await RunLoggedAsync(context.VaultPath, ["rev-parse", $"{target}^{{tree}}"], cancellationToken);
+            if (!appliedTree.Succeeded || !expectedTree.Succeeded || ReadRevision(appliedTree) != ReadRevision(expectedTree))
+            {
+                return await InterruptAsync($"The applied Git index does not match the integrated revision. Review '{journal}'");
+            }
+
+            transaction.Complete(transactionRecord, target);
             return null;
         }
 
         Task<GitSynchronizationResult> ReportMutationFailureAsync(string operation, GitCommandResult result, GitIndexTransaction transaction)
         {
-            if (result.TimedOut || result.WasCancelled)
-            {
-                // A stopped external process can have applied the branch or worktree mutation
-                // without returning a successful exit. Leave the associated index for inspection.
-                transaction.RetainTemporaryIndex();
-                operation += $" (recovery index: '{transaction.TemporaryIndexPath}')";
-            }
-
-            return FailureAsync(context, operation, result, cancellationToken);
+            // Even a nonzero exit can follow a ref or worktree mutation.
+            return FailureAsync(context, $"{operation} (recovery index: '{transaction.TemporaryIndexPath}', record: '{journal}')",
+                result, cancellationToken);
         }
 
         async Task<GitSynchronizationResult?> WithCheckoutLockAsync(
@@ -698,7 +802,7 @@ public sealed class GitSynchronizationService(
                 using var transaction = new GitIndexTransaction(state.GitDirectory);
                 return await operation(transaction);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
             {
                 return await InterruptAsync($"Git could not update the checked-out index in '{state.GitDirectory}': {exception.Message}");
             }
@@ -910,7 +1014,15 @@ public sealed class GitSynchronizationService(
         CancellationToken cancellationToken,
         string? indexPath = null)
     {
-        var result = await runner.RunWithIndexAsync(repositoryPath, arguments, indexPath, cancellationToken);
+        GitCommandResult result;
+        try
+        {
+            result = await runner.RunWithIndexAsync(repositoryPath, arguments, indexPath, cancellationToken);
+        }
+        catch (InvalidDataException exception)
+        {
+            result = new GitCommandResult(2, string.Empty, exception.Message, TimeSpan.Zero, false, false);
+        }
         var command = string.Join(' ', arguments.Select(SanitizeArgument));
         var standardError = result.StandardError.Trim();
         var detail = result switch

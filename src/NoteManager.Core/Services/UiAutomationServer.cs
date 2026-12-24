@@ -13,6 +13,8 @@ public sealed class UiAutomationServer : IDisposable
     private const string ShowPluginsCommand = "show-plugins";
     private const string ShowPdfPickerCommand = "show-pdf-picker";
 
+    private const int MaximumCommandBytes = 128 * 1024;
+    internal TimeSpan ClientTimeout { get; init; } = TimeSpan.FromSeconds(2);
     private readonly string _pipeName;
     private readonly Func<string, CancellationToken, Task> _changeFolder;
     private readonly Func<string, CancellationToken, Task>? _importPdf;
@@ -64,7 +66,8 @@ public sealed class UiAutomationServer : IDisposable
             throw new InvalidOperationException("The folder automation server is already running.");
         }
 
-        _listenerTask = Task.Run(() => ListenAsync(_cancellation.Token));
+        var token = _cancellation.Token;
+        _listenerTask = Task.Run(() => ListenAsync(token));
     }
 
     private async Task ListenAsync(CancellationToken cancellationToken)
@@ -79,9 +82,18 @@ public sealed class UiAutomationServer : IDisposable
             {
                 return;
             }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // A stalled client owns only its connection.
+            }
             catch (IOException) when (!cancellationToken.IsCancellationRequested)
             {
                 await Task.Delay(100, cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                new ApplicationActivityLog().TryWriteOperationFailure("Automation listener", exception);
+                return;
             }
         }
     }
@@ -96,18 +108,21 @@ public sealed class UiAutomationServer : IDisposable
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         await server.WaitForConnectionAsync(cancellationToken);
 
-        using var reader = new StreamReader(server);
-        var command = await reader.ReadLineAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(command))
-        {
-            return;
-        }
-
         string response;
         try
         {
+            var command = await ReadCommandAsync(server, cancellationToken);
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return;
+            }
+
             await ExecuteCommandAsync(command, cancellationToken);
             response = "OK";
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception exception)
         {
@@ -115,8 +130,40 @@ public sealed class UiAutomationServer : IDisposable
         }
 
         var responseBytes = Encoding.UTF8.GetBytes(response + "\n");
-        await server.WriteAsync(responseBytes, cancellationToken);
-        await server.FlushAsync(cancellationToken);
+        using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        writeDeadline.CancelAfter(ClientTimeout);
+        await server.WriteAsync(responseBytes, writeDeadline.Token);
+        await server.FlushAsync(writeDeadline.Token);
+    }
+
+    private async Task<string?> ReadCommandAsync(Stream stream, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(ClientTimeout);
+        using var line = new MemoryStream();
+        var buffer = new byte[4096];
+        while (true)
+        {
+            var count = await stream.ReadAsync(buffer, deadline.Token);
+            if (count == 0)
+            {
+                return null;
+            }
+
+            var newline = Array.IndexOf(buffer, (byte)'\n', 0, count);
+            var length = newline < 0 ? count : newline;
+            if (line.Length + length > MaximumCommandBytes)
+            {
+                throw new InvalidDataException("The automation command is too long.");
+            }
+
+            line.Write(buffer, 0, length);
+            if (newline >= 0)
+            {
+                return new UTF8Encoding(false, true).GetString(line.GetBuffer(), 0, (int)line.Length)
+                    .TrimStart('\uFEFF').TrimEnd('\r');
+            }
+        }
     }
 
     private async Task ExecuteCommandAsync(

@@ -17,7 +17,7 @@ internal static class PluginFileLock
         }
     }
 
-    private static bool IsSharingContention(IOException exception)
+    internal static bool IsSharingContention(IOException exception)
     {
         var nativeError = exception.InnerException is Win32Exception native
             ? native.NativeErrorCode

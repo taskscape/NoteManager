@@ -4,11 +4,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using NoteManager.App.Services;
+using NoteManager.Plugins;
 
 namespace NoteManager.Plugin.Infostacker;
 
-// Keep retry keys and version tags outside the vault. The location, not the
-// text of a particular revision, identifies the publication across edits.
+// A path locates the record. A verified save or a marker establishes continuity
+// before the client can reuse a previous publication's conditional update.
 internal sealed class InfostackerPublicationStore(Uri endpoint, string? directory)
 {
     private readonly ConcurrentDictionary<string, PublicationState> _memory = new();
@@ -19,7 +20,24 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
            && !tag.IsWeak && tag.Tag != "*" && tag.Tag.Length > 2;
 
     public string Location(string notePath)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint.AbsoluteUri + "\0" + notePath)));
+    {
+        var path = Path.GetFullPath(notePath);
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+        {
+            // Recover the actual spelling without collapsing distinct case-sensitive entries.
+            var folder = Path.GetDirectoryName(path)!;
+            var name = Path.GetFileName(path);
+            if (File.Exists(path))
+            {
+                var spelling = Directory.EnumerateFiles(folder)
+                    .FirstOrDefault(candidate => Path.GetFileName(candidate).Equals(name, StringComparison.OrdinalIgnoreCase)
+                        && FileSystemPathIdentity.AreSameFilePath(path, candidate));
+                path = spelling ?? path;
+            }
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint.AbsoluteUri + "\0" + path)));
+    }
 
     public IDisposable Acquire(string location)
     {
@@ -34,15 +52,22 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
             if (directory is not null)
             {
                 Directory.CreateDirectory(directory);
-                handle = File.Open(Path.Combine(directory, location + ".lock"),
-                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                try
+                {
+                    handle = File.Open(Path.Combine(directory, location + ".lock"),
+                        FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException exception) when (PluginFileLock.IsSharingContention(exception))
+                {
+                    throw Busy(exception);
+                }
             }
             return new Lease(handle, () => _active.TryRemove(location, out _));
         }
-        catch (IOException exception)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             _active.TryRemove(location, out _);
-            throw Busy(exception);
+            throw new PublishingException($"Cannot access the local publication record in '{directory}'. {exception.Message}", exception);
         }
         catch
         {
@@ -58,14 +83,32 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
     {
         public void Dispose()
         {
-            handle?.Dispose();
-            release();
+            try
+            {
+                handle?.Dispose();
+            }
+            finally
+            {
+                release();
+            }
         }
     }
 
     public PublicationState Read(string location, InfostackerNote note)
     {
         var saved = ReadLocal(location);
+        if (saved.Removed)
+        {
+            if (note.PublishedId == saved.Id && saved.Id is not null
+                || note.PendingKey is not null && note.PendingKey.Equals(saved.Key, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new PublishingException(
+                    "This publication was removed. Remove its old marker and reopen Share to create a new link.")
+                    { PublicationRemoved = true };
+            }
+
+            return note.PublishedId is { } replacement ? new(Id: replacement) : new();
+        }
         if (note.PublishedId is { } id && saved.Id is null)
         {
             // A synced device may have finished our pending publication.
@@ -80,7 +123,7 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
         return saved.Key is null && note.PendingKey is not null ? new(Key: note.PendingKey) : saved;
     }
 
-    private PublicationState ReadLocal(string location)
+    internal PublicationState ReadLocal(string location)
     {
         if (directory is null)
         {
@@ -93,9 +136,14 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
                 FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             var saved = JsonSerializer.Deserialize<PublicationState>(stream);
             if (saved is null || saved.Id == Guid.Empty
+                || saved.Original is { } original && (saved.PendingHash is null || original.Markdown is null
+                    || original.Fingerprint is not { Length: 64 } || original.Attachments is null
+                    || original.Attachments.Any(file => file is null || string.IsNullOrWhiteSpace(file.RelativePath)
+                        || string.IsNullOrWhiteSpace(file.UploadName) || file.ContentHash is not { Length: 64 }))
                 || saved.ETag is not null && !IsStrongTag(saved.ETag)
                 || saved.Key is not null && (saved.Key.Length != 32 || !saved.Key.All(char.IsAsciiHexDigit))
-                || saved.Id is null && (saved.Key is null || saved.PendingHash is not { Length: 64 } || saved.ETag is not null)
+                || !saved.Removed && saved.Id is null && (saved.Key is null || saved.PendingHash is not { Length: 64 } || saved.ETag is not null)
+                || saved.Removed && saved.Id is null && saved.Key is null
                 || saved.Id is not null && saved.PendingHash is not null)
             {
                 throw new JsonException();
@@ -135,7 +183,7 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
             return;
         }
 
-        var temporary = path + ".tmp";
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         using (var stream = File.Open(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
         {
             JsonSerializer.Serialize(stream, state);

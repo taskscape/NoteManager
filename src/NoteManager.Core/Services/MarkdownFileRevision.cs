@@ -20,7 +20,7 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
 
     public static async Task<MarkdownFileRevision> ReadAsync(string path, CancellationToken cancellationToken)
     {
-        await using var stream = VaultRegularFile.OpenRead(path, asynchronous: true);
+        await using var stream = VaultRegularFile.OpenRead(path, asynchronous: true, share: FileShare.Read | FileShare.Delete);
         var length = stream.Length;
         CheckSize(length);
 
@@ -39,7 +39,8 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
 
     internal static byte[] ReadBytes(string path)
     {
-        using var stream = VaultRegularFile.OpenRead(path);
+        // A background index read can finish on the old handle during an atomic save.
+        using var stream = VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
         var length = stream.Length;
         CheckSize(length);
 

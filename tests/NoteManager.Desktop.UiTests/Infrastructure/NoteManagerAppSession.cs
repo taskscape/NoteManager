@@ -241,11 +241,44 @@ internal sealed class NoteManagerAppSession : IDisposable
             $"{expectedCount:N0} notes");
 
     public void WaitForDisplayedNoteItems(int expectedCount)
-        => UiWait.Until(
-            () => WaitForByAutomationId("NotesList")
-                .AsListBox()
-                .Items.Length == expectedCount,
-            $"notes list to contain {expectedCount:N0} items");
+    {
+        var list = WaitForByAutomationId("NotesList").AsListBox();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        AutomationElement? pageUp = null;
+        try
+        {
+            UiWait.Until(() =>
+            {
+                var items = list.Items;
+                if (items.Length == expectedCount)
+                    return true;
+
+                // Avalonia only exposes realized rows to UI Automation. On smaller displays
+                // verify the distinct fixture notes across pages once the count has settled.
+                if (items.Length > expectedCount || items.Length == 0 ||
+                    WaitForByAutomationId("VisibleNoteCountText").Name != $"{expectedCount:N0} notes")
+                    return false;
+
+                seen.UnionWith(items.Select(item => item.Name));
+                if (seen.Count == expectedCount)
+                    return true;
+
+                var pageDown = list.FindFirstDescendant(cf => cf.ByAutomationId("PART_PageDownButton"));
+                if (pageDown?.IsEnabled == true)
+                {
+                    pageUp = list.FindFirstDescendant(cf => cf.ByAutomationId("PART_PageUpButton"));
+                    pageDown.AsButton().Invoke();
+                }
+                return false;
+            }, $"notes list to contain {expectedCount:N0} items");
+        }
+        finally
+        {
+            // Return to the first page so subsequent selection checks can see the same rows.
+            if (pageUp?.IsEnabled == true)
+                pageUp.AsButton().Invoke();
+        }
+    }
 
     public void WaitForNoSearchResults()
         => WaitForElementText("NoSearchResultsText", "No notes found");

@@ -8,7 +8,7 @@ internal static class PluginProcessCompletion
     public static async Task<(string StandardOutput, string StandardError, bool WasCancelled, bool TimedOut)> WaitAsync(
         Process process,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int outputLimit = 1024 * 1024)
     {
         using var timeoutCancellation = new CancellationTokenSource(timeout);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
@@ -16,8 +16,8 @@ internal static class PluginProcessCompletion
             timeoutCancellation.Token);
         using var stdout = process.StandardOutput;
         using var stderr = process.StandardError;
-        var standardOutput = stdout.ReadToEndAsync(deadline.Token);
-        var standardError = stderr.ReadToEndAsync(deadline.Token);
+        var standardOutput = ReadBoundedAsync(stdout, outputLimit, keepTail: false, deadline.Token);
+        var standardError = ReadBoundedAsync(stderr, 64 * 1024, keepTail: true, deadline.Token);
         var completion = Task.WhenAll(
             process.WaitForExitAsync(deadline.Token),
             standardOutput,
@@ -26,7 +26,12 @@ internal static class PluginProcessCompletion
         try
         {
             await completion.WaitAsync(deadline.Token);
-            return (standardOutput.Result, standardError.Result, false, false);
+            if (standardOutput.Result.Overflow)
+            {
+                throw new InvalidDataException("The plugin command exceeded its output limit. Its incomplete result was discarded.");
+            }
+
+            return (standardOutput.Result.Text, standardError.Result.Text, false, false);
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
@@ -37,11 +42,42 @@ internal static class PluginProcessCompletion
             _ = ObserveCompletionAsync(completion);
             await TryStopAsync(process);
             return (
-                standardOutput.IsCompletedSuccessfully ? standardOutput.Result : string.Empty,
-                standardError.IsCompletedSuccessfully ? standardError.Result : string.Empty,
+                standardOutput.IsCompletedSuccessfully ? standardOutput.Result.Text : string.Empty,
+                standardError.IsCompletedSuccessfully ? standardError.Result.Text : string.Empty,
                 wasCancelled,
                 !wasCancelled);
         }
+    }
+
+    internal static async Task<(string Text, bool Overflow)> ReadBoundedAsync(
+        TextReader reader, int limit, bool keepTail, CancellationToken token)
+    {
+        var buffer = new char[8192];
+        var text = new System.Text.StringBuilder();
+        var overflow = false;
+        int count;
+        while ((count = await reader.ReadAsync(buffer, token)) != 0)
+        {
+            // Keep draining both pipes even after overflow so the child cannot block on a full pipe.
+            if (text.Length + count > limit)
+            {
+                overflow = true;
+                if (!keepTail)
+                {
+                    text.Clear();
+                    continue;
+                }
+
+                text.Remove(0, Math.Min(text.Length, text.Length + count - limit));
+            }
+
+            if (!overflow || keepTail)
+            {
+                text.Append(buffer, Math.Max(0, count - limit), Math.Min(count, limit));
+            }
+        }
+
+        return (text.ToString(), overflow);
     }
 
     private static async Task ObserveCompletionAsync(Task completion) =>

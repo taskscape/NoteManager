@@ -113,6 +113,10 @@ that a new scan completes without rewriting the edited Markdown.
 
 Place the InfostackerService checkout beside NoteManager or set
 `NOTEMANAGER_INFOSTACKER_SERVICE` to the directory containing `Infostacker.csproj`.
+Use a service revision that implements `POST /sharing/publish`, idempotency
+keys, note fingerprints and conditional updates. The older upload-only
+controller returns HTTP 405 for these tests. The compatible service revision
+`72104f3` includes the required protocol.
 Run the scenario from the NoteManager root with an unlocked Windows desktop.
 
 ```powershell

@@ -293,6 +293,55 @@ public sealed class DocumentConversionServiceTests
         Assert.StartsWith("converted content", File.ReadAllText(Path.ChangeExtension(unaffected, ".md")));
     }
 
+    [Theory]
+    [InlineData("<!-- unfinished")]
+    [InlineData("<pre>unfinished")]
+    [InlineData("> ```\n> unfinished")]
+    public async Task ConvertPendingAsync_UnfinishedMarkupKeepsAnActiveMarkerAfterRename(string unfinished)
+    {
+        using var folder = new TemporaryFolder();
+        File.WriteAllText(Path.Combine(folder.Path, "report.pdf"), "pdf");
+        var context = CreateContext(folder.Path);
+        var runner = new StubRunner((_, output) =>
+        {
+            File.WriteAllText(output, "extracted\n\n" + unfinished, Encoding.Unicode);
+            return SuccessResult();
+        });
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+        var first = await service.ConvertPendingAsync(context);
+        Assert.Equal(1, first.Converted);
+        var renamed = Path.Combine(folder.Path, "renamed.md");
+        File.Move(Path.Combine(folder.Path, "report.md"), renamed);
+        var text = File.ReadAllText(renamed);
+        Assert.EndsWith(unfinished, text);
+        Assert.Equal(["report.pdf"], MarkdownMetadataParser.ParseDocumentConversionSourceReferences(text));
+        Assert.Equal(["./report.pdf"], MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(text));
+        Assert.Equal(0, (await service.ConvertPendingAsync(context)).Converted);
+    }
+
+    [Fact]
+    public async Task ConvertPendingAsync_RejectsOversizedTextAndContinues()
+    {
+        using var folder = new TemporaryFolder();
+        using (var large = File.Create(Path.Combine(folder.Path, "large.txt")))
+        {
+            large.SetLength(64L * 1024 * 1024 + 1);
+        }
+
+        File.WriteAllText(Path.Combine(folder.Path, "valid.txt"), "valid");
+        var context = CreateContext(folder.Path);
+        var runner = new StubRunner((input, output) =>
+        {
+            Assert.Equal("valid.txt", Path.GetFileName(input));
+            File.WriteAllText(output, "converted");
+            return SuccessResult();
+        });
+        var result = await new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new())
+            .ConvertPendingAsync(context);
+        Assert.Equal(1, result.Failures);
+        Assert.Equal(1, result.Converted);
+    }
+
     [Fact]
     public async Task ConvertPendingAsync_AppendsOriginalPdfEmbedAfterExtractedText()
     {

@@ -98,6 +98,11 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
     {
         var note = InfostackerNote.Parse(markdown);
         var state = _publications.Read(_publications.Location(Path.GetFullPath(notePath)), note);
+        if (state.Id is not null && state.ETag is not null)
+        {
+            state = CheckBinding(state, note, notePath, MarkdownFileRevision.Read(notePath));
+        }
+
         return (state, note.PublishedId is not null);
     }
 
@@ -147,7 +152,8 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
 
         try
         {
-            var source = (await MarkdownFileRevision.ReadAsync(notePath, operationToken).ConfigureAwait(false)).Content;
+            var revision = await MarkdownFileRevision.ReadAsync(notePath, operationToken).ConfigureAwait(false);
+            var source = revision.Content;
             if (review is not null && !string.Equals(source, review.Markdown, StringComparison.Ordinal))
             {
                 throw new PublishingException(
@@ -157,7 +163,14 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
             var note = InfostackerNote.Parse(source);
             var location = _publications.Location(notePath);
             using var lease = _publications.Acquire(location);
-            var state = _publications.Read(location, note);
+            var state = CheckBinding(_publications.Read(location, note), note, notePath, revision);
+            if (state.RequiresConfirmation && review?.ConfirmedVersion is null)
+            {
+                throw new PublishingException("The note’s identity changed. Review the existing public link before replacing it.");
+            }
+
+            CheckRetryTime(state);
+            state = Bind(state, notePath, revision);
             if (review?.Publication is { } reviewedPublication
                 && (reviewedPublication.Id != state.Id || reviewedPublication.ETag != state.ETag
                     || reviewedPublication.Key is not null && reviewedPublication.Key != state.Key))
@@ -168,7 +181,16 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
             {
                 // A marker from another device establishes identity, not permission
                 // to overwrite whatever is currently published.
-                var version = await GetVersionAsync(existingId, operationToken).ConfigureAwait(false);
+                PublicationVersion version;
+                try
+                {
+                    version = await GetVersionAsync(existingId, operationToken).ConfigureAwait(false);
+                }
+                catch (PublishingException exception) when (exception.PublicationRemoved)
+                {
+                    RememberRemoval(location, state, note.PendingKey);
+                    throw;
+                }
                 _publications.Save(location, state with { ETag = version.ETag });
                 return version.Url;
             }
@@ -199,6 +221,7 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
                 new StringContent(publishedMarkdown, Encoding.UTF8),
                 "markdown");
             var attemptParts = new List<string> { _baseUri.AbsoluteUri, publishedMarkdown };
+            var selected = new List<PendingAttachment>();
 
             for (var index = 0; index < attachments.Length; index++)
             {
@@ -213,13 +236,7 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
                 try
                 {
                     using var input = OpenAttachment(rootPath, attachment.ResolvedPath!);
-                    snapshot = new FileStream(
-                        Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
-                        FileMode.CreateNew,
-                        FileAccess.ReadWrite,
-                        FileShare.None,
-                        AttachmentBufferSize,
-                        FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                    snapshot = CreateSnapshot();
                     var (hash, length) = await ReadAttachmentAsync(
                         input, remainingBytes, snapshot, operationToken).ConfigureAwait(false);
                     if (hash != manifest[index].ContentHash)
@@ -236,6 +253,7 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
                     snapshot = null; // The multipart content owns the verified snapshot from here.
                     attemptParts.Add(uploadName);
                     attemptParts.Add(hash);
+                    selected.Add(new(Path.GetRelativePath(rootPath, attachment.ResolvedPath!), uploadName, hash));
                 }
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException)
@@ -254,9 +272,11 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
                 CheckUploadSize(MaximumUploadBytes - lengthWithHeaders);
             }
             operationToken.ThrowIfCancellationRequested();
+            var fingerprint = note.Fingerprint(rootPath, notePath);
             using var request = state.Id is { } id
                 ? UpdateRequest(id, state.ETag, review?.ConfirmedVersion)
-                : PublishRequest(location, state, GetAttemptKey(attemptParts), note.Fingerprint(rootPath, notePath));
+                : PublishRequest(location, state, GetAttemptKey(attemptParts), fingerprint,
+                    new PendingUpload(publishedMarkdown, fingerprint, selected.ToArray()));
             request.Content = form;
             return await SendPublicationAsync(request, location, state, note.PendingKey, operationToken, cancellationToken)
                 .ConfigureAwait(false);

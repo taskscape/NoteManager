@@ -77,6 +77,11 @@
                      Foreground="{DynamicResource AccentTextBrush}"
                      Text="{Binding ShareStatusText}"
                      TextWrapping="Wrap" />
+          <StackPanel Spacing="6" IsVisible="{Binding CanRecoverPublication}">
+            <Button Content="Retry original upload" Click="RetryOriginal_OnClick" />
+          </StackPanel>
+          <Button Content="Start a new link…" IsVisible="{Binding CanRetirePublication}"
+                  Click="RetirePublication_OnClick" />
           <StackPanel Spacing="6" IsVisible="{Binding ShowExistingLink}">
             <TextBox AutomationProperties.Name="Current public version"
                      IsReadOnly="True"

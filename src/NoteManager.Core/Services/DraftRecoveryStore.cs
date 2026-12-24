@@ -7,20 +7,24 @@ namespace NoteManager.App.Services;
 internal sealed class DraftRecoveryStore : IDisposable
 {
     private const int MaximumCheckpointBytes = 128 * 1024 * 1024;
+    private readonly int _maximumBytes;
+    internal string? ReadWarning { get; private set; }
     private readonly Lock _writeLock = new();
     private readonly string _root;
     private readonly string _session = Guid.NewGuid().ToString("N");
     private FileStream? _ownerLock;
     private bool _disposed;
 
-    internal DraftRecoveryStore(string? root = null)
+    internal DraftRecoveryStore(string? root = null, int maximumBytes = MaximumCheckpointBytes)
     {
+        _maximumBytes = maximumBytes;
         _root = root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "NoteManager", "Drafts");
     }
 
     internal IReadOnlyList<StoredDraft> ReadVault(string vaultPath)
     {
+        ReadWarning = null;
         var folder = GetVaultFolder(vaultPath);
         if (!Directory.Exists(folder))
         {
@@ -42,8 +46,18 @@ internal sealed class DraftRecoveryStore : IDisposable
             try
             {
                 using var input = VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
-                if (input.Length > MaximumCheckpointBytes)
+                if (input.Length > _maximumBytes)
                 {
+                    ReadWarning = $"An oversized draft needs manual recovery at '{path}'.";
+                    continue;
+                }
+
+                var hash = SHA256.HashData(input);
+                input.Position = 0;
+                if (File.Exists(Marker(path, hash, "resolved")))
+                {
+                    input.Dispose();
+                    CleanupResolved(path, hash);
                     continue;
                 }
 
@@ -53,6 +67,7 @@ internal sealed class DraftRecoveryStore : IDisposable
                     || !FileSystemPathIdentity.AreSameDirectoryPath(draft.VaultPath, vaultPath)
                     || !Path.GetExtension(draft.NotePath).Equals(".md", StringComparison.OrdinalIgnoreCase))
                 {
+                    ReadWarning = $"An invalid draft needs manual recovery at '{path}'.";
                     continue;
                 }
 
@@ -63,18 +78,43 @@ internal sealed class DraftRecoveryStore : IDisposable
                     continue;
                 }
 
-                input.Position = 0;
-                drafts.Add(new StoredDraft(path, SHA256.HashData(input),
-                    draft with { VaultPath = vaultPath, NotePath = Path.GetFullPath(relative, vaultPath) }));
+                drafts.Add(new StoredDraft(path, hash,
+                    draft with { VaultPath = vaultPath, NotePath = Path.GetFullPath(relative, vaultPath) })
+                {
+                    ReviewOnly = File.Exists(Marker(path, hash, "review"))
+                });
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                 or JsonException or ArgumentException or NotSupportedException)
             {
-                // A damaged checkpoint must not prevent opening other notes or checking other drafts.
+                ReadWarning = $"Could not read the draft at '{path}'. {exception.Message}";
             }
         }
 
-        return drafts.OrderByDescending(item => item.Draft.UpdatedAt).ToArray();
+        var ordered = drafts.OrderByDescending(item => item.Draft.UpdatedAt).ToArray();
+        var firstByPath = new HashSet<string>(StringComparer.Ordinal);
+        for (var index = 0; index < ordered.Length; index++)
+        {
+            var draft = ordered[index];
+            if (draft.ReviewOnly || firstByPath.Add(draft.Draft.NotePath))
+            {
+                continue;
+            }
+
+            // An older session remains available for review after the newest draft is saved.
+            // Bind the marker to the bytes so a later revision at the same path can recover.
+            try
+            {
+                WriteMarker(Marker(draft.Path, draft.Hash, "review"));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                ReadWarning = $"Could not record the competing draft at '{draft.Path}'. {exception.Message}";
+            }
+            ordered[index] = draft with { ReviewOnly = true };
+        }
+
+        return ordered;
     }
 
     internal void Write(RecoveryDraft draft, CancellationToken cancellationToken)
@@ -83,6 +123,7 @@ internal sealed class DraftRecoveryStore : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
+            CheckTextBudget(draft, cancellationToken);
             Directory.CreateDirectory(_root);
             _ownerLock ??= new FileStream(GetOwnerPath(_session), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             var destination = GetSessionPath(draft.VaultPath, draft.NotePath);
@@ -105,7 +146,14 @@ internal sealed class DraftRecoveryStore : IDisposable
 
                 using (var stream = new FileStream(stagedPath, options))
                 {
-                    JsonSerializer.Serialize(stream, draft);
+                    // Bound the encoded JSON, including escaping, before replacing the known-good copy.
+                    using var writer = new Utf8JsonWriter(stream);
+                    JsonSerializer.Serialize(writer, draft);
+                    writer.Flush();
+                    if (stream.Length > _maximumBytes)
+                    {
+                        throw new DraftTooLargeException();
+                    }
                     stream.Flush(flushToDisk: true);
                 }
 
@@ -126,6 +174,32 @@ internal sealed class DraftRecoveryStore : IDisposable
         }
     }
 
+    private void CheckTextBudget(RecoveryDraft draft, CancellationToken token)
+    {
+        // Preflight large strings in small pieces. A single JSON string can expand
+        // sixfold and otherwise force the serializer to allocate a huge buffer.
+        long bytes = 0;
+        foreach (var text in new[] { draft.Markdown, draft.Baseline })
+        {
+            for (var start = 0; start < text.Length;)
+            {
+                token.ThrowIfCancellationRequested();
+                var length = Math.Min(8192, text.Length - start);
+                if (start + length < text.Length && char.IsHighSurrogate(text[start + length - 1]))
+                {
+                    length--;
+                }
+
+                bytes += JsonEncodedText.Encode(text.AsSpan(start, length)).EncodedUtf8Bytes.Length;
+                if (bytes > _maximumBytes)
+                {
+                    throw new DraftTooLargeException();
+                }
+                start += length;
+            }
+        }
+    }
+
     internal void Discard(string vaultPath, string notePath, StoredDraft? loaded)
     {
         lock (_writeLock)
@@ -133,14 +207,52 @@ internal sealed class DraftRecoveryStore : IDisposable
             var own = GetSessionPath(vaultPath, notePath);
             if (File.Exists(own))
             {
-                File.Delete(own);
+                using var input = VaultRegularFile.OpenRead(own, share: FileShare.Read | FileShare.Delete);
+                var hash = SHA256.HashData(input);
+                input.Dispose();
+                Resolve(own, hash);
             }
-            if (loaded is not null && File.Exists(loaded.Path))
+
+            if (loaded is not null)
             {
-                // Another open instance may have checkpointed more edits after we read its draft.
-                // Only discard the exact checkpoint that was reviewed in this instance.
-                AtomicNoteFile.DeleteIfUnchanged(loaded.Path, loaded.Hash, File.Delete);
+                Resolve(loaded.Path, loaded.Hash);
             }
+        }
+    }
+
+    private static string Marker(string path, byte[] hash, string kind)
+        => $"{path}.{Convert.ToHexString(hash)}.{kind}";
+
+    private static void WriteMarker(string marker)
+    {
+        using var stream = new FileStream(marker, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+        stream.Flush(flushToDisk: true);
+    }
+
+    internal static void Resolve(string path, byte[] hash)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        // A locked JSON file can outlive a successful save. Record the decision
+        // first so reopening cannot silently revive that exact checkpoint.
+        WriteMarker(Marker(path, hash, "resolved"));
+        CleanupResolved(path, hash);
+    }
+
+    private static void CleanupResolved(string path, byte[] hash)
+    {
+        try
+        {
+            AtomicNoteFile.DeleteIfUnchanged(path, hash, File.Delete);
+            File.Delete(Marker(path, hash, "review"));
+            File.Delete(Marker(path, hash, "resolved"));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Retry on the next read. A changed checkpoint has a different hash.
         }
     }
 
@@ -200,7 +312,13 @@ internal sealed class DraftRecoveryStore : IDisposable
 
     private static string HashPath(string path) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)));
 
-    internal sealed record StoredDraft(string Path, byte[] Hash, RecoveryDraft Draft);
+    internal sealed record StoredDraft(string Path, byte[] Hash, RecoveryDraft Draft)
+    {
+        internal bool ReviewOnly { get; init; }
+    }
+
+    internal sealed class DraftTooLargeException()
+        : IOException("This draft exceeds the recovery size limit. Export the text to keep a separate copy.");
 
     internal sealed record RecoveryDraft(string VaultPath, string NotePath, string Markdown, string Baseline,
         byte[] BaselineHash, int CodePage, bool HasPreamble, DateTimeOffset UpdatedAt)

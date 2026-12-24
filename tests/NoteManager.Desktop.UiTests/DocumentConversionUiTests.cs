@@ -40,6 +40,8 @@ internal sealed class DocumentConversionUiTests : UiTestBase
         var status = app.WaitForByAutomationId("StatusText");
         UiWait.Until(() =>
         {
+            // Worker callback errors surface through the import handler before conversion starts.
+            Assert.That(status.Name, Does.Not.StartWith("Could not import or convert PDFs"));
             Assert.That(status.Name, Does.Not.StartWith("Document conversion failed"));
             return File.Exists(markdown);
         }, "DOC2MD to publish the converted note", TimeSpan.FromSeconds(60));

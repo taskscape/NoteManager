@@ -114,7 +114,9 @@ public sealed class GitProcessRunner(
                 false);
         }
 
-        var completion = await PluginProcessCompletion.WaitAsync(process, timeout, cancellationToken);
+        // Reject incomplete path listings before staging or resolving a conflict.
+        var completion = await PluginProcessCompletion.WaitAsync(process, timeout, cancellationToken,
+            outputLimit: 16 * 1024 * 1024);
         stopwatch.Stop();
         return new GitCommandResult(
             process.HasExited ? process.ExitCode : -1,

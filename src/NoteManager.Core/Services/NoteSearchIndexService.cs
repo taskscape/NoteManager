@@ -17,7 +17,10 @@ public sealed record NoteSearchIndexResult(
     int UpdatedFiles,
     int RemovedFiles,
     int FailedFiles,
-    string DatabasePath);
+    string DatabasePath)
+{
+    internal IReadOnlyList<string> RetryPaths { get; init; } = [];
+}
 
 public sealed record NoteSearchHit(
     string Path,
@@ -149,6 +152,7 @@ public static class NoteSearchIndexService
         var updatedFiles = 0;
         var removedFiles = 0;
         var failedFiles = 0;
+        var retryPaths = new List<string>();
 
         if (removedPaths.Length > 0)
         {
@@ -244,6 +248,7 @@ public static class NoteSearchIndexService
                     // Retain the last successful result if the existing file is temporarily unreadable.
                     failedFiles++;
                     temporaryFailures++;
+                    retryPaths.Add(path);
                     continue;
                 }
 
@@ -293,7 +298,7 @@ public static class NoteSearchIndexService
             updatedFiles,
             removedFiles,
             failedFiles,
-            databasePath);
+            databasePath) { RetryPaths = retryPaths };
     }
 
     private static NoteSearchIndexResult RebuildIndex(

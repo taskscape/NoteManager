@@ -40,6 +40,25 @@ internal sealed class GitHubReleaseServiceTests
         Assert.That(release, Is.Null);
     }
 
+    [Test]
+    public void MissingReleaseClearsCachedLinkWhileInvalidResponseAndTimeoutKeepTheLastCheck()
+    {
+        var state = new ReleaseCheckState();
+        var installed = new Version(1, 0, 0);
+        var newer = new GitHubRelease(new Version(2, 0, 0), new Uri("https://example.test/release"));
+        var checkedAt = DateTimeOffset.UtcNow;
+        Assert.That(state.Apply(new(newer), installed, checkedAt), Is.Null);
+        Assert.That(state.Apply(new(null, InvalidResponse: true), installed, checkedAt.AddHours(1)),
+            Does.Contain("Last checked"));
+        Assert.That(state.Failure("Timeout"), Does.Contain("Last checked"));
+        Assert.That(state.Available, Is.EqualTo(newer));
+        Assert.That(state.LastVerified, Is.EqualTo(checkedAt));
+        Assert.That(state.Apply(new(null), installed, checkedAt.AddHours(2)), Does.Contain("No release"));
+        Assert.That(state.Available, Is.Null);
+        Assert.That(state.Apply(new(newer with { Version = installed }), installed, checkedAt), Does.Contain("up to date"));
+        Assert.That(state.Available, Is.Null);
+    }
+
     private sealed class LatestReleaseHandler(HttpStatusCode status, string body) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(

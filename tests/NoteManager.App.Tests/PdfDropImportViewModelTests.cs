@@ -757,6 +757,31 @@ public sealed class PdfDropImportViewModelTests
     }
 
     [Fact]
+    public async Task ImportDroppedAttachmentsAsync_RejectsMissingSourceBeforeCopying()
+    {
+        var root = CreateTestRoot();
+        try
+        {
+            var vault = Directory.CreateDirectory(Path.Combine(root, "vault")).FullName;
+            var note = Path.Combine(vault, "note.md");
+            var source = Path.Combine(root, "available.pdf");
+            File.WriteAllText(note, "original");
+            File.WriteAllText(source, "PDF");
+            using var model = new MainViewModel();
+            await model.LoadMarkdownFolderAsync(vault, note);
+            await WaitForIndexAsync(model);
+            await model.ImportDroppedAttachmentsAsync(model.SelectedNote!, [source, Path.Combine(root, "missing.pdf")], 0);
+            Assert.Contains("missing.pdf", model.StatusText);
+            Assert.False(File.Exists(Path.Combine(vault, "available.pdf")));
+            Assert.Equal("original", File.ReadAllText(note));
+        }
+        finally
+        {
+            DeleteTestRoot(root);
+        }
+    }
+
+    [Fact]
     public async Task ImportDroppedAttachmentsAsync_MixedFiles_CopiesBesideNestedNoteInDropOrder()
     {
         var root = CreateTestRoot();
@@ -796,6 +821,7 @@ public sealed class PdfDropImportViewModelTests
                 insertionIndex: "Before".Length);
             await WaitForIndexAsync(viewModel);
 
+            Assert.Contains("Embedded", viewModel.StatusText);
             Assert.Equal("existing Word document", File.ReadAllText(existingWordPath));
             Assert.Equal("dropped Word document", File.ReadAllText(copiedWordPath));
             Assert.Equal("dropped PDF", File.ReadAllText(copiedPdfPath));

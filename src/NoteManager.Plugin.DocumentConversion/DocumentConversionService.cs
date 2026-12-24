@@ -510,96 +510,88 @@ public sealed class DocumentConversionService(
                || !Path.GetFileName(path).StartsWith("~$", StringComparison.Ordinal);
     }
 
+    private const long MaximumTextBytes = 64L * 1024 * 1024;
+
     private static async Task<(string Path, byte[] Revision)> PrepareConversionInputAsync(
-        string inputPath,
-        string stagingDirectory,
-        CancellationToken cancellationToken)
+        string inputPath, string stagingDirectory, CancellationToken cancellationToken)
     {
         var stagingInputPath = Path.Combine(stagingDirectory, Path.GetFileName(inputPath));
+        var plainText = Path.GetExtension(inputPath) is { } extension
+            && (extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".text", StringComparison.OrdinalIgnoreCase));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using (var source = VaultRegularFile.OpenRead(inputPath, asynchronous: true))
-        await using (var snapshot = new FileStream(
-                         stagingInputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                         bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+        await using (var snapshot = new FileStream(stagingInputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
         {
-            await source.CopyToAsync(snapshot, cancellationToken);
+            if (plainText && source.Length > MaximumTextBytes)
+            {
+                throw new InvalidDataException("Text conversion accepts up to 64 MiB per file.");
+            }
+
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int count;
+            while ((count = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                total += count;
+                if (plainText && total > MaximumTextBytes)
+                {
+                    throw new InvalidDataException("Text conversion accepts up to 64 MiB per file.");
+                }
+
+                hash.AppendData(buffer, 0, count);
+                await snapshot.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+            }
         }
 
-        if (!IsPlainTextDocument(inputPath))
+        if (plainText)
         {
-            // Hash the same bytes DOC2MD will read, even if the original path briefly changed while copying.
-            using var snapshot = VaultRegularFile.OpenRead(stagingInputPath, asynchronous: true);
-            return (stagingInputPath, await SHA256.HashDataAsync(snapshot, cancellationToken));
+            await TranscodeTextAsync(stagingInputPath, cancellationToken);
         }
 
-        var originalBytes = await File.ReadAllBytesAsync(stagingInputPath, cancellationToken);
-        // MarkItDown treats no-BOM text as ASCII, so stage a UTF-8 BOM copy without modifying the source file.
-        await File.WriteAllTextAsync(
-            stagingInputPath,
-            ReadPlainText(originalBytes),
-            Utf8WithByteOrderMark,
-            cancellationToken);
-        return (stagingInputPath, SHA256.HashData(originalBytes));
+        return (stagingInputPath, hash.GetHashAndReset());
     }
 
-    private static bool IsPlainTextDocument(string path)
+    private static async Task TranscodeTextAsync(string path, CancellationToken token)
     {
-        var extension = Path.GetExtension(path);
-        return extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
-               || extension.Equals(".text", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ReadPlainText(byte[] bytes)
-    {
+        // MarkItDown expects a UTF-8 BOM. Decode the private copy strictly, even when
+        // a multi-byte character crosses a buffer boundary.
+        var converted = path + ".utf8";
         try
         {
-            return DecodePlainText(bytes);
+            await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
+            var prefix = new byte[(int)Math.Min(input.Length, 4)];
+            await input.ReadExactlyAsync(prefix, token);
+            var (encoding, skip) = DetectTextEncoding(prefix);
+            input.Position = skip;
+            using var reader = new StreamReader(input, encoding, detectEncodingFromByteOrderMarks: false);
+            await using var output = new StreamWriter(converted, append: false, Utf8WithByteOrderMark);
+            var buffer = new char[16 * 1024];
+            int count;
+            while ((count = await reader.ReadAsync(buffer, token)) > 0)
+            {
+                await output.WriteAsync(buffer.AsMemory(0, count), token);
+            }
         }
         catch (DecoderFallbackException exception)
         {
-            throw new InvalidDataException(
-                "The text file is not valid UTF-8, UTF-16, or UTF-32 text.",
-                exception);
+            throw new InvalidDataException("The text file is not valid UTF-8, UTF-16, or UTF-32 text.", exception);
         }
+
+        token.ThrowIfCancellationRequested();
+        File.Move(converted, path, overwrite: true);
     }
 
-    private static string DecodePlainText(byte[] bytes)
+    private static (Encoding Encoding, int Skip) DetectTextEncoding(ReadOnlySpan<byte> prefix)
     {
-        if (StartsWith(bytes, Utf32LittleEndianByteOrderMark))
-        {
-            return Utf32LittleEndian.GetString(bytes, Utf32LittleEndianByteOrderMark.Length,
-                bytes.Length - Utf32LittleEndianByteOrderMark.Length);
-        }
-
-        if (StartsWith(bytes, Utf32BigEndianByteOrderMark))
-        {
-            return Utf32BigEndian.GetString(bytes, Utf32BigEndianByteOrderMark.Length,
-                bytes.Length - Utf32BigEndianByteOrderMark.Length);
-        }
-
-        if (StartsWith(bytes, Utf8ByteOrderMark))
-        {
-            return StrictUtf8.GetString(bytes, Utf8ByteOrderMark.Length,
-                bytes.Length - Utf8ByteOrderMark.Length);
-        }
-
-        if (StartsWith(bytes, Utf16LittleEndianByteOrderMark))
-        {
-            return Utf16LittleEndian.GetString(bytes, Utf16LittleEndianByteOrderMark.Length,
-                bytes.Length - Utf16LittleEndianByteOrderMark.Length);
-        }
-
-        if (StartsWith(bytes, Utf16BigEndianByteOrderMark))
-        {
-            return Utf16BigEndian.GetString(bytes, Utf16BigEndianByteOrderMark.Length,
-                bytes.Length - Utf16BigEndianByteOrderMark.Length);
-        }
-
-        return StrictUtf8.GetString(bytes);
+        if (prefix.StartsWith(Utf32LittleEndianByteOrderMark)) return (Utf32LittleEndian, 4);
+        if (prefix.StartsWith(Utf32BigEndianByteOrderMark)) return (Utf32BigEndian, 4);
+        if (prefix.StartsWith(Utf8ByteOrderMark)) return (StrictUtf8, 3);
+        if (prefix.StartsWith(Utf16LittleEndianByteOrderMark)) return (Utf16LittleEndian, 2);
+        if (prefix.StartsWith(Utf16BigEndianByteOrderMark)) return (Utf16BigEndian, 2);
+        return (StrictUtf8, 0);
     }
-
-    private static bool StartsWith(byte[] bytes, byte[] prefix) =>
-        bytes.Length >= prefix.Length
-        && bytes.AsSpan(0, prefix.Length).SequenceEqual(prefix);
 
     private static bool IsPasswordProtectedPdf(
         PendingDocument document,
@@ -679,29 +671,33 @@ public sealed class DocumentConversionService(
         var outputDirectory = Path.GetDirectoryName(document.OutputPath)!;
         var sourcePath = Path.GetRelativePath(outputDirectory, document.InputPath)
             .Replace(Path.DirectorySeparatorChar, '/');
-        var separator = Environment.NewLine + Environment.NewLine;
+        var output = await MarkdownFileRevision.ReadAsync(stagedOutputPath, cancellationToken);
+        var newline = output.Content.Contains("\r\n", StringComparison.Ordinal) ? "\r\n"
+            : output.Content.Contains('\n') ? "\n" : output.Content.Contains('\r') ? "\r" : Environment.NewLine;
+        var separator = newline + newline;
         var metadata = $"<!-- notemanager-conversion-source: {Uri.EscapeDataString(sourcePath)} -->";
         if (document.IsPdf)
         {
             metadata += $"{separator}![[./{ObsidianEmbedTarget.EscapeLiteralPath(sourcePath)}]]";
         }
 
-        var output = await MarkdownFileRevision.ReadAsync(stagedOutputPath, cancellationToken);
-        MarkdownCodeRanges.FindBlocks(output.Content, out var unclosedFenceStart);
-        if (unclosedFenceStart is { } fenceStart)
+        var documentTree = MarkdownSourceRanges.Parse(output.Content);
+        var boundary = MarkdownSourceRanges.FindTrailingUnfinishedLiteralStart(output.Content, documentTree);
+        var position = boundary ?? output.Content.Length;
+        var insertion = MarkdownEditing.WithBlockSpacing(
+            output.Content.AsSpan(0, position), metadata, output.Content.AsSpan(position), newline);
+        MarkdownFileRevision.CheckSize(new FileInfo(stagedOutputPath).Length + output.Encoding.GetByteCount(insertion));
+        var updated = output.Content.Insert(position, insertion);
+        if (!MarkdownMetadataParser.ParseDocumentConversionSourceReferences(updated)
+                .Contains(Uri.EscapeDataString(sourcePath), StringComparer.Ordinal)
+            || document.IsPdf && !MarkdownMetadataParser.ParseActiveEmbeds(updated).Any(embed =>
+                embed.Start >= position && embed.Start < position + insertion.Length
+                && ObsidianEmbedTarget.GetLiteralPath(embed.Target) == "./" + sourcePath))
         {
-            // Keep the generated relationship outside code while preserving the original fence and text.
-            var prefix = fenceStart == 0 ? string.Empty : Environment.NewLine;
-            var insertion = prefix + metadata + separator;
-            MarkdownFileRevision.CheckSize(new FileInfo(stagedOutputPath).Length + output.Encoding.GetByteCount(insertion));
-            var updated = output.Content.Insert(fenceStart, insertion);
-            await File.WriteAllTextAsync(stagedOutputPath, updated, output.Encoding, cancellationToken);
-            return;
+            throw new InvalidDataException("Could not place an active source marker and attachment in the converted note.");
         }
 
-        var appended = separator + metadata;
-        MarkdownFileRevision.CheckSize(new FileInfo(stagedOutputPath).Length + output.Encoding.GetByteCount(appended));
-        await File.AppendAllTextAsync(stagedOutputPath, appended, output.Encoding, cancellationToken);
+        await File.WriteAllTextAsync(stagedOutputPath, updated, output.Encoding, cancellationToken);
     }
 
     private static bool TryReadItemResult(

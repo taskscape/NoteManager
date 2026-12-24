@@ -58,6 +58,7 @@ public sealed class PluginListItemViewModel : ObservableObject
 
     public bool CanChangeActivation { get; internal set; }
     internal bool StopFailed { get; set; }
+    internal long RunId;
 
     internal void NotifyActivationAvailabilityChanged()
         => OnPropertyChanged(nameof(CanChangeActivation));
@@ -354,6 +355,7 @@ public sealed class PluginManager
             // Capture this run's vault because plugin callbacks can outlive a subsequent folder switch.
             var contextVaultPath = _vaultPath;
             var contextGeneration = ActivationGeneration;
+            var run = Interlocked.Increment(ref entry.RunId);
             var configurationDirectory = _activationStore
                 .GetPluginConfigurationDirectory(contextVaultPath, entry.Id);
             var context = new PluginHostContext(
@@ -390,7 +392,7 @@ public sealed class PluginManager
             entry.Status = inactiveReason ?? "Active";
             _reportIndicatorVisibility(contextVaultPath, entry.Id, entry.IsRunning);
 
-            bool IsCurrentRun() => contextGeneration == ActivationGeneration;
+            bool IsCurrentRun() => contextGeneration == ActivationGeneration && run == Volatile.Read(ref entry.RunId);
         }
         catch (Exception exception) when (
             exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -411,7 +413,19 @@ public sealed class PluginManager
             return;
         }
 
-        await entry.DiscoveredPlugin.Instance.StopAsync(cancellationToken);
+        Interlocked.Increment(ref entry.RunId);
+        entry.Status = "Stopping…";
+        try
+        {
+            await entry.DiscoveredPlugin.Instance.StopAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            entry.Status = "Still stopping";
+            entry.IsRunning = false;
+            entry.StopFailed = true;
+            throw;
+        }
         entry.IsRunning = false;
         entry.StopFailed = false;
     }

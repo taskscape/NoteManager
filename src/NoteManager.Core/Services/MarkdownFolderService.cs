@@ -8,6 +8,7 @@ public sealed record MarkdownFolderLoadResult(
     EmbeddedMediaVaultIndex MediaIndex)
 {
     public IReadOnlyList<string> FailedFilePaths { get; init; } = [];
+    internal IReadOnlyList<NoteItem> UnavailableNotes { get; init; } = [];
 }
 
 public static class MarkdownFolderService
@@ -34,6 +35,7 @@ public static class MarkdownFolderService
 
         var notes = new List<NoteItem>(files.Length);
         var failedFilePaths = new List<string>();
+        var unavailable = new List<NoteItem>();
 
         foreach (var file in files)
         {
@@ -44,12 +46,16 @@ public static class MarkdownFolderService
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 failedFilePaths.Add(file.FullName);
+                var placeholder = CreateRow(normalizedFolder, file, [], [], 0);
+                placeholder.MarkContentUnavailable($"The Markdown file could not be read.{Environment.NewLine}{exception.Message}");
+                unavailable.Add(placeholder);
             }
         }
 
         return new MarkdownFolderLoadResult(notes, failedFilePaths.Count, mediaIndex)
         {
-            FailedFilePaths = failedFilePaths
+            FailedFilePaths = failedFilePaths,
+            UnavailableNotes = unavailable
         };
     }
 
@@ -71,6 +77,12 @@ public static class MarkdownFolderService
 
         var tags = markdown is null ? [] : MarkdownMetadataParser.ParseTags(markdown);
         var mediaReferences = markdown is null ? [] : mediaIndex.ResolveAll(markdown, file.FullName);
+        return CreateRow(rootFolder, file, tags, mediaReferences, file.Length);
+    }
+
+    private static NoteItem CreateRow(string rootFolder, FileInfo file, string[] tags,
+        EmbeddedMediaReference[] mediaReferences, long length)
+    {
         var relativePath = Path.GetRelativePath(rootFolder, file.FullName);
         var relativeFolder = Path.GetDirectoryName(relativePath);
         var subtitleParts = new List<string>();
@@ -95,7 +107,7 @@ public static class MarkdownFolderService
             Title = file.Name,
             Subtitle = subtitle,
             FileName = file.Name,
-            Size = FormatFileSize(file.Length),
+            Size = FormatFileSize(length),
             Date = modified.ToString("dd.MM.yyyy"),
             Notebook = new DirectoryInfo(rootFolder).Name,
             ThumbnailKind = ThumbnailKind.Markdown,
@@ -105,7 +117,7 @@ public static class MarkdownFolderService
             Tags = tags,
             CreatedAt = file.CreationTimeUtc,
             UpdatedAt = file.LastWriteTimeUtc,
-            SizeBytes = file.Length,
+            SizeBytes = length,
             // The note summary now accounts for inferred sibling documents as
             // well as authored embeds, avoiding an "embedded image" label for a
             // non-previewable DOCX or other related file.

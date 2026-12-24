@@ -51,8 +51,7 @@ public static class AttachmentDropImportService
     internal static string[] GetSourcePaths(IEnumerable<string> sourcePaths, bool pdfOnly)
     {
         var candidates = sourcePaths
-            .Where(path => File.Exists(path)
-                           && IsSupportedExtension(Path.GetExtension(path), pdfOnly))
+            .Where(path => IsSupportedExtension(Path.GetExtension(path), pdfOnly))
             .Select(Path.GetFullPath);
         var paths = new List<string>();
         var spellings = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -66,6 +65,17 @@ public static class AttachmentDropImportService
 
             if (!variants.Any(variant => FileSystemPathIdentity.AreSameFilePath(path, variant)))
             {
+                // Validate the entire selection before claiming any destination names.
+                try
+                {
+                    var source = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+                    using var input = VaultRegularFile.OpenRead(source);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"Could not read '{Path.GetFileName(path)}'. {exception.Message}", exception);
+                }
+
                 variants.Add(path);
                 paths.Add(path);
             }
@@ -195,6 +205,21 @@ public static class AttachmentDropImportService
             caret++;
         }
 
+        var document = MarkdownSourceRanges.Parse(markdown);
+        if (markdown.Contains("%%", StringComparison.Ordinal))
+        {
+            foreach (var range in MarkdownSourceRanges.FindLiteralRanges(markdown))
+            {
+                if (range.Start < caret && caret <= range.End && markdown.AsSpan(range.Start).StartsWith("%%"))
+                {
+                    // Place the embed outside the entire containing block, including list and quote prefixes.
+                    var containing = document.FirstOrDefault(block => block.Span.Start <= range.Start
+                        && block.Span.End >= range.Start);
+                    return StartOfLine(markdown, containing?.Span.Start ?? range.Start);
+                }
+            }
+        }
+
         var tagBlocks = MarkdownTagBlocks.Find(markdown);
         foreach (var tagBlock in tagBlocks)
         {
@@ -205,7 +230,6 @@ public static class AttachmentDropImportService
             }
         }
 
-        var document = MarkdownSourceRanges.Parse(markdown);
         if (MarkdownSourceRanges.FindTrailingUnfinishedLiteralStart(markdown, document) is { } literalStart
             && caret >= literalStart)
         {
@@ -228,7 +252,7 @@ public static class AttachmentDropImportService
 
             if (caret > start && caret <= end)
             {
-                return atCaret && block is ParagraphBlock or HeadingBlock or ListBlock or QuoteBlock
+                return atCaret && block is ParagraphBlock
                     && CanSplitAtCaret(markdown, document, caret)
                     ? caret
                     : EndOfLine(markdown, end);
@@ -242,8 +266,14 @@ public static class AttachmentDropImportService
     {
         // A drop can split prose, but must not turn a code sample, link or existing
         // embed into two fragments when the updated Markdown is saved.
+        if (markdown.AsSpan().Contains("%%", StringComparison.Ordinal)
+            && MarkdownSourceRanges.FindLiteralRanges(markdown).Any(range => range.Start < caret && caret < range.End))
+        {
+            return false;
+        }
+
         if (document.Descendants().Any(node =>
-                node is CodeBlock or CodeInline or HtmlBlock or HtmlInline or LinkInline or AutolinkInline
+                node is CodeBlock or CodeInline or HtmlBlock or HtmlInline or LinkInline or AutolinkInline or EmphasisInline
                 && node.Span.Start < caret && caret <= node.Span.End))
         {
             return false;

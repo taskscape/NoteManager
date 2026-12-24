@@ -76,7 +76,7 @@ public partial class MainWindow : Window
     private MarkdownFontPreferences markdownFont = MarkdownFontPreferences.PlatformDefault;
     private UiAutomationServer? _automationServer;
     private Task? _updateCheckTask;
-    private GitHubRelease? _availableRelease;
+    private readonly ReleaseCheckState _releaseState = new();
     private string? _updateCheckMessage;
     private AboutDialog? _aboutDialog;
     private bool _started;
@@ -107,7 +107,8 @@ public partial class MainWindow : Window
         RestoreWindowSize();
         markdownFontFamilies = GetMarkdownFontFamilies();
         ApplyMarkdownFont(LoadMarkdownFont());
-        DataContext = new MainViewModel();
+        ViewModel = new MainViewModel();
+        DataContext = ViewModel;
         ViewModel.PropertyChanged += ViewModel_OnPropertyChanged;
         NotesList.SelectionChanged += NotesList_OnSelectionChanged;
         _pluginManager = new PluginManager(
@@ -145,7 +146,9 @@ public partial class MainWindow : Window
         DragDrop.AddDropHandler(MarkdownEditor, MarkdownEditor_OnDrop);
     }
 
-    private MainViewModel ViewModel => (MainViewModel)DataContext!;
+    // Plugin callbacks may capture version counters on worker threads. Reading
+    // Avalonia's DataContext there would access a UI-thread-only property.
+    private MainViewModel ViewModel { get; }
 
     private void RestoreWindowSize()
     {
@@ -429,19 +432,10 @@ public partial class MainWindow : Window
         SetUpdateCheckMessage("Checking for updates…", isChecking: true);
         try
         {
-            var latestRelease = await GitHubReleaseService.Default.GetLatestReleaseAsync(cancellationToken);
+            var result = await GitHubReleaseService.Default.CheckAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            if (latestRelease is null)
-            {
-                SetUpdateCheckMessage("No release information is available.");
-                return;
-            }
-
             var installedVersion = typeof(MainWindow).Assembly.GetName().Version!;
-            _availableRelease = latestRelease.IsNewerThan(installedVersion) ? latestRelease : null;
-            UpdateAvailableLink.NavigateUri = _availableRelease?.ReleaseUri;
-            UpdateAvailableLink.IsVisible = _availableRelease is not null;
-            SetUpdateCheckMessage(_availableRelease is null ? "You're up to date." : null);
+            SetUpdateCheckMessage(_releaseState.Apply(result, installedVersion, DateTimeOffset.UtcNow));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -449,14 +443,18 @@ public partial class MainWindow : Window
         catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
             or OperationCanceledException)
         {
-            SetUpdateCheckMessage("Couldn't check for updates. Try again.");
+            var message = exception is JsonException
+                ? "The release information is invalid. Try again." : "Couldn't check for updates. Try again.";
+            SetUpdateCheckMessage(_releaseState.Failure(message));
         }
     }
 
     private void SetUpdateCheckMessage(string? message, bool isChecking = false)
     {
+        UpdateAvailableLink.NavigateUri = _releaseState.Available?.ReleaseUri;
+        UpdateAvailableLink.IsVisible = _releaseState.Available is not null;
         _updateCheckMessage = message;
-        _aboutDialog?.SetUpdateCheckState(_availableRelease, message, isChecking);
+        _aboutDialog?.SetUpdateCheckState(_releaseState.Available, message, isChecking);
     }
 
     private async void OpenFolder_OnClick(object? sender, RoutedEventArgs e)
@@ -880,7 +878,7 @@ public partial class MainWindow : Window
     private async void About_OnClick(object? sender, RoutedEventArgs e)
     {
         var dialog = new AboutDialog();
-        dialog.SetUpdateCheckState(_availableRelease, _updateCheckMessage, _updateCheckTask is { IsCompleted: false });
+        dialog.SetUpdateCheckState(_releaseState.Available, _updateCheckMessage, _updateCheckTask is { IsCompleted: false });
         dialog.CheckForUpdatesRequested += async (_, _) => await CheckForUpdatesAsync();
         _aboutDialog = dialog;
         try
@@ -995,6 +993,51 @@ public partial class MainWindow : Window
         {
             // Delete only the note named by this confirmation, even if selection changed during the modal dialog.
             await ViewModel.DeleteNoteAsync(target);
+        }
+    }
+
+    private void RetryDraft_OnClick(object? sender, RoutedEventArgs e)
+        => ViewModel.RetryDraftCheckpoint();
+
+    private async void DiscardReviewedDraft_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: MainViewModel.DraftAlternative alternative }
+            && await new ConfirmDialog("Discard draft", "Discard this recovered draft?",
+                "This removes the reviewed copy from local recovery.", "Discard draft").ShowDialog<bool>(this))
+        {
+            ViewModel.DismissReviewedDraft(alternative);
+        }
+    }
+
+    private async void ExportDraft_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel.SelectedNote is not { IsDirty: true } note)
+        {
+            return;
+        }
+
+        var text = note.PlainTextContent;
+        try
+        {
+            var target = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Export draft",
+                SuggestedFileName = Path.GetFileNameWithoutExtension(note.FileName) + "-draft.md",
+                DefaultExtension = "md"
+            });
+            if (target?.TryGetLocalPath() is { } path)
+            {
+                // A recovery export must never replace a saved note or another draft.
+                await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await using var writer = new StreamWriter(stream);
+                await writer.WriteAsync(text);
+                await writer.FlushAsync();
+                ViewModel.StatusText = $"Exported draft to {path}";
+            }
+        }
+        catch (Exception exception)
+        {
+            ReportPickerFailure("Export draft", "Could not export the draft. Choose a new filename", exception);
         }
     }
 
@@ -1219,7 +1262,8 @@ public partial class MainWindow : Window
             }
             catch (OperationCanceledException)
             {
-                // Shutdown remains bounded even when an external Git process is slow.
+                _activityLog.TryWriteOperationFailure("Plugin shutdown",
+                    new TimeoutException("The shutdown deadline elapsed while plugins were still stopping."));
             }
             catch (Exception exception)
             {
@@ -1357,16 +1401,28 @@ public partial class MainWindow : Window
             cancellationToken);
 
     private void ReportPluginStatus(string vaultPath, string message)
-        => Dispatcher.UIThread.Post(
+    {
+        // Queue only the latest message for this run. An intervening editor action
+        // or a switch away and back to the same folder supersedes the callback.
+        var generation = _pluginManager.ActivationGeneration;
+        var vaultGeneration = ViewModel.VaultGeneration;
+        var statusVersion = ViewModel.StatusVersion;
+        var sequence = Interlocked.Increment(ref _pluginStatusSequence);
+        Dispatcher.UIThread.Post(
             () =>
             {
-                // Status updates share the same vault boundary as save and refresh callbacks.
-                if (IsCurrentPluginVault(vaultPath))
+                if (generation == _pluginManager.ActivationGeneration
+                    && ViewModel.IsCurrentVault(vaultPath, vaultGeneration)
+                    && statusVersion == ViewModel.StatusVersion
+                    && sequence == Interlocked.Read(ref _pluginStatusSequence))
                 {
                     ViewModel.StatusText = message;
                 }
             },
             DispatcherPriority.Normal);
+    }
+
+    private long _pluginStatusSequence;
 
     private void ReportPluginIndicatorStatus(string vaultPath, PluginIndicatorStatus status)
     {

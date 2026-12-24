@@ -223,6 +223,17 @@ internal static class AtomicNoteFile
     private static FileStream OpenForRevisionRead(string path)
         => VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
 
+    internal static string FileIdentity(string path)
+    {
+        using var source = OpenForRevisionRead(path);
+        if (OperatingSystem.IsWindows() && GetFileInformationByHandle(source.SafeFileHandle, out var info))
+        {
+            return $"{info.Volume:X8}-{info.IndexHigh:X8}{info.IndexLow:X8}";
+        }
+
+        return File.GetCreationTimeUtc(source.SafeFileHandle).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static uint GetLinkCount(SafeFileHandle file)
     {
         if (!OperatingSystem.IsWindows())
@@ -387,7 +398,10 @@ internal static class AtomicNoteFile
     [StructLayout(LayoutKind.Explicit, Size = 52)]
     private struct WindowsFileInformation
     {
+        [FieldOffset(28)] public uint Volume;
         [FieldOffset(40)] public uint LinkCount;
+        [FieldOffset(44)] public uint IndexHigh;
+        [FieldOffset(48)] public uint IndexLow;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

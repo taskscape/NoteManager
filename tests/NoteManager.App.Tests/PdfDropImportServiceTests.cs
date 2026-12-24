@@ -274,6 +274,22 @@ public sealed class PdfDropImportServiceTests
         Assert.Contains("./new.GIF", MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(updated));
     }
 
+    [Theory]
+    [InlineData("**bold words**")]
+    [InlineData("~~strike words~~")]
+    [InlineData("A **bold text** paragraph")]
+    [InlineData("# heading")]
+    [InlineData("- list text")]
+    [InlineData("> quoted text")]
+    [InlineData("%% hidden ![[private.pdf]] %%")]
+    [InlineData("%% hidden ![[private.pdf]]")]
+    public void EditorDrop_PreservesFormattedBlocksAndComments(string markdown)
+    {
+        var result = AttachmentDropImportService.InsertMarkdownEmbeds(markdown, ["![[./new.pdf]]"], 4, atCaret: true);
+        Assert.Contains(markdown, result);
+        Assert.Equal(["./new.pdf"], MarkdownMetadataParser.ParseInlineEmbeddedMediaEmbeds(result));
+    }
+
     private static string CreateTestRoot()
     {
         var path = Path.Combine(
