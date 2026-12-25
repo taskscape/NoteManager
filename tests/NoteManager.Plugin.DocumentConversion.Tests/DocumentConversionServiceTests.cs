@@ -1234,6 +1234,44 @@ public sealed class DocumentConversionServiceTests
     }
 
     [Fact]
+    public async Task CounterpartAppearingDuringRetryDoesNotAffectTheNextDocument()
+    {
+        using var folder = new TemporaryFolder();
+        var first = Path.Combine(folder.Path, "first.pdf");
+        var second = Path.Combine(folder.Path, "second.pdf");
+        File.WriteAllText(first, "first source");
+        File.WriteAllText(second, "second source");
+        File.SetLastWriteTimeUtc(second, File.GetLastWriteTimeUtc(first).AddDays(-1));
+        var firstOutput = Path.ChangeExtension(first, ".md");
+        var context = CreateContext(folder.Path, message =>
+        {
+            // The note arrives after the timeout schedules a retry, before its next destination check.
+            if (message.StartsWith("Retrying conversion of first.pdf", StringComparison.Ordinal))
+            {
+                File.WriteAllText(firstOutput, "user note");
+            }
+        });
+        var runner = new StubRunner((input, output) =>
+        {
+            if (Path.GetFileName(input) == "first.pdf")
+            {
+                return TimedOutResult();
+            }
+
+            File.WriteAllText(output, "converted second");
+            return SuccessResult();
+        });
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+        var result = await service.ConvertPendingAsync(context);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(1, result.ExistingOrSkipped);
+        Assert.Equal(1, result.Converted);
+        Assert.Equal("user note", File.ReadAllText(firstOutput));
+        Assert.StartsWith("converted second", File.ReadAllText(Path.ChangeExtension(second, ".md")));
+    }
+
+    [Fact]
     public async Task ScanRecoversOnlyAbandonedOwnedStages()
     {
         using var folder = new TemporaryFolder();

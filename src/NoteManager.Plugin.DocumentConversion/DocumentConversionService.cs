@@ -138,6 +138,9 @@ public sealed class DocumentConversionService(
                 }
                 if (File.Exists(document.OutputPath))
                 {
+                    // A note created during backoff ends this document's retry.
+                    // This skip bypasses the cleanup that normally resets the retry budget.
+                    retries = 0;
                     skipped++;
                     continue;
                 }
@@ -319,6 +322,8 @@ public sealed class DocumentConversionService(
                     {
                         retries++;
                         index--;
+                        // Make the repeated conversion visible while the next attempt is pending.
+                        context.ReportStatus($"Retrying conversion of {relativePath}…");
                         await Task.Delay(100 * retries, cancellationToken);
                     }
                     else
