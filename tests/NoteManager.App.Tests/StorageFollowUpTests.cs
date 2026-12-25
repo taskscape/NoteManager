@@ -10,6 +10,7 @@ namespace NoteManager.App.Tests;
 public sealed class StorageFollowUpTests
 {
     [Theory]
+    [InlineData("%% open comment")]
     [InlineData("<!--\nUnfinished comment")]
     [InlineData("<pre>\nUnfinished preformatted example")]
     [InlineData("<script>\nUnfinished script block")]
@@ -433,6 +434,283 @@ public sealed class StorageFollowUpTests
         var diagnostic = await NoteManager.Plugins.PluginProcessCompletion.ReadBoundedAsync(
             new StringReader(input), 64, true, default);
         Assert.Equal(input[^64..], diagnostic.Text);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task ExclusiveCheckpointLockCannotReviveAnOlderSavedDraft()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        var recovery = Path.Combine(root.Path, "drafts");
+        File.WriteAllText(path, "base");
+        using (var model = new MainViewModel(new DraftRecoveryStore(recovery)))
+        {
+            await model.LoadMarkdownFolderAsync(root.Path);
+            model.SelectedNote!.PlainTextContent = "first";
+            await WaitUntilAsync(() => Directory.Exists(recovery)
+                && Directory.GetFiles(recovery, "*.json", SearchOption.AllDirectories).Length == 1);
+            var checkpoint = Directory.GetFiles(recovery, "*.json", SearchOption.AllDirectories).Single();
+            using var locked = File.Open(checkpoint, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            model.SelectedNote.PlainTextContent = "final";
+            Assert.True(await model.TrySaveSelectedNoteAsync());
+            await WaitUntilAsync(() => !model.IsIndexing);
+        }
+
+        using var reopened = new MainViewModel(new DraftRecoveryStore(recovery));
+        await reopened.LoadMarkdownFolderAsync(root.Path);
+        Assert.Equal("final", reopened.SelectedNote!.PlainTextContent);
+        Assert.False(reopened.SelectedNote.IsDirty);
+        Assert.Null(reopened.PendingSaveConflict);
+        await WaitUntilAsync(() => !reopened.IsIndexing);
+    }
+
+    [Theory]
+    [InlineData("base")]
+    [InlineData("new external text")]
+    [InlineData(null)]
+    [Trait("Category", "Database")]
+    public async Task RetryDiskCheckPreservesRecoveredTextAfterLock(string? diskText)
+    {
+        using var root = new TestDirectory();
+        var note = Path.Combine(root.Path, "note.md");
+        var recovery = Path.Combine(root.Path, "drafts");
+        File.WriteAllText(note, "base");
+        using (var store = new DraftRecoveryStore(recovery))
+        {
+            store.Write(DraftRecoveryStore.RecoveryDraft.Capture(root.Path, note, "draft", MarkdownFileRevision.Read(note)), default);
+        }
+        using var model = new MainViewModel(new DraftRecoveryStore(recovery));
+        using (var held = File.Open(note, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await model.LoadMarkdownFolderAsync(root.Path);
+            await WaitUntilAsync(() => !model.IsIndexing);
+            Assert.True(model.CanRecheckDisk);
+        }
+
+        if (diskText is null) File.Delete(note);
+        else File.WriteAllText(note, diskText);
+        await model.RetryConflictDiskCheckAsync();
+        Assert.Equal("draft", model.SelectedNote!.PlainTextContent);
+        Assert.True(model.SelectedNote.IsDirty);
+        if (diskText == "base")
+        {
+            Assert.Null(model.PendingSaveConflict);
+            Assert.True(await model.TrySaveSelectedNoteAsync());
+            Assert.Equal("draft", File.ReadAllText(note));
+        }
+        else
+        {
+            Assert.Equal(diskText, model.PendingSaveConflict!.ExternalContent);
+            Assert.Equal(diskText is null, model.CanAcceptExternalDeletion);
+            Assert.False(model.TrySaveSelectedNote());
+            model.SelectedNote.MarkSaved();
+        }
+        await WaitUntilAsync(() => !model.IsIndexing);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Database")]
+    public async Task RetryLockedRecoveryUsesActualSpellingAndPreservesLaterEdits(bool edit)
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "Plan.md");
+        var recovery = Path.Combine(root.Path, "drafts");
+        File.WriteAllText(path, "base");
+        using (var store = new DraftRecoveryStore(recovery))
+        {
+            store.Write(DraftRecoveryStore.RecoveryDraft.Capture(root.Path, path, "recovered", MarkdownFileRevision.Read(path)), default);
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            File.Move(path, Path.Combine(root.Path, "PLAN.md"));
+        }
+        var checkpoint = Directory.GetFiles(recovery, "*.json", SearchOption.AllDirectories).Single();
+        using var model = new MainViewModel(new DraftRecoveryStore(recovery));
+        using (var held = File.Open(checkpoint, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await model.LoadMarkdownFolderAsync(root.Path);
+            Assert.True(model.CanRetryRecovery);
+        }
+
+        if (edit) model.SelectedNote!.PlainTextContent = "new work";
+        await model.RetryDraftRecoveryAsync();
+        Assert.Single(model.NotesView);
+        Assert.Equal(edit ? "new work" : "recovered", model.SelectedNote!.PlainTextContent);
+        if (edit) Assert.Equal("recovered", Assert.Single(model.OtherDrafts).Text);
+        Assert.False(model.CanRetryRecovery);
+        Assert.True(model.TrySaveSelectedNote());
+        await WaitUntilAsync(() => !model.IsIndexing);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task RetryingIndexReconcilesAPreviouslyLoadedCleanNote()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        File.WriteAllText(path, "old");
+        using var model = new MainViewModel(new DraftRecoveryStore(Path.Combine(root.Path, "drafts")));
+        await model.LoadMarkdownFolderAsync(root.Path);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        File.WriteAllText(path, "new");
+        using (var held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await model.RefreshMarkdownFolderAsync();
+            await WaitUntilAsync(() => !model.IsIndexing);
+            Assert.Equal("old", model.SelectedNote!.PlainTextContent);
+        }
+        model.RetrySearchIndexCommand.Execute(null);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.Equal("new", model.SelectedNote!.PlainTextContent);
+        Assert.Equal("Full-text ready", model.SearchIndexStatus);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task RebuildWithALockedNoteKeepsReadableNotesSearchableAndRecoversAfterRelease()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "locked.md");
+        File.WriteAllText(path, "second");
+        File.WriteAllText(Path.Combine(root.Path, "readable.md"), "first");
+        using var model = new MainViewModel(new DraftRecoveryStore(Path.Combine(root.Path, "drafts")));
+        await model.LoadMarkdownFolderAsync(root.Path);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        using (var db = new SqliteConnection("Data Source=" + NoteSearchIndexService.GetDatabasePath(root.Path)))
+        {
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "PRAGMA user_version = 0;";
+            command.ExecuteNonQuery();
+        }
+
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await model.RefreshMarkdownFolderAsync();
+            await WaitUntilAsync(() => !model.IsIndexing);
+            Assert.True(model.IsSearchAvailable, model.SearchIndexStatus);
+            Assert.True(model.CanRetrySearchIndex);
+            Assert.Equal("readable.md", Assert.Single(NoteSearchIndexService.Search(root.Path, "first", 10, default).Hits).Name);
+        }
+        model.RetrySearchIndexCommand.Execute(null);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        Assert.Equal("Full-text ready", model.SearchIndexStatus);
+        Assert.Equal("locked.md", Assert.Single(NoteSearchIndexService.Search(root.Path, "second", 10, default).Hits).Name);
+    }
+
+    [Fact]
+    [Trait("Category", "Database")]
+    public async Task SavingRetriesSharingContentionAndChecksTheLatestRevision()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        File.WriteAllText(path, "base");
+        using var model = new MainViewModel(new DraftRecoveryStore(Path.Combine(root.Path, "drafts")));
+        await model.LoadMarkdownFolderAsync(root.Path);
+        await WaitUntilAsync(() => !model.IsIndexing);
+        model.SelectedNote!.PlainTextContent = "edited";
+        using (var held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var save = model.TrySaveSelectedNoteAsync();
+            await Task.Delay(150);
+            held.Dispose();
+            Assert.True(await save, model.StatusText);
+        }
+        Assert.Equal("edited", File.ReadAllText(path));
+        await WaitUntilAsync(() => !model.IsIndexing);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    [Trait("Category", "Unit")]
+    public async Task ChangedLengthReopensTheEntireRevisionAndReportsPersistentInstability(int delta)
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        File.WriteAllText(path, "stable revision");
+        var calls = 0;
+        FileStream OpenOnceUnstable() => ++calls == 1
+            ? new StaleLengthStream(path, delta) : File.OpenRead(path);
+        var revision = await MarkdownFileRevision.ReadAsync(OpenOnceUnstable, default);
+        Assert.Equal("stable revision", revision.Content);
+        Assert.Equal(2, calls);
+        calls = 0;
+        Assert.Equal(File.ReadAllBytes(path), MarkdownFileRevision.ReadBytes(OpenOnceUnstable));
+        Assert.Equal(2, calls);
+
+        FileStream AlwaysUnstable() => new StaleLengthStream(path, delta);
+        await Assert.ThrowsAsync<NoteManager.Plugins.UnstableMarkdownException>(() =>
+            MarkdownFileRevision.ReadAsync(AlwaysUnstable, default));
+        Assert.Throws<NoteManager.Plugins.UnstableMarkdownException>(() => MarkdownFileRevision.ReadBytes(AlwaysUnstable));
+    }
+
+    // Emulate the length seen before another writer grew or truncated the file.
+    // The following stat observes the new length, without depending on timing.
+    private sealed class StaleLengthStream(string path, int delta)
+        : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    {
+        private bool _initial = true;
+        public override long Length
+        {
+            get
+            {
+                var adjustment = _initial ? delta : 0;
+                _initial = false;
+                return base.Length + adjustment;
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void RetryAfterContentionRechecksTheReviewedBytes()
+    {
+        using var root = new TestDirectory();
+        var path = Path.Combine(root.Path, "note.md");
+        File.WriteAllText(path, "base");
+        var expected = MarkdownFileRevision.Read(path);
+        using var held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        // An external writer can win during backoff even if the first
+        // attempt only saw a sharing violation.
+        var conflict = Assert.Throws<NoteSaveConflictException>(() =>
+            AtomicNoteFile.Replace(path, "draft", expected, retrying: () =>
+            {
+                held.Dispose();
+                File.WriteAllText(path, "external");
+            }));
+        Assert.Equal(NoteSaveConflictKind.ExternalModification, conflict.Kind);
+        Assert.Equal("external", File.ReadAllText(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void LockedExpiredLogDoesNotHideTheNewEntry()
+    {
+        using var root = new TestDirectory();
+        var old = Path.Combine(root.Path, $"Application-{DateTime.Today.AddYears(-2):yyyy-MM-dd}.log");
+        using var held = File.Open(old, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        Assert.True(new ApplicationActivityLog(root.Path).TryWriteApplicationOpened());
+        Assert.Contains("Application opened.", File.ReadAllText(Path.Combine(root.Path, $"Application-{DateTime.Today:yyyy-MM-dd}.log")));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SharingCodesAndOperationalErrorsAreRecognizedWithoutHidingProgrammingErrors()
+    {
+        foreach (var code in OperatingSystem.IsWindows() ? new[] { 32, 33 } : new[] { 32, 33, 11, 35 })
+        {
+            Assert.True(NoteManager.Plugins.PluginFileLock.IsSharingContention(new IOException("busy", code)));
+        }
+        Assert.False(NoteManager.Plugins.FileRetry.IsTransient(
+            new NoteSaveRecoveryException("sharing violation after commit", new IOException())));
+        Assert.True(UnhandledUiExceptionPolicy.ShouldKeepApplicationRunning(new IOException()));
+        Assert.True(UnhandledUiExceptionPolicy.ShouldKeepApplicationRunning(new TimeoutException()));
+        Assert.False(UnhandledUiExceptionPolicy.ShouldKeepApplicationRunning(
+            new AggregateException(new IOException(), new NullReferenceException())));
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate)

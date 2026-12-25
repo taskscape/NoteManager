@@ -735,7 +735,7 @@ public sealed class NoteSearchIndexServiceTests
         schemaCommand.CommandText =
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'indexed_notes';";
 
-        Assert.Equal(7L, (long)(versionCommand.ExecuteScalar() ?? -1L));
+        Assert.Equal(8L, (long)(versionCommand.ExecuteScalar() ?? -1L));
         Assert.Contains(
             "COLLATE BINARY",
             (string)(schemaCommand.ExecuteScalar() ?? string.Empty),
@@ -743,6 +743,57 @@ public sealed class NoteSearchIndexServiceTests
         Assert.Equal(["Migrated.md"], result.Hits.Select(hit => hit.Name));
         Assert.Empty(SearchPaths(folder.Path, "obsolete"));
         Assert.Empty(SearchPaths(folder.Path, "\"obsolete marker\""));
+    }
+
+    [Theory]
+    [InlineData("title")]
+    [InlineData("content_hash")]
+    public void MissingMetadataColumnsTriggerRepairEvenWithMatchingCounts(string column)
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Plan.md", "needle", 0);
+        folder.UpdateIndex();
+        using (var connection = OpenTestIndex(NoteSearchIndexService.GetDatabasePath(folder.Path)))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = $"ALTER TABLE indexed_notes RENAME COLUMN {column} TO old_column";
+            command.ExecuteNonQuery();
+        }
+        folder.UpdateIndex();
+        Assert.Equal(["Plan.md"], SearchPaths(folder.Path, "needle"));
+    }
+
+    [Fact]
+    public void ForcedPartialRebuildRetainsTheLastSearchableRevisionOfALockedNote()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("Plan.md", "needle", 0);
+        folder.UpdateIndex();
+        var path = Path.Combine(folder.Path, "Plan.md");
+        using var held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var failure = Assert.Throws<NoteSearchIndexService.IncompleteIndexException>(() =>
+            NoteSearchIndexService.UpdateIndex(folder.Path, null, default, forceRebuild: true));
+        Assert.Equal(path, Assert.Single(failure.Paths));
+        var result = NoteSearchIndexService.UpdateIndex(folder.Path, null, default,
+            forceRebuild: true, allowPartialRebuild: true);
+        Assert.Equal(path, Assert.Single(result.RetryPaths));
+        Assert.Equal(["Plan.md"], SearchPaths(folder.Path, "needle"));
+    }
+
+    [Fact]
+    public void SearchBoundsResultsAndIsolatesInvalidUnicode()
+    {
+        using var folder = new SearchTestFolder();
+        folder.WriteNote("First.md", "one\ufffeneedle", 1);
+        folder.WriteNote("Second.md", "needle", 0);
+        folder.UpdateIndex();
+        var result = NoteSearchIndexService.Search(folder.Path, "needle", 1, default);
+        Assert.True(result.HasMoreResults);
+        Assert.Equal("Second.md", Assert.Single(result.Hits).Name);
+        Assert.Equal(["Second.md", "First.md"], SearchPaths(folder.Path, "needle"));
+        Assert.False(NoteSearchQueryParser.Parse("test \ud800").IsValid);
+        Assert.False(NoteSearchQueryParser.Parse("\ufffe").IsValid);
+        Assert.True(NoteSearchQueryParser.Parse("🙂").IsValid);
     }
 
     private static SqliteConnection OpenTestIndex(string databasePath)

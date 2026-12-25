@@ -1,4 +1,5 @@
 using System.Text.Json;
+using NoteManager.App.Services;
 
 namespace NoteManager.Plugin.GitIntegration;
 
@@ -27,8 +28,15 @@ public sealed class GitSynchronizationOptions
         if (!File.Exists(path))
         {
             var defaults = new GitSynchronizationOptions();
-            File.WriteAllText(path, JsonSerializer.Serialize(defaults, JsonOptions));
-            return defaults;
+            try
+            {
+                DurableFile.WriteText(path, JsonSerializer.Serialize(defaults, JsonOptions), overwrite: false);
+                return defaults;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                // Another instance created the settings first. Honor its choices.
+            }
         }
 
         var options = JsonSerializer.Deserialize<GitSynchronizationOptions>(

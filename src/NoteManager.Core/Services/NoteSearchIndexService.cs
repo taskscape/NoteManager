@@ -38,6 +38,7 @@ public sealed record NoteSearchQueryResult(
     bool IsCanceled = false)
 {
     public bool IsTemporarilyUnavailable { get; init; }
+    public bool HasMoreResults { get; init; }
 }
 
 public static class NoteSearchIndexService
@@ -47,7 +48,7 @@ public static class NoteSearchIndexService
     private const int SqliteLockedErrorCode = 6;
     private const int SqliteCorruptDatabaseErrorCode = 11;
     private const int SqliteNotADatabaseErrorCode = 26;
-    private const int SchemaVersion = 7;
+    private const int SchemaVersion = 8;
     private const string IndexFolderName = ".notes";
     private const string DatabaseFileName = "search.db";
     private static readonly SemaphoreSlim IndexWriter = new(1, 1);
@@ -65,7 +66,7 @@ public static class NoteSearchIndexService
         string folderPath,
         IProgress<NoteSearchIndexProgress>? progress,
         CancellationToken cancellationToken,
-        bool forceRebuild)
+        bool forceRebuild, bool allowPartialRebuild = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folderPath);
 
@@ -111,7 +112,7 @@ public static class NoteSearchIndexService
                 }
             }
 
-            return RebuildIndex(rootFolder, databasePath, files, progress, cancellationToken);
+            return RebuildIndex(rootFolder, databasePath, files, progress, cancellationToken, allowPartialRebuild);
         }
         finally
         {
@@ -306,7 +307,7 @@ public static class NoteSearchIndexService
         string databasePath,
         string[] files,
         IProgress<NoteSearchIndexProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool allowPartialRebuild)
     {
         var stagingPath = Path.Combine(
             Path.GetDirectoryName(databasePath)!,
@@ -321,10 +322,28 @@ public static class NoteSearchIndexService
                 return result;
             }
 
-            if (temporaryFailures > 0)
+            if (temporaryFailures > 0 && !allowPartialRebuild)
             {
-                throw new IOException(
-                    $"The index could not be rebuilt because {temporaryFailures:N0} Markdown file(s) could not be read.");
+                // Restart the scan with a fresh snapshot after contention. A caller
+                // can explicitly accept a partial index after its retry budget.
+                throw new IncompleteIndexException(result.RetryPaths);
+            }
+
+            if (temporaryFailures > 0 && File.Exists(databasePath))
+            {
+                try
+                {
+                    if (IndexIsConsistent(databasePath))
+                    {
+                        // A forced rebuild must not discard the last searchable
+                        // revision of a locked note in an otherwise usable index.
+                        return UpdateIndexFiles(rootFolder, databasePath, files, progress, cancellationToken, out _);
+                    }
+                }
+                catch (SqliteException error) when (IsDatabaseCorruption(error))
+                {
+                    // The staged subset is preferable to a corrupt database.
+                }
             }
 
             using (var staged = OpenConnection(stagingPath, readOnly: false))
@@ -365,6 +384,12 @@ public static class NoteSearchIndexService
                 }
             }
         }
+    }
+
+    internal sealed class IncompleteIndexException(IReadOnlyList<string> paths)
+        : IOException($"The index could not be rebuilt because {paths.Count:N0} Markdown file(s) could not be read.")
+    {
+        internal IReadOnlyList<string> Paths { get; } = paths;
     }
 
     private static void PublishRebuiltIndex(string stagingPath, string databasePath)
@@ -468,117 +493,79 @@ public static class NoteSearchIndexService
         {
             using var connection = OpenConnection(databasePath, readOnly: true);
             using var transaction = connection.BeginTransaction(deferred: true);
-            var pathComparer = StringComparer.Ordinal;
-            var documents = ReadSearchDocuments(transaction, pathComparer, cancellationToken);
-            if (documents is null)
+            var terms = NoteSearchQueryParser.EnumerateTerms(query.Root)
+                .Concat(query.RequiredExpressions.SelectMany(expression => NoteSearchQueryParser.EnumerateTerms(expression)))
+                .Concat(query.ExcludedExpressions.SelectMany(expression => NoteSearchQueryParser.EnumerateTerms(expression)))
+                .Distinct().ToArray();
+            if (terms.Any(term => !term.IsMatchAll && term.Text.Length == 0))
             {
-                return CanceledSearchResult(query.Mode);
+                return new([], query.Mode, IsAvailable: true, Error: "A search term must contain a searchable character");
             }
 
-            var terms = NoteSearchQueryParser
-                .EnumerateTerms(query.Root)
-                .Concat(query.RequiredExpressions.SelectMany(
-                    expression => NoteSearchQueryParser.EnumerateTerms(expression)))
-                .Concat(query.ExcludedExpressions.SelectMany(
-                    expression => NoteSearchQueryParser.EnumerateTerms(expression)))
-                .Distinct()
-                .ToArray();
-            var termMatches =
-                new Dictionary<NoteSearchTerm, IReadOnlyDictionary<string, TermMatch>>();
-            foreach (var term in terms)
+            // Keep term membership in SQLite's private temporary database. This
+            // avoids one managed dictionary per term for the entire vault.
+            using var insert = CreateSearchCommand(transaction);
+            insert.CommandText = """
+                CREATE TEMP TABLE matches(path TEXT, term INTEGER, score REAL,
+                    PRIMARY KEY(path, term)) WITHOUT ROWID;
+                """;
+            insert.ExecuteNonQuery();
+            insert.CommandText = "INSERT INTO matches VALUES ($path, $term, $score)";
+            insert.Parameters.Add("$path", SqliteType.Text);
+            insert.Parameters.Add("$term", SqliteType.Integer);
+            insert.Parameters.Add("$score", SqliteType.Real);
+            for (var index = 0; index < terms.Length; index++)
             {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return CanceledSearchResult(query.Mode);
-                }
-
-                if (!term.IsMatchAll && term.Text.Length == 0)
-                {
-                    return new NoteSearchQueryResult(
-                        [], query.Mode, IsAvailable: true,
-                        Error: "A search term must contain a searchable character");
-                }
-
-                var matches = term.IsMatchAll
-                    ? documents.Values.ToDictionary(
-                        document => document.Path,
-                        _ => new TermMatch(0),
-                        pathComparer)
-                    : SearchTerm(transaction, term, pathComparer, cancellationToken);
-                if (matches is null)
-                {
-                    return CanceledSearchResult(query.Mode);
-                }
-
-                termMatches[term] = matches;
-            }
-
-            var positiveTerms = NoteSearchQueryParser
-                .EnumerateTerms(query.Root, includeNegated: false)
-                .Concat(query.RequiredExpressions.SelectMany(
-                    expression => NoteSearchQueryParser.EnumerateTerms(
-                        expression,
-                        includeNegated: false)))
-                .Where(term => !term.IsMatchAll)
-                .Distinct()
-                .ToArray();
-
-            var hits = new List<NoteSearchHit>();
-            foreach (var document in documents.Values)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return CanceledSearchResult(query.Mode);
-                }
-
-                if (!Evaluate(query.Root!, document.Path, termMatches)
-                    || query.RequiredExpressions.Any(required =>
-                        !Evaluate(required, document.Path, termMatches))
-                    || query.ExcludedExpressions.Any(excluded =>
-                        Evaluate(excluded, document.Path, termMatches)))
+                cancellationToken.ThrowIfCancellationRequested();
+                var term = terms[index];
+                if (term.IsMatchAll)
                 {
                     continue;
                 }
 
-                var matchedPositiveTerms = positiveTerms
-                    .Where(term => termMatches[term].ContainsKey(document.Path))
-                    .ToArray();
-                var relevance = matchedPositiveTerms.Sum(
-                    term => termMatches[term][document.Path].Score);
-                relevance += matchedPositiveTerms.Length * 10;
-                relevance += CountSatisfiedAndGroups(
-                                 query.Root!,
-                                 document.Path,
-                                 termMatches)
-                             * 0.25;
+                using var command = CreateSearchCommand(transaction);
+                var word = !term.IsPhrase && NoteSearchQueryParser.IsWordTerm(term.Text);
+                if (word)
+                {
+                    command.CommandText = """
+                        SELECT path, title, relative_path, tags, content,
+                            bm25(note_search, 0.0, 6.0, 2.0, 4.0, 1.0)
+                        FROM note_search WHERE note_search MATCH $query;
+                        """;
+                    command.Parameters.AddWithValue("$query", CreateWordFtsQuery(term));
+                }
+                else
+                {
+                    var like = !term.Text.Contains('%') && !term.Text.Contains('_');
+                    var conditions = GetColumnNames(term.Field).Select(column => like
+                        ? $"{column} LIKE $pattern" : $"instr({column}, $literal) > 0");
+                    command.CommandText = "SELECT path, title, relative_path, tags, content FROM note_literal_search WHERE "
+                        + string.Join(" OR ", conditions);
+                    command.Parameters.AddWithValue("$literal", term.Text);
+                    command.Parameters.AddWithValue("$pattern", $"%{term.Text}%");
+                }
 
-                hits.Add(new NoteSearchHit(
-                    document.Path,
-                    document.Name,
-                    document.RelativePath,
-                    relevance,
-                    matchedPositiveTerms.Length,
-                    document.ModifiedUtcTicks));
+                using var reader = command.ExecuteReader();
+                insert.Parameters["$term"].Value = index;
+                while (reader.Read())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var score = word ? ScoreWordMatch(reader, term) : ScoreLiteralMatch(reader, term);
+                    if (score <= 0)
+                    {
+                        continue;
+                    }
+                    insert.Parameters["$path"].Value = reader.GetString(0);
+                    insert.Parameters["$score"].Value = word ? score + Math.Max(0, -reader.GetDouble(5)) : score;
+                    insert.ExecuteNonQuery();
+                }
             }
 
-            IOrderedEnumerable<NoteSearchHit> ordered = query.Mode switch
-            {
-                NoteSearchMode.BestMatch => hits
-                    .OrderByDescending(hit => hit.RelevanceScore)
-                    .ThenByDescending(hit => hit.MatchedPositiveTermCount)
-                    .ThenByDescending(hit => hit.ModifiedUtcTicks),
-                _ => hits.OrderByDescending(hit => hit.ModifiedUtcTicks)
-            };
-            var orderedHits = ordered
-                .ThenBy(hit => hit.Name, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(hit => hit.RelativePath, StringComparer.OrdinalIgnoreCase)
-                .Take(maxResults)
-                .ToArray();
-
-            return new NoteSearchQueryResult(
-                orderedHits,
-                query.Mode,
-                IsAvailable: true);
+            return RankMatches(transaction, query, terms, maxResults, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return CanceledSearchResult(query.Mode);
         }
         catch (SqliteException exception)
         {
@@ -627,8 +614,16 @@ public static class NoteSearchIndexService
             return false;
         }
 
+        // Verify the exact columns readers and writers depend on before accepting
+        // a database with matching version and row counts.
         command.CommandText = """
-            SELECT (SELECT COUNT(*) FROM indexed_notes) = (SELECT COUNT(*) FROM note_search)
+            SELECT (SELECT COUNT(*) FROM pragma_table_info('indexed_notes')
+                       WHERE name IN ('path','relative_path','title','tags','modified_utc_ticks','file_length','content_hash')) = 7
+               AND (SELECT COUNT(*) FROM pragma_table_info('note_search')
+                       WHERE name IN ('path','title','relative_path','tags','content')) = 5
+               AND (SELECT COUNT(*) FROM pragma_table_info('note_literal_search')
+                       WHERE name IN ('path','title','relative_path','tags','content')) = 5
+               AND (SELECT COUNT(*) FROM indexed_notes) = (SELECT COUNT(*) FROM note_search)
                AND (SELECT COUNT(*) FROM indexed_notes) = (SELECT COUNT(*) FROM note_literal_search)
                AND NOT EXISTS (SELECT path FROM indexed_notes EXCEPT SELECT path FROM note_search)
                AND NOT EXISTS (SELECT path FROM indexed_notes EXCEPT SELECT path FROM note_literal_search);
@@ -651,7 +646,7 @@ public static class NoteSearchIndexService
             DataSource = databasePath,
             Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Private,
-            DefaultTimeout = readOnly ? 2 : 5,
+            DefaultTimeout = readOnly ? 3 : 5,
             Pooling = false
         };
         var connection = new SqliteConnection(builder.ToString());
@@ -923,10 +918,13 @@ public static class NoteSearchIndexService
         string tags,
         string markdown)
     {
-        var title = NoteSearchQueryParser.NormalizeLiteral(file.Title);
-        var relativePath = NoteSearchQueryParser.NormalizeLiteral(file.RelativePath);
-        var normalizedTags = NoteSearchQueryParser.NormalizeLiteral(tags);
-        var content = NoteSearchQueryParser.NormalizeLiteral(markdown);
+        // U+FFFE can be decoded from UTF-8 but rejected by Unicode normalization.
+        // Treat it like a separator in the derived index, preserving the source bytes.
+        static string Normalize(string value) => NoteSearchQueryParser.NormalizeLiteral(value.Replace('\uFFFE', ' '));
+        var title = Normalize(file.Title);
+        var relativePath = Normalize(file.RelativePath);
+        var normalizedTags = Normalize(tags);
+        var content = Normalize(markdown);
 
         command.Parameters["$path"].Value = file.FullPath;
         command.Parameters["$title"].Value = title;
@@ -943,143 +941,96 @@ public static class NoteSearchIndexService
         literalCommand.ExecuteNonQuery();
     }
 
-    private static Dictionary<string, SearchDocument>? ReadSearchDocuments(
-        SqliteTransaction transaction,
-        StringComparer pathComparer,
-        CancellationToken cancellationToken)
+    private static NoteSearchQueryResult RankMatches(SqliteTransaction transaction, ParsedNoteSearchQuery query,
+        NoteSearchTerm[] terms, int maxResults, CancellationToken token)
     {
+        var positive = NoteSearchQueryParser.EnumerateTerms(query.Root, includeNegated: false)
+            .Concat(query.RequiredExpressions.SelectMany(expression =>
+                NoteSearchQueryParser.EnumerateTerms(expression, includeNegated: false)))
+            .Where(term => !term.IsMatchAll).Distinct().ToArray();
         using var command = CreateSearchCommand(transaction);
-        command.CommandText =
-            """
-            SELECT path, title, relative_path, modified_utc_ticks
-            FROM indexed_notes;
+        // Negation and match-all can match a note with no positive term rows.
+        var join = terms.Any(term => term.IsMatchAll) || query.ExcludedExpressions.Count > 0
+            ? "LEFT JOIN" : "INNER JOIN";
+        command.CommandText = $"""
+            SELECT n.path, n.title, n.relative_path, n.modified_utc_ticks, m.term, m.score
+            FROM indexed_notes n {join} matches m ON m.path = n.path
+            ORDER BY n.path;
             """;
-
-        var documents =
-            // Search documents retain one entry per filesystem identity.
-            new Dictionary<string, SearchDocument>(pathComparer);
         using var reader = command.ExecuteReader();
-        while (reader.Read())
+        var scores = new Dictionary<NoteSearchTerm, double>();
+        var hits = new SortedSet<NoteSearchHit>(Comparer<NoteSearchHit>.Create(Compare));
+        var hasMore = false;
+        var hasRow = reader.Read();
+        while (hasRow)
         {
-            if (cancellationToken.IsCancellationRequested)
+            token.ThrowIfCancellationRequested();
+            var path = reader.GetString(0);
+            var name = reader.GetString(1);
+            var relative = reader.GetString(2);
+            var modified = reader.GetInt64(3);
+            scores.Clear();
+            do
             {
-                return null;
+                if (!reader.IsDBNull(4))
+                {
+                    scores[terms[reader.GetInt32(4)]] = reader.GetDouble(5);
+                }
+                hasRow = reader.Read();
+            } while (hasRow && reader.GetString(0) == path);
+
+            if (!Evaluate(query.Root!, scores)
+                || query.RequiredExpressions.Any(required => !Evaluate(required, scores))
+                || query.ExcludedExpressions.Any(excluded => Evaluate(excluded, scores)))
+            {
+                continue;
             }
 
-            var document = new SearchDocument(
-                reader.GetString(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetInt64(3));
-            documents[document.Path] = document;
-        }
-
-        return documents;
-    }
-
-    private static IReadOnlyDictionary<string, TermMatch>? SearchTerm(
-        SqliteTransaction transaction,
-        NoteSearchTerm term,
-        StringComparer pathComparer,
-        CancellationToken cancellationToken)
-        => !term.IsPhrase && NoteSearchQueryParser.IsWordTerm(term.Text)
-            ? SearchWordTerm(transaction, term, pathComparer, cancellationToken)
-            : SearchLiteralTerm(transaction, term, pathComparer, cancellationToken);
-
-    private static IReadOnlyDictionary<string, TermMatch>? SearchWordTerm(
-        SqliteTransaction transaction,
-        NoteSearchTerm term,
-        StringComparer pathComparer,
-        CancellationToken cancellationToken)
-    {
-        using var command = CreateSearchCommand(transaction);
-        command.CommandText =
-            """
-            SELECT
-                path,
-                title,
-                relative_path,
-                tags,
-                content,
-                bm25(note_search, 0.0, 6.0, 2.0, 4.0, 1.0)
-            FROM note_search
-            WHERE note_search MATCH $query;
-            """;
-        command.Parameters.AddWithValue(
-            "$query",
-            CreateWordFtsQuery(term));
-
-        var matches =
-            // Term membership keys are file identities, not case-insensitive search text.
-            new Dictionary<string, TermMatch>(pathComparer);
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
-        {
-            if (cancellationToken.IsCancellationRequested)
+            var matched = 0;
+            var relevance = 0d;
+            foreach (var term in positive)
             {
-                return null;
+                if (scores.TryGetValue(term, out var score))
+                {
+                    matched++;
+                    relevance += score;
+                }
             }
-
-            var score = ScoreWordMatch(reader, term);
-            if (score > 0)
+            relevance += matched * 10 + CountSatisfiedAndGroups(query.Root!, scores) * 0.25;
+            hits.Add(new(path, name, relative, relevance, matched, modified));
+            if (hits.Count > maxResults)
             {
-                score += Math.Max(0, -reader.GetDouble(5));
-                matches[reader.GetString(0)] = new TermMatch(score);
+                hits.Remove(hits.Max!);
+                hasMore = true;
             }
         }
 
-        return matches;
-    }
+        return new(hits.ToArray(), query.Mode, IsAvailable: true) { HasMoreResults = hasMore };
 
-    private static IReadOnlyDictionary<string, TermMatch>? SearchLiteralTerm(
-        SqliteTransaction transaction,
-        NoteSearchTerm term,
-        StringComparer pathComparer,
-        CancellationToken cancellationToken)
-    {
-        using var command = CreateSearchCommand(transaction);
-        var columns = GetColumnNames(term.Field);
-        var canUseLike = !term.Text.Contains('%')
-                         && !term.Text.Contains('_');
-        var conditions = columns.Select(column =>
-            canUseLike
-                ? $"{column} LIKE $pattern"
-                : $"instr({column}, $literal) > 0");
-        command.CommandText =
-            $"""
-             SELECT path, title, relative_path, tags, content
-             FROM note_literal_search
-             WHERE {string.Join(" OR ", conditions)};
-             """;
-        command.Parameters.AddWithValue("$literal", term.Text);
-        command.Parameters.AddWithValue("$pattern", $"%{term.Text}%");
-
-        var matches =
-            // Literal query matching stays case-insensitive in SQLite; only the result identity is volume-aware.
-            new Dictionary<string, TermMatch>(pathComparer);
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        int Compare(NoteSearchHit left, NoteSearchHit right)
         {
-            if (cancellationToken.IsCancellationRequested)
+            var order = 0;
+            if (query.Mode == NoteSearchMode.BestMatch)
             {
-                return null;
+                order = right.RelevanceScore.CompareTo(left.RelevanceScore);
+                if (order == 0)
+                {
+                    order = right.MatchedPositiveTermCount.CompareTo(left.MatchedPositiveTermCount);
+                }
             }
-
-            var score = ScoreLiteralMatch(reader, term);
-            if (score > 0)
-            {
-                matches[reader.GetString(0)] = new TermMatch(score);
-            }
+            if (order == 0) order = right.ModifiedUtcTicks.CompareTo(left.ModifiedUtcTicks);
+            if (order == 0) order = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
+            if (order == 0) order = StringComparer.OrdinalIgnoreCase.Compare(left.RelativePath, right.RelativePath);
+            // Case-distinct siblings must never collapse in the bounded set.
+            return order != 0 ? order : StringComparer.Ordinal.Compare(left.Path, right.Path);
         }
-
-        return matches;
     }
 
     private static SqliteCommand CreateSearchCommand(SqliteTransaction transaction)
     {
         var command = transaction.Connection!.CreateCommand();
         command.Transaction = transaction;
-        command.CommandTimeout = 2;
+        command.CommandTimeout = 3;
         return command;
     }
 
@@ -1240,41 +1191,35 @@ public static class NoteSearchIndexService
 
     private static bool Evaluate(
         NoteSearchExpression expression,
-        string path,
-        IReadOnlyDictionary<
-            NoteSearchTerm,
-            IReadOnlyDictionary<string, TermMatch>> matches)
+        IReadOnlyDictionary<NoteSearchTerm, double> matches)
         => expression switch
         {
-            NoteSearchTerm term => matches[term].ContainsKey(path),
-            NoteSearchAnd and => Evaluate(and.Left, path, matches)
-                                 && Evaluate(and.Right, path, matches),
-            NoteSearchOr or => Evaluate(or.Left, path, matches)
-                               || Evaluate(or.Right, path, matches),
-            NoteSearchNot not => !Evaluate(not.Operand, path, matches),
+            NoteSearchTerm term => term.IsMatchAll || matches.ContainsKey(term),
+            NoteSearchAnd and => Evaluate(and.Left, matches)
+                                 && Evaluate(and.Right, matches),
+            NoteSearchOr or => Evaluate(or.Left, matches)
+                               || Evaluate(or.Right, matches),
+            NoteSearchNot not => !Evaluate(not.Operand, matches),
             _ => false
         };
 
     private static int CountSatisfiedAndGroups(
         NoteSearchExpression expression,
-        string path,
-        IReadOnlyDictionary<
-            NoteSearchTerm,
-            IReadOnlyDictionary<string, TermMatch>> matches)
+        IReadOnlyDictionary<NoteSearchTerm, double> matches)
         => expression switch
         {
             NoteSearchAnd and =>
-                (Evaluate(and.Left, path, matches)
-                 && Evaluate(and.Right, path, matches)
+                (Evaluate(and.Left, matches)
+                 && Evaluate(and.Right, matches)
                     ? 1
                     : 0)
-                + CountSatisfiedAndGroups(and.Left, path, matches)
-                + CountSatisfiedAndGroups(and.Right, path, matches),
+                + CountSatisfiedAndGroups(and.Left, matches)
+                + CountSatisfiedAndGroups(and.Right, matches),
             NoteSearchOr or =>
-                CountSatisfiedAndGroups(or.Left, path, matches)
-                + CountSatisfiedAndGroups(or.Right, path, matches),
+                CountSatisfiedAndGroups(or.Left, matches)
+                + CountSatisfiedAndGroups(or.Right, matches),
             NoteSearchNot not =>
-                CountSatisfiedAndGroups(not.Operand, path, matches),
+                CountSatisfiedAndGroups(not.Operand, matches),
             _ => 0
         };
 
@@ -1290,13 +1235,6 @@ public static class NoteSearchIndexService
         long Length,
         byte[] ContentHash);
 
-    private sealed record SearchDocument(
-        string Path,
-        string Name,
-        string RelativePath,
-        long ModifiedUtcTicks);
-
     private sealed record SearchFieldValue(string Text, double Weight);
 
-    private sealed record TermMatch(double Score);
 }

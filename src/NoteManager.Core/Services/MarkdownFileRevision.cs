@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using NoteManager.Plugins;
 
 namespace NoteManager.App.Services;
 
@@ -18,15 +19,40 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
 
     public static MarkdownFileRevision Read(string path) => Decode(ReadBytes(path));
 
-    public static async Task<MarkdownFileRevision> ReadAsync(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = VaultRegularFile.OpenRead(path, asynchronous: true, share: FileShare.Read | FileShare.Delete);
-        var length = stream.Length;
-        CheckSize(length);
+    public static Task<MarkdownFileRevision> ReadAsync(string path, CancellationToken cancellationToken)
+        => ReadAsync(() => VaultRegularFile.OpenRead(path, asynchronous: true, share: FileShare.Read | FileShare.Delete),
+            cancellationToken);
 
-        var bytes = GC.AllocateUninitializedArray<byte>((int)length);
-        await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
-        return Decode(bytes);
+    // Reopen for every attempt. A stream whose length changed cannot provide
+    // a trustworthy baseline for the next save.
+    internal static async Task<MarkdownFileRevision> ReadAsync(Func<FileStream> open, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            // Cancel before opening a file or allocating its buffer on every attempt.
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await using var stream = open();
+                var bytes = Allocate(stream);
+                await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+                CheckLength(stream, bytes);
+                return Decode(bytes);
+            }
+            catch (IOException error) when (FileRetry.IsTransient(error))
+            {
+                if (attempt >= 3)
+                {
+                    if (error is EndOfStreamException)
+                    {
+                        throw new UnstableMarkdownException(error);
+                    }
+                    throw;
+                }
+
+                await Task.Delay(40 << attempt, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     public static MarkdownFileRevision Decode(byte[] bytes)
@@ -38,15 +64,42 @@ internal sealed record MarkdownFileRevision(string Content, Encoding Encoding, b
     public static string ReadContent(string path) => DecodeContent(ReadBytes(path)).Content;
 
     internal static byte[] ReadBytes(string path)
+        => ReadBytes(() => VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete));
+
+    internal static byte[] ReadBytes(Func<FileStream> open)
     {
-        // A background index read can finish on the old handle during an atomic save.
-        using var stream = VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
+        // A renamed handle can still supply a complete snapshot. A truncated or
+        // growing handle cannot, so retry the entire open and length check.
+        try
+        {
+            return FileRetry.Run(() =>
+            {
+                using var stream = open();
+                var bytes = Allocate(stream);
+                stream.ReadExactly(bytes);
+                CheckLength(stream, bytes);
+                return bytes;
+            });
+        }
+        catch (EndOfStreamException error)
+        {
+            throw new UnstableMarkdownException(error);
+        }
+    }
+
+    private static byte[] Allocate(FileStream stream)
+    {
         var length = stream.Length;
         CheckSize(length);
+        return GC.AllocateUninitializedArray<byte>((int)length);
+    }
 
-        var bytes = GC.AllocateUninitializedArray<byte>((int)length);
-        stream.ReadExactly(bytes);
-        return bytes;
+    private static void CheckLength(FileStream stream, byte[] bytes)
+    {
+        if (stream.Length != bytes.Length)
+        {
+            throw new UnstableMarkdownException();
+        }
     }
 
     internal static void CheckSize(long length)

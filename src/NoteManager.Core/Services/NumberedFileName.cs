@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using NoteManager.Plugins;
 
 namespace NoteManager.App.Services;
 
@@ -17,14 +18,15 @@ internal static class NumberedFileName
             var name = suffix == 0 ? fileName
                 : useParentheses ? $"{stem} ({suffix}){extension}" : $"{stem} {suffix}{extension}";
             var candidate = Path.Combine(folder, name);
-            if (GetEntryAttributes(candidate) is not null)
+            if (FileRetry.Run(() => GetEntryAttributes(candidate)) is not null)
             {
                 continue;
             }
 
             try
             {
-                claim(candidate);
+                // The caller supplies an exclusive claim, never an overwrite.
+                FileRetry.Run(() => claim(candidate));
                 return candidate;
             }
             catch (Exception exception) when (IsNameCollision(exception, candidate))
@@ -45,6 +47,15 @@ internal static class NumberedFileName
         catch (FileNotFoundException)
         {
             return null;
+        }
+        catch (DirectoryNotFoundException error)
+        {
+            throw new DirectoryNotFoundException($"The destination folder '{Path.GetDirectoryName(path)}' is missing.", error);
+        }
+        catch (UnauthorizedAccessException) when (Directory.Exists(Path.GetDirectoryName(path)))
+        {
+            // Treat an inaccessible entry as occupied, even when its type is unknown.
+            return FileAttributes.ReadOnly;
         }
     }
 

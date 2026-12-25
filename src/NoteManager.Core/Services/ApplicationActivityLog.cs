@@ -140,7 +140,14 @@ public sealed class ApplicationActivityLog
                     out var date)
                 && date < threshold)
             {
-                File.Delete(path);
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // A locked old log must not suppress the current crash or startup entry.
+                }
             }
         }
     }

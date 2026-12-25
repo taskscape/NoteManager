@@ -6,7 +6,8 @@ internal interface INotePublisher
     Uri NoteUri(Guid id);
     string? GetSaveIdentity(string path);
     void RecordSave(string path, MarkdownFileRevision previous, MarkdownFileRevision saved, string? identity);
-    void RecordRename(string source, string destination, MarkdownFileRevision revision);
+    // The pending receipt must be recoverable at the new path before the move commits.
+    void MoveNote(string source, string destination, MarkdownFileRevision revision, Action move);
     void RecordDeletion(string path, byte[] reviewedHash);
     void RetireAssociation(string path, PublicationState expected);
     Task<string> RetryOriginalAsync(string path, string vaultRoot, PublicationState expected, CancellationToken token);

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using NoteManager.App.Services;
 
 namespace NoteManager.Plugins;
 
@@ -24,6 +25,37 @@ public sealed class PluginActivationStore
     public IReadOnlySet<string> Load(string vaultPath)
         => EffectiveIds(LoadActivation(GetActivationFilePath(vaultPath)));
 
+    internal IReadOnlySet<string> LoadWithRecovery(string vaultPath, out string? warning)
+    {
+        warning = null;
+        try
+        {
+            return Load(vaultPath);
+        }
+        catch (JsonException error)
+        {
+            // Recover only known settings. A damaged document must never
+            // silently activate an opt-in plugin or erase an explicit opt-out.
+            var backup = GetActivationFilePath(vaultPath) + ".backup";
+            warning = $"Invalid plugin activation settings. {error.Message}";
+            if (File.Exists(backup))
+            {
+                try
+                {
+                    var previous = EffectiveIds(LoadActivation(backup));
+                    warning += " Using the last valid settings.";
+                    return previous;
+                }
+                catch (JsonException)
+                {
+                    warning += " The backup is also invalid.";
+                }
+            }
+            warning += " Using bundled defaults.";
+            return new HashSet<string>(_defaults, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
     private HashSet<string> EffectiveIds(ActivationDocument activation)
     {
         // Older vaults only list opt-in plugins. An absent ID is not a decision
@@ -38,8 +70,9 @@ public sealed class PluginActivationStore
     {
         try
         {
-            using var stream = new FileStream(activationPath, FileMode.Open, FileAccess.Read,
-                FileShare.Read | FileShare.Delete);
+            // A competing activation save may briefly deny the read.
+            using var stream = FileRetry.Run(() => new FileStream(activationPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete));
             using var reader = new StreamReader(stream);
             return JsonSerializer.Deserialize<ActivationDocument>(reader.ReadToEnd(), JsonOptions)
                 ?? throw new JsonException("Invalid plugin activation document.");
@@ -70,7 +103,16 @@ public sealed class PluginActivationStore
         var activationPath = GetActivationFilePath(vaultPath);
         using var writeLock = await AcquireWriteLockAsync(activationPath, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var document = LoadActivation(activationPath);
+        ActivationDocument document;
+        try
+        {
+            document = LoadActivation(activationPath);
+        }
+        catch (JsonException)
+        {
+            // A deliberate change repairs the settings without discarding the backup.
+            document = LoadActivation(activationPath + ".backup");
+        }
         var activation = EffectiveIds(document);
         var disabled = new HashSet<string>(document.DisabledPluginIds ?? [], StringComparer.OrdinalIgnoreCase);
         var wasEnabled = activation.Contains(pluginId);
@@ -107,7 +149,7 @@ public sealed class PluginActivationStore
             {
                 return AcquireWriteLock(activationPath);
             }
-            catch (IOException) when (attempt < 20)
+            catch (IOException error) when (attempt < 20 && PluginFileLock.IsSharingContention(error))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
             }
@@ -136,23 +178,33 @@ public sealed class PluginActivationStore
                 .ToArray(),
             DisabledPluginIds = disabledPluginIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray()
         };
-        var temporaryPath = Path.Combine(
-            directory,
-            $".{ActivationFileName}.{Guid.NewGuid():N}.tmp");
-
+        // A separate last-known-good copy survives an invalid activation document.
+        if (File.Exists(activationPath))
+        {
+            var previous = FileRetry.Run(() => File.ReadAllText(activationPath));
+            try
+            {
+                if (JsonSerializer.Deserialize<ActivationDocument>(previous, JsonOptions) is not null)
+                {
+                    DurableFile.WriteText(activationPath + ".backup", previous);
+                }
+            }
+            catch (JsonException)
+            {
+                // Keep the last valid backup when repairing a damaged primary.
+            }
+        }
+        var text = JsonSerializer.Serialize(document, JsonOptions);
+        DurableFile.WriteText(activationPath, text);
+        // Keep the backup current so an explicit opt-out survives a later corrupt read.
         try
         {
-            File.WriteAllText(
-                temporaryPath,
-                JsonSerializer.Serialize(document, JsonOptions));
-            File.Move(temporaryPath, activationPath, overwrite: true);
+            DurableFile.WriteText(activationPath + ".backup", text);
         }
-        finally
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
-            }
+            // Activation already committed. A failed backup must not reverse the UI state.
+            new ApplicationActivityLog().TryWriteOperationFailure("Back up plugin activation", error);
         }
     }
 

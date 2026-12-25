@@ -85,19 +85,16 @@ public partial class ImageViewer : UserControl
                 bitmap.Dispose();
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception error) when (token.IsCancellationRequested && error is OperationCanceledException or ObjectDisposedException)
         {
+            // A newer image owns the preview.
         }
-        catch (Exception exception) when (
-            exception is IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or InvalidOperationException
-            or NotSupportedException)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
+            new ApplicationActivityLog().TryWriteOperationFailure("Preview image", error);
             if (ReferenceEquals(_loadCancellation, cancellation))
             {
-                StatusText.Text = $"Could not display image: {exception.Message}";
+                StatusText.Text = $"Could not display image: {error.Message}";
             }
         }
         finally

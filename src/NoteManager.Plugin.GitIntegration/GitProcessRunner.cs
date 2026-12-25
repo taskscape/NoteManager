@@ -115,8 +115,19 @@ public sealed class GitProcessRunner(
         }
 
         // Reject incomplete path listings before staging or resolving a conflict.
-        var completion = await PluginProcessCompletion.WaitAsync(process, timeout, cancellationToken,
-            outputLimit: 16 * 1024 * 1024);
+        var limit = arguments[0] is "ls-files" or "diff" or "status" or "merge-tree" ? 64 : 16;
+        (string StandardOutput, string StandardError, bool WasCancelled, bool TimedOut) completion;
+        try
+        {
+            completion = await PluginProcessCompletion.WaitAsync(process, timeout, cancellationToken,
+                outputLimit: limit * 1024 * 1024);
+        }
+        catch (InvalidDataException error)
+        {
+            // A partial listing can hide staged changes or conflicts. Stop before mutation.
+            throw new InvalidDataException($"git {arguments[0]} exceeded the {limit} MiB output limit in '{repositoryPath}'. "
+                + "The complete listing is required to synchronize safely.", error);
+        }
         stopwatch.Stop();
         return new GitCommandResult(
             process.HasExited ? process.ExitCode : -1,

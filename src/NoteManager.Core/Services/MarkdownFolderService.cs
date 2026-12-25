@@ -28,8 +28,6 @@ public static class MarkdownFolderService
         var files = VaultFileDiscovery
             .EnumerateFiles(normalizedFolder, "*.md", options)
             .Select(path => new FileInfo(path))
-            .OrderByDescending(file => file.LastWriteTimeUtc)
-            .ThenBy(file => file.FullName, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         var mediaIndex = EmbeddedMediaVaultIndex.Create(normalizedFolder, options);
 
@@ -46,13 +44,17 @@ public static class MarkdownFolderService
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 failedFilePaths.Add(file.FullName);
-                var placeholder = CreateRow(normalizedFolder, file, [], [], 0);
+                // A failed stat must not be repeated when building the unavailable row.
+                var placeholder = CreateRow(normalizedFolder, file, [], [], 0, unavailable: true);
                 placeholder.MarkContentUnavailable($"The Markdown file could not be read.{Environment.NewLine}{exception.Message}");
                 unavailable.Add(placeholder);
             }
         }
 
-        return new MarkdownFolderLoadResult(notes, failedFilePaths.Count, mediaIndex)
+        // Sort captured metadata only. Files can disappear between enumeration and stat.
+        var ordered = notes.OrderByDescending(note => note.UpdatedAt)
+            .ThenBy(note => note.SourceFilePath, StringComparer.OrdinalIgnoreCase).ToArray();
+        return new MarkdownFolderLoadResult(ordered, failedFilePaths.Count, mediaIndex)
         {
             FailedFilePaths = failedFilePaths,
             UnavailableNotes = unavailable
@@ -81,7 +83,7 @@ public static class MarkdownFolderService
     }
 
     private static NoteItem CreateRow(string rootFolder, FileInfo file, string[] tags,
-        EmbeddedMediaReference[] mediaReferences, long length)
+        EmbeddedMediaReference[] mediaReferences, long length, bool unavailable = false)
     {
         var relativePath = Path.GetRelativePath(rootFolder, file.FullName);
         var relativeFolder = Path.GetDirectoryName(relativePath);
@@ -100,7 +102,7 @@ public static class MarkdownFolderService
         var subtitle = subtitleParts.Count > 0
             ? string.Join(" · ", subtitleParts)
             : "Markdown note";
-        var modified = file.LastWriteTime;
+        var modified = unavailable ? DateTime.MinValue : file.LastWriteTime;
 
         return new NoteItem
         {
@@ -115,8 +117,8 @@ public static class MarkdownFolderService
             DocumentSubheading = relativePath,
             Paragraphs = [],
             Tags = tags,
-            CreatedAt = file.CreationTimeUtc,
-            UpdatedAt = file.LastWriteTimeUtc,
+            CreatedAt = unavailable ? DateTime.MinValue : file.CreationTimeUtc,
+            UpdatedAt = unavailable ? DateTime.MinValue : file.LastWriteTimeUtc,
             SizeBytes = length,
             // The note summary now accounts for inferred sibling documents as
             // well as authored embeds, avoiding an "embedded image" label for a

@@ -40,7 +40,9 @@ public sealed class GitIntegrationPlugin : INoteManagerPlugin, INoteManagerPlugi
             _cancellation = new CancellationTokenSource();
             var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 _cancellation.Token);
-            _scheduler = RunSchedulerAsync(context, options, linkedCancellation);
+            // The host marshals editor callbacks. Git inspection and hashing must
+            // never inherit the Avalonia dispatcher from activation.
+            _scheduler = Task.Run(() => RunSchedulerAsync(context, options, linkedCancellation));
             GitSynchronizationIndicators.ReportPending(context);
             context.ReportStatus(
                 $"Git synchronization scheduled every {options.IntervalMinutes:N0} minute(s).");

@@ -29,13 +29,60 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
     private static readonly Uri ProductionBaseUri = new("https://shr.infostacker.com/");
     private const string UnknownOutcomeMessage =
         "Infostacker may already have published this version. Reopen Share with the same note and attachments to retry safely.";
-    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private static readonly HttpClient SharedHttpClient = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    })
     {
         Timeout = TimeSpan.FromMinutes(2)
     };
 
     private readonly HttpClient _httpClient;
     internal CancellationToken Lifetime { get; init; }
+    private readonly Lock _operationLock = new();
+    private int _operations;
+    private TaskCompletionSource? _drained;
+
+    // Stop rejects new work before disposing the token used by active HTTP requests.
+    internal async Task DrainAsync()
+    {
+        Task wait;
+        lock (_operationLock)
+        {
+            _drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_operations == 0)
+            {
+                _drained.SetResult();
+            }
+            wait = _drained.Task;
+        }
+        await wait.ConfigureAwait(false);
+    }
+
+    private IDisposable BeginOperation()
+    {
+        lock (_operationLock)
+        {
+            Lifetime.ThrowIfCancellationRequested();
+            _operations++;
+            return new Operation(this);
+        }
+    }
+
+    private sealed class Operation(InfostackerPublishingService service) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (service._operationLock)
+            {
+                if (--service._operations == 0)
+                {
+                    service._drained?.TrySetResult();
+                }
+            }
+        }
+    }
     private readonly Uri _baseUri;
     private readonly TimeSpan _publishingTimeout;
     private readonly InfostackerPublicationStore _publications;
@@ -134,6 +181,7 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
         ReviewedUpload? review,
         CancellationToken cancellationToken)
     {
+        using var operation = BeginOperation();
         ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
         var notePath = Path.GetFullPath(sourcePath);
         var rootPath = Path.GetFullPath(vaultRoot);
@@ -170,6 +218,11 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
             }
 
             CheckRetryTime(state);
+            if (state.PendingHash is not null && state.FileIdentity != AtomicNoteFile.FileIdentity(notePath)
+                && note.PendingKey != state.Key)
+            {
+                throw new PublishingException("The pending upload belongs to a different file. Review its original receipt first.");
+            }
             state = Bind(state, notePath, revision);
             if (review?.Publication is { } reviewedPublication
                 && (reviewedPublication.Id != state.Id || reviewedPublication.ETag != state.ETag
@@ -332,6 +385,7 @@ internal sealed partial class InfostackerPublishingService : INotePublisher
         string markdown,
         CancellationToken cancellationToken)
     {
+        using var scope = BeginOperation();
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
         operation.Token.ThrowIfCancellationRequested();
         var body = InfostackerNote.Parse(markdown).Body;

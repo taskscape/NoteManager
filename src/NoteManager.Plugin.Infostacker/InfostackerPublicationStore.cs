@@ -21,6 +21,19 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
 
     public string Location(string notePath)
     {
+        try
+        {
+            return FileRetry.Run(() => ResolveLocation(notePath));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Guessing a spelling here could create a second untracked publication.
+            throw new PublishingException("Cannot verify the note path. Reopen Share after access is restored.", error);
+        }
+    }
+
+    private string ResolveLocation(string notePath)
+    {
         var path = Path.GetFullPath(notePath);
         if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
         {
@@ -36,7 +49,13 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
             }
         }
 
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint.AbsoluteUri + "\0" + path)));
+        return RequestedLocation(path);
+    }
+
+    // A case-only move still has the old spelling until the file is renamed.
+    internal string RequestedLocation(string path)
+    {
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint.AbsoluteUri + "\0" + Path.GetFullPath(path))));
     }
 
     public IDisposable Acquire(string location)
@@ -132,8 +151,8 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
 
         try
         {
-            using var stream = File.Open(Path.Combine(directory, location + ".json"),
-                FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var stream = FileRetry.Run(() => File.Open(Path.Combine(directory, location + ".json"),
+                FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
             var saved = JsonSerializer.Deserialize<PublicationState>(stream);
             if (saved is null || saved.Id == Guid.Empty
                 || saved.Original is { } original && (saved.PendingHash is null || original.Markdown is null
@@ -154,6 +173,10 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
         {
             return new();
         }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new PublishingException("Cannot read the local publication record. Try again.", error);
+        }
         catch (JsonException exception)
         {
             throw new PublishingException(
@@ -161,7 +184,7 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
         }
     }
 
-    public void Save(string location, PublicationState? state)
+    public void Save(string location, PublicationState? state, bool overwrite = true)
     {
         if (directory is null)
         {
@@ -179,17 +202,26 @@ internal sealed class InfostackerPublicationStore(Uri endpoint, string? director
         var path = Path.Combine(directory, location + ".json");
         if (state is null)
         {
-            File.Delete(path);
+            FileRetry.Run(() => File.Delete(path));
             return;
         }
 
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        using (var stream = File.Open(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+        // The server may already have accepted the upload. Retry only the
+        // receipt rename, and clean up its private temporary file on failure.
+        DurableFile.WriteText(path, JsonSerializer.Serialize(state), overwrite);
+    }
+
+    internal void TryRemoveAfterMove(string location)
+    {
+        try
         {
-            JsonSerializer.Serialize(stream, state);
-            stream.Flush(flushToDisk: true);
+            Save(location, null);
         }
-        File.Move(temporary, path, overwrite: true);
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // If cleanup is blocked, the original identity check still
+            // prevents another file from inheriting this receipt.
+        }
     }
 
     // Earlier NoteManager versions left an empty file for ambiguous unkeyed

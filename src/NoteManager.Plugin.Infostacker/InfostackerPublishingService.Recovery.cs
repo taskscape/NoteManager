@@ -32,51 +32,72 @@ internal sealed partial class InfostackerPublishingService
 
     // Capture the old file identity before atomic replacement changes the platform file ID.
     public string? GetSaveIdentity(string path)
-        => _publications.ReadLocal(_publications.Location(path)).Id is not null
+        => _publications.ReadLocal(_publications.Location(path)) is { Id: not null } or { PendingHash: not null }
             ? AtomicNoteFile.FileIdentity(path) : null;
 
     public void RecordSave(string path, MarkdownFileRevision previous, MarkdownFileRevision saved, string? identity)
     {
         var location = _publications.Location(path);
-        if (_publications.ReadLocal(location).Id is null)
+        if (_publications.ReadLocal(location) is { Id: null, PendingHash: null })
         {
             return;
         }
 
         using var lease = _publications.Acquire(location);
         var state = _publications.ReadLocal(location);
-        if (!state.Removed && state.Id is not null && state.FileIdentity == identity
+        if (!state.Removed && (state.Id is not null || state.PendingHash is not null) && state.FileIdentity == identity
             && state.NoteHash == Convert.ToHexString(previous.Hash))
         {
             _publications.Save(location, Bind(state, path, saved));
         }
     }
 
-    public void RecordRename(string source, string destination, MarkdownFileRevision revision)
+    public void MoveNote(string source, string destination, MarkdownFileRevision revision, Action move)
     {
         var oldLocation = _publications.Location(source);
-        var newLocation = _publications.Location(destination);
-        if (oldLocation == newLocation || _publications.ReadLocal(oldLocation).Id is null)
+        var newLocation = _publications.RequestedLocation(destination);
+        if (oldLocation == newLocation)
         {
+            move();
             return;
         }
 
-        using var previous = _publications.Acquire(oldLocation);
-        using var current = _publications.Acquire(newLocation);
+        // Lock even an empty record. A concurrent POST could otherwise
+        // create a receipt under the old path while the note is moving.
+        var oldFirst = string.CompareOrdinal(oldLocation, newLocation) < 0;
+        using var previous = _publications.Acquire(oldFirst ? oldLocation : newLocation);
+        using var current = _publications.Acquire(oldFirst ? newLocation : oldLocation);
         var state = _publications.ReadLocal(oldLocation);
-        if (state.Id is null || state.Removed || state.NoteHash != Convert.ToHexString(revision.Hash)
-            || state.FileIdentity != AtomicNoteFile.FileIdentity(destination))
+        if (state is { Id: null, PendingHash: null } || state.Removed)
         {
+            move();
             return;
+        }
+
+        if (state.NoteHash != Convert.ToHexString(revision.Hash)
+            || state.FileIdentity != AtomicNoteFile.FileIdentity(source))
+        {
+            throw new PublishingException("The publication belongs to a different revision. Review it in Share before renaming.");
         }
 
         if (_publications.ReadLocal(newLocation) != new PublicationState())
         {
-            throw new PublishingException("The renamed note already has a publication record. Review its link before sharing.");
+            throw new PublishingException("That name already has a publication record. Choose a different name.");
         }
 
-        _publications.Save(newLocation, state);
-        _publications.Save(oldLocation, null);
+        // Stage the same key before moving the file. A crash or blocked
+        // cleanup can leave an old receipt, but cannot strand the upload.
+        _publications.Save(newLocation, state, overwrite: false);
+        try
+        {
+            move();
+        }
+        catch
+        {
+            _publications.TryRemoveAfterMove(newLocation);
+            throw;
+        }
+        _publications.TryRemoveAfterMove(oldLocation);
     }
 
     public void RecordDeletion(string path, byte[] reviewedHash)
@@ -116,6 +137,20 @@ internal sealed partial class InfostackerPublishingService
     }
 
     public async Task<string> RetryOriginalAsync(string path, string vaultRoot, PublicationState expected, CancellationToken token)
+    {
+        using var operation = BeginOperation();
+        try
+        {
+            return await RetryOriginalCoreAsync(path, vaultRoot, expected, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (!token.IsCancellationRequested && !Lifetime.IsCancellationRequested)
+        {
+            // A deadline during preparation must retain the saved request and key.
+            throw new PublishingException("Recovery timed out. Retry the original upload.", error);
+        }
+    }
+
+    private async Task<string> RetryOriginalCoreAsync(string path, string vaultRoot, PublicationState expected, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, Lifetime);
         deadline.CancelAfter(_publishingTimeout);
@@ -180,7 +215,8 @@ internal sealed partial class InfostackerPublishingService
         using var request = PublishRequest(location, state, state.PendingHash, original.Fingerprint, original);
         request.Content = form;
         // The current note may differ. The recovered link requires a fresh review before a PUT.
-        return await SendPublicationAsync(request, location, state, null, deadline.Token, token).ConfigureAwait(false);
+        // Retain the verified pending marker association after a successful replay.
+        return await SendPublicationAsync(request, location, state, state.Key, deadline.Token, token).ConfigureAwait(false);
     }
 
     private static FileStream CreateSnapshot()

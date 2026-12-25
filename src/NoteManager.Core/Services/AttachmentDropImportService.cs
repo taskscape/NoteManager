@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Markdig.Extensions.Yaml;
+using NoteManager.Plugins;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
 
@@ -69,7 +70,7 @@ public static class AttachmentDropImportService
                 try
                 {
                     var source = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
-                    using var input = VaultRegularFile.OpenRead(source);
+                    using var input = FileRetry.Run(() => VaultRegularFile.OpenRead(source));
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -315,7 +316,9 @@ public static class AttachmentDropImportService
         try
         {
             var regularSourcePath = File.ResolveLinkTarget(sourcePath, returnFinalTarget: true)?.FullName ?? sourcePath;
-            using (var source = VaultRegularFile.OpenRead(regularSourcePath, asynchronous: true))
+            // The input can become busy after validating the initial selection.
+            using (var source = await FileRetry.RunAsync(() => VaultRegularFile.OpenRead(regularSourcePath, asynchronous: true),
+                cancellationToken).ConfigureAwait(false))
             using (var destination = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 bufferSize: 4096, FileOptions.Asynchronous))
             {

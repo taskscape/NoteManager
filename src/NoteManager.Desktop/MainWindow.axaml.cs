@@ -83,6 +83,7 @@ public partial class MainWindow : Window
     private bool _storagePickerOpen;
     private bool _isCommittingTitleEdit;
     private bool _shutdownInProgress;
+    private Task? _restartPlugins;
     private bool _shutdownCompleted;
     private PixelSize _lastNormalWindowSize;
     private PixelSize _currentNormalWindowSize;
@@ -109,6 +110,7 @@ public partial class MainWindow : Window
         ApplyMarkdownFont(LoadMarkdownFont());
         ViewModel = new MainViewModel();
         DataContext = ViewModel;
+        ViewModel.UseDesktopNavigation();
         ViewModel.PropertyChanged += ViewModel_OnPropertyChanged;
         NotesList.SelectionChanged += NotesList_OnSelectionChanged;
         _pluginManager = new PluginManager(
@@ -216,8 +218,9 @@ public partial class MainWindow : Window
         // Wait until the binding has submitted the new row and the view model has accepted or rejected it.
         Dispatcher.UIThread.Post(() =>
         {
-            if (_shutdownCompleted)
+            if (_shutdownCompleted || ViewModel.IsSelectingNote || ViewModel.IsLoadingFolder)
             {
+                // A background read owns the requested row until its result is known.
                 return;
             }
 
@@ -301,7 +304,7 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.Enter)
         {
-            CommitTitleEdit(keepOpenOnFailure: true);
+            _ = HandleUiActionAsync("Rename note", () => CommitTitleEditAsync(keepOpenOnFailure: true));
             e.Handled = true;
         }
         else if (e.Key == Key.Escape)
@@ -315,10 +318,10 @@ public partial class MainWindow : Window
         object? sender,
         RoutedEventArgs e)
     {
-        CommitTitleEdit(keepOpenOnFailure: false);
+        _ = HandleUiActionAsync("Rename note", () => CommitTitleEditAsync(keepOpenOnFailure: false));
     }
 
-    private void CommitTitleEdit(bool keepOpenOnFailure)
+    private async Task CommitTitleEditAsync(bool keepOpenOnFailure)
     {
         if (_isCommittingTitleEdit || _titleEditTarget is null)
         {
@@ -328,7 +331,7 @@ public partial class MainWindow : Window
         _isCommittingTitleEdit = true;
         try
         {
-            if (ViewModel.TryRenameNoteTarget(
+            if (await ViewModel.RenameNoteTargetAsync(
                     _titleEditTarget,
                     SelectedNoteTitleEditor.Text ?? string.Empty))
             {
@@ -559,6 +562,24 @@ public partial class MainWindow : Window
         ViewModel.StatusText = $"{message}: {exception.Message}";
     }
 
+    // Modal dialogs and their callbacks can fail after the originating event
+    // returns. Keep these operational errors attached to the current window.
+    private async Task HandleUiActionAsync(string operation, Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (OperationCanceledException)
+        {
+            // A cancelled picker or dialog does not require user action.
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ReportUnhandled(operation, error);
+        }
+    }
+
     private void ReportUnhandled(string source, Exception exception)
     {
         _activityLog.TryWriteUnhandledException(source, exception);
@@ -714,7 +735,7 @@ public partial class MainWindow : Window
     private async void MainWindow_OnDrop(object? sender, DragEventArgs e)
     {
         // A window-background drop appends to the current note; it must not reuse a stale editor caret.
-        await HandleAttachmentDropAsync(e, ViewModel.SelectedNote, insertionIndex: null);
+        await HandleUiActionAsync("Drop attachments", () => HandleAttachmentDropAsync(e, ViewModel.SelectedNote, insertionIndex: null));
     }
 
     private void NoteRow_OnDragOver(object? sender, DragEventArgs e)
@@ -726,10 +747,8 @@ public partial class MainWindow : Window
     private async void NoteRow_OnDrop(object? sender, DragEventArgs e)
     {
         // A row has no caret, so pass null and let the import append to that row's note.
-        await HandleAttachmentDropAsync(
-            e,
-            (sender as Control)?.DataContext as NoteItem,
-            insertionIndex: null);
+        await HandleUiActionAsync("Drop attachments", () => HandleAttachmentDropAsync(
+            e, (sender as Control)?.DataContext as NoteItem, insertionIndex: null));
     }
 
     private void MarkdownEditor_OnDragOver(object? sender, DragEventArgs e)
@@ -740,7 +759,7 @@ public partial class MainWindow : Window
     private async void MarkdownEditor_OnDrop(object? sender, DragEventArgs e)
     {
         // Only a direct editor drop is allowed to use the editor's current insertion point.
-        await HandleAttachmentDropAsync(e, ViewModel.SelectedNote, MarkdownEditor.CaretIndex);
+        await HandleUiActionAsync("Drop attachments", () => HandleAttachmentDropAsync(e, ViewModel.SelectedNote, MarkdownEditor.CaretIndex));
     }
 
     private void SetAttachmentDragEffects(DragEventArgs e, NoteItem? targetNote)
@@ -839,7 +858,10 @@ public partial class MainWindow : Window
         MarkdownEditor.SelectedText = markdown;
     }
 
-    private async void Tags_OnClick(object? sender, RoutedEventArgs e)
+    private void Tags_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Assign tags", TagsAsync);
+
+    private async Task TagsAsync()
     {
         var target = ViewModel.CreateSelectedNoteOperationTarget();
         var context = ViewModel.CreateTagAssignmentContext();
@@ -852,12 +874,12 @@ public partial class MainWindow : Window
         var dialog = new AssignTagsDialog(context);
         if (await dialog.ShowDialog<bool>(this))
         {
-            ViewModel.ApplyTagsToNote(target, dialog.SelectedTags, context.SelectedTags);
+            await ViewModel.ApplyTagsToNoteAsync(target, dialog.SelectedTags, context.SelectedTags);
         }
     }
 
     private async void Plugins_OnClick(object? sender, RoutedEventArgs e)
-        => await ShowPluginsDialogAsync();
+        => await HandleUiActionAsync("Open Plugins", ShowPluginsDialogAsync);
 
     private Task ShowPluginsDialogAsync()
     {
@@ -865,7 +887,10 @@ public partial class MainWindow : Window
         return dialog.ShowDialog(this);
     }
 
-    private async void Preferences_OnClick(object? sender, RoutedEventArgs e)
+    private void Preferences_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Open Preferences", PreferencesAsync);
+
+    private async Task PreferencesAsync()
     {
         // The modal returns settings only after it has saved them successfully.
         var dialog = new PreferencesDialog(markdownFontFamilies, markdownFont, markdownFontStore, _activityLog);
@@ -875,11 +900,14 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void About_OnClick(object? sender, RoutedEventArgs e)
+    private void About_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Open About", AboutAsync);
+
+    private async Task AboutAsync()
     {
         var dialog = new AboutDialog();
         dialog.SetUpdateCheckState(_releaseState.Available, _updateCheckMessage, _updateCheckTask is { IsCompleted: false });
-        dialog.CheckForUpdatesRequested += async (_, _) => await CheckForUpdatesAsync();
+        dialog.CheckForUpdatesRequested += (_, _) => _ = HandleUiActionAsync("Check for updates", CheckForUpdatesAsync);
         _aboutDialog = dialog;
         try
         {
@@ -925,13 +953,12 @@ public partial class MainWindow : Window
         Resources["MarkdownFontSize"] = (double)preferences.SizeInPoints * (96d / 72d);
     }
 
-    private void OpenNoteFile_OnClick(object? sender, RoutedEventArgs e)
+    private async void OpenNoteFile_OnClick(object? sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem { CommandParameter: NoteItem note }) return;
-        if (!ViewModel.TrySaveVaultDrafts()) return;
-
         try
         {
+            if (!await ViewModel.TrySaveVaultDraftsAsync()) return;
             if (!File.Exists(note.SourceFilePath)) throw new FileNotFoundException("The note file no longer exists.");
             Process.Start(new ProcessStartInfo(note.SourceFilePath) { UseShellExecute = true });
         }
@@ -975,7 +1002,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void Delete_OnClick(object? sender, RoutedEventArgs e)
+    private void Delete_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Delete note", DeleteAsync);
+
+    private async Task DeleteAsync()
     {
         var target = ViewModel.CreateSelectedNoteDeletionTarget();
         if (target is null)
@@ -996,10 +1026,25 @@ public partial class MainWindow : Window
         }
     }
 
+    private void RetryFolderRefresh_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Refresh notes", () => ViewModel.RefreshMarkdownFolderAsync());
+
+    private async void RetryLoadSelectedNote_OnClick(object? sender, RoutedEventArgs e)
+        => await HandleUiActionAsync("Retry note read", ViewModel.RetryLoadSelectedNoteAsync);
+
+    private async void RetryDraftRecovery_OnClick(object? sender, RoutedEventArgs e)
+        => await HandleUiActionAsync("Retry draft recovery", ViewModel.RetryDraftRecoveryAsync);
+
+    private async void RetryConflictDiskCheck_OnClick(object? sender, RoutedEventArgs e)
+        => await HandleUiActionAsync("Retry disk check", ViewModel.RetryConflictDiskCheckAsync);
+
     private void RetryDraft_OnClick(object? sender, RoutedEventArgs e)
         => ViewModel.RetryDraftCheckpoint();
 
-    private async void DiscardReviewedDraft_OnClick(object? sender, RoutedEventArgs e)
+    private void DiscardReviewedDraft_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Discard draft", () => DiscardReviewedDraftAsync(sender));
+
+    private async Task DiscardReviewedDraftAsync(object? sender)
     {
         if (sender is Button { DataContext: MainViewModel.DraftAlternative alternative }
             && await new ConfirmDialog("Discard draft", "Discard this recovered draft?",
@@ -1043,13 +1088,16 @@ public partial class MainWindow : Window
 
     private void ReloadConflictNote_OnClick(object? sender, RoutedEventArgs e)
         // The view model retains the draft until this deliberate reload action is invoked.
-        => ViewModel.TryReloadSelectedNoteAfterSaveConflict();
+        => _ = HandleUiActionAsync("Reload note", () => ViewModel.ReloadConflictAsync());
 
     private void SaveMergedConflictDraft_OnClick(object? sender, RoutedEventArgs e)
         // The user can edit the preserved draft with the displayed disk text before this revalidated save.
-        => ViewModel.TrySaveMergedConflictDraft();
+        => _ = HandleUiActionAsync("Save merged draft", () => ViewModel.SaveConflictDraftAsync(ViewModel.PendingSaveConflict));
 
-    private async void OverwriteConflictNote_OnClick(object? sender, RoutedEventArgs e)
+    private void OverwriteConflictNote_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Overwrite disk", OverwriteConflictNoteAsync);
+
+    private async Task OverwriteConflictNoteAsync()
     {
         var conflict = ViewModel.PendingSaveConflict;
         if (conflict is null || !ViewModel.TryPrepareSaveConflictWrite())
@@ -1073,11 +1121,14 @@ public partial class MainWindow : Window
         if (await dialog.ShowDialog<bool>(this))
         {
             // Confirmation makes recreation after deletion and replacement after modification intentional.
-            ViewModel.TryOverwriteSelectedNoteAfterSaveConflict(conflict);
+            await ViewModel.SaveConflictDraftAsync(conflict);
         }
     }
 
-    private async void AcceptExternalDeletion_OnClick(object? sender, RoutedEventArgs e)
+    private void AcceptExternalDeletion_OnClick(object? sender, RoutedEventArgs e)
+        => _ = HandleUiActionAsync("Accept deletion", AcceptExternalDeletionAsync);
+
+    private async Task AcceptExternalDeletionAsync()
     {
         var conflict = ViewModel.PendingSaveConflict;
         if (conflict?.Kind != NoteSaveConflictKind.ExternalDeletion)
@@ -1099,7 +1150,7 @@ public partial class MainWindow : Window
 
     private async void Share_OnClick(object? sender, RoutedEventArgs e)
     {
-        await ShowShareDialogAsync();
+        await HandleUiActionAsync("Open Share", ShowShareDialogAsync);
     }
 
     private async Task ShowShareDialogAsync()
@@ -1183,7 +1234,7 @@ public partial class MainWindow : Window
                 break;
             case Key.O:
                 e.Handled = true;
-                await OpenPickedFolderAsync();
+                await HandleUiActionAsync("Choose folder", OpenPickedFolderAsync);
                 break;
         }
     }
@@ -1235,11 +1286,12 @@ public partial class MainWindow : Window
         }
 
         _shutdownInProgress = true;
+        var stoppingPlugins = false;
         IsEnabled = false;
         try
         {
             var imports = ViewModel.PauseAndWaitForPdfImportsAsync();
-            if (!ViewModel.TrySaveVaultDrafts())
+            if (!await ViewModel.TrySaveVaultDraftsAsync())
             {
                 return;
             }
@@ -1255,22 +1307,14 @@ public partial class MainWindow : Window
                 return;
             }
 
-            using var stopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try
+            stoppingPlugins = true;
+            if (!await _pluginManager.TryStopForShutdownAsync(TimeSpan.FromSeconds(10)))
             {
-                await _pluginManager.StopAllAsync(stopTimeout.Token).WaitAsync(stopTimeout.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                _activityLog.TryWriteOperationFailure("Plugin shutdown",
-                    new TimeoutException("The shutdown deadline elapsed while plugins were still stopping."));
-            }
-            catch (Exception exception)
-            {
-                _activityLog.TryWriteOperationFailure("Plugin shutdown", exception);
+                ViewModel.StatusText = "A plugin is still stopping. The window remains open. Try closing again shortly.";
+                return;
             }
 
-            if (!ViewModel.TrySaveVaultDrafts())
+            if (!await ViewModel.TrySaveVaultDraftsAsync())
             {
                 return;
             }
@@ -1291,6 +1335,10 @@ public partial class MainWindow : Window
             _shutdownCompleted = true;
             Close();
         }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ReportUnhandled("Close NoteManager", error);
+        }
         finally
         {
             _shutdownInProgress = false;
@@ -1298,6 +1346,12 @@ public partial class MainWindow : Window
             {
                 ViewModel.ResumePdfImports();
                 IsEnabled = true;
+                if (stoppingPlugins && ViewModel.IsFolderMode && _restartPlugins is not { IsCompleted: false })
+                {
+                    // Rebind after the old session drains, even when the final
+                    // draft save vetoed closing after a successful plugin stop.
+                    _restartPlugins = StartVaultPluginsAsync(ViewModel.CurrentFolderPath, ViewModel.VaultGeneration);
+                }
             }
         }
     }
@@ -1342,7 +1396,7 @@ public partial class MainWindow : Window
                     {
                         throw new NotSupportedException("Sharing is unavailable for this folder.");
                     }
-                    _ = ShowShareDialogAsync();
+                    _ = HandleUiActionAsync("Open Share", ShowShareDialogAsync);
                     return Task.CompletedTask;
                 },
                 cancellationToken),
@@ -1350,7 +1404,7 @@ public partial class MainWindow : Window
                 () =>
                 {
                     // The client drives the modal dialog after receiving the pipe response.
-                    _ = ShowPluginsDialogAsync();
+                    _ = HandleUiActionAsync("Open Plugins", ShowPluginsDialogAsync);
                     return Task.CompletedTask;
                 },
                 cancellationToken),
@@ -1358,7 +1412,7 @@ public partial class MainWindow : Window
                 () =>
                 {
                     // This opens the File menu's picker. The client still chooses the documents.
-                    _ = ShowPdfDocumentPickerAsync();
+                    _ = HandleUiActionAsync("Open PDF picker", ShowPdfDocumentPickerAsync);
                     return Task.CompletedTask;
                 },
                 cancellationToken));
@@ -1382,12 +1436,13 @@ public partial class MainWindow : Window
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return await Dispatcher.UIThread.InvokeAsync(
+        var save = await Dispatcher.UIThread.InvokeAsync(
             () => IsCurrentPluginVault(vaultPath)
-                  // Plugin saves must update search immediately because Git may not alter the pulled tree.
-                  && ViewModel.TrySaveSelectedNote(updateSearchIndex: true),
+                ? ViewModel.TrySaveSelectedNoteAsync(updateSearchIndex: true)
+                : Task.FromResult(false),
             DispatcherPriority.Normal,
             cancellationToken);
+        return await save;
     }
 
     private Task RefreshDocumentsForPluginAsync(
@@ -1396,7 +1451,7 @@ public partial class MainWindow : Window
         => RunOnUiThreadAsync(
             () => !_shutdownInProgress && !_shutdownCompleted && IsCurrentPluginVault(vaultPath)
                 // Never allow a plugin from an old vault to reload documents into the current vault.
-                ? ViewModel.RefreshMarkdownFolderAsync(cancellationToken)
+                ? ViewModel.RefreshPluginDocumentsAsync(cancellationToken)
                 : Task.CompletedTask,
             cancellationToken);
 

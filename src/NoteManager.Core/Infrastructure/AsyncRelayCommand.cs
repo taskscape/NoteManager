@@ -4,7 +4,8 @@ namespace NoteManager.App.Infrastructure;
 
 public sealed class AsyncRelayCommand(
     Func<object?, Task> execute,
-    Func<object?, bool>? canExecute = null) : ICommand
+    Func<object?, bool>? canExecute = null,
+    Action<Exception>? reportFailure = null) : ICommand
 {
     private bool _isRunning;
 
@@ -25,6 +26,11 @@ public sealed class AsyncRelayCommand(
         try
         {
             await execute(parameter);
+        }
+        catch (Exception error) when (reportFailure is not null && error is not OutOfMemoryException)
+        {
+            // An async command has no awaiting caller to receive its failure.
+            reportFailure(error);
         }
         finally
         {

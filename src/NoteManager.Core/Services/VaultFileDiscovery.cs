@@ -18,7 +18,8 @@ internal static class VaultFileDiscovery
         string folderPath,
         string pattern,
         EnumerationOptions options,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<string>? foundStage = null)
     {
         var ignoreCase = options.MatchCasing switch
         {
@@ -36,7 +37,14 @@ internal static class VaultFileDiscovery
             ShouldRecursePredicate = (ref FileSystemEntry entry) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return !IsConversionStage(entry.FileName) && !IsInfrastructure(entry.FileName);
+                // The converter can recover abandoned stages without exposing
+                // private input copies or partial results to ordinary vault scans.
+                if (IsConversionStage(entry.FileName))
+                {
+                    foundStage?.Invoke(entry.ToSpecifiedFullPath());
+                    return false;
+                }
+                return !IsInfrastructure(entry.FileName);
             },
             ShouldIncludePredicate = (ref FileSystemEntry entry) =>
             {

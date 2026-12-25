@@ -12,10 +12,12 @@ internal sealed partial class InfostackerPublishingService
 
     private async Task<PublicationVersion> GetVersionAsync(Guid id, CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, NoteUri(id));
-        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
-            .ConfigureAwait(false);
+        using var response = await HttpReadRetry.GetAsync(_httpClient, () =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, NoteUri(id));
+            request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+            return request;
+        }, token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             throw await FailureAsync(response, token).ConfigureAwait(false);
@@ -86,9 +88,16 @@ internal sealed partial class InfostackerPublishingService
                 if (response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests)
                 {
                     var pending = _publications.ReadLocal(location);
-                    if (pending.PendingHash is not null)
+                    if (pending.PendingHash is not null || pending.Id is not null)
                     {
-                        _publications.Save(location, pending with { RetryAfter = RetryTime(response) });
+                        // A conditional update has an ID, not a pending payload.
+                        // Preserve the receipt and its version until the deadline expires.
+                        var deadline = RetryTime(response);
+                        if (pending.RetryAfter is { } previous && (deadline is null || previous > deadline))
+                        {
+                            deadline = previous;
+                        }
+                        _publications.Save(location, pending with { RetryAfter = deadline });
                     }
                 }
 

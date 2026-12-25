@@ -34,8 +34,10 @@ internal sealed class AboutUiTests : UiTestBase
         proxy.Start();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var app = Launch(httpsProxy: new Uri($"http://{proxy.LocalEndpoint}"));
-        using (var startupRequest = await proxy.AcceptTcpClientAsync(timeout.Token))
+        // Exhaust the bounded GET retry budget before testing manual retry.
+        for (var attempt = 0; attempt < 3; attempt++)
         {
+            using var startupRequest = await proxy.AcceptTcpClientAsync(timeout.Token);
             await RejectUpdateRequestAsync(startupRequest, timeout.Token);
         }
 
@@ -51,6 +53,11 @@ internal sealed class AboutUiTests : UiTestBase
         using var manualRequest = await proxy.AcceptTcpClientAsync(timeout.Token);
         UiWait.Until(() => !button.IsEnabled && Status() == "Checking for updates…", "the manual check to be in progress");
         await RejectUpdateRequestAsync(manualRequest, timeout.Token);
+        for (var attempt = 1; attempt < 3; attempt++)
+        {
+            using var retry = await proxy.AcceptTcpClientAsync(timeout.Token);
+            await RejectUpdateRequestAsync(retry, timeout.Token);
+        }
         UiWait.Until(() => button.IsEnabled && Status() == failureMessage, "the manual check to allow retry");
         CloseAbout(app, dialog);
     }

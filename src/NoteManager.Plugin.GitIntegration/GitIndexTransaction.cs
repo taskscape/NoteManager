@@ -8,7 +8,8 @@ internal sealed class GitIndexTransaction : IDisposable
     private readonly string _indexPath;
     private readonly string _lockPath;
     private readonly FileStream _checkoutLock;
-    private bool _published;
+    private static readonly byte[] Owner = "NoteManager checkout lock v1\n"u8.ToArray();
+    private readonly string _installPath;
 
     // The index, the worktree and HEAD are separate writes. A restart needs enough
     // evidence to distinguish a completed checkout from a user's later staging.
@@ -16,7 +17,11 @@ internal sealed class GitIndexTransaction : IDisposable
         string Branch, string Base, string? Target, string Upstream,
         Dictionary<string, DateTimeOffset> EditTimes, string? IndexName,
         string? OriginalHash, string? PreparedHash, bool IsIntegration,
-        string[] Resolutions);
+        string[] Resolutions)
+    {
+        public string? BeforeTree { get; init; }
+        public Pending? PreviousIntegration { get; init; }
+    }
 
     private string JournalPath => Path.Combine(Path.GetDirectoryName(_indexPath)!, "notemanager-sync.json");
 
@@ -97,7 +102,7 @@ internal sealed class GitIndexTransaction : IDisposable
     }
 
     internal Pending Begin(string branch, string baseline, string? target, string upstream,
-        Dictionary<string, DateTimeOffset> times, bool integration, string[] resolutions)
+        Dictionary<string, DateTimeOffset> times, bool integration, string[] resolutions, string beforeTree)
     {
         if (HashFile(_indexPath) != _originalHash)
         {
@@ -105,7 +110,12 @@ internal sealed class GitIndexTransaction : IDisposable
         }
 
         var record = new Pending(branch, baseline, target, upstream, times, Path.GetFileName(TemporaryIndexPath),
-            _originalHash, null, integration, resolutions);
+            _originalHash, null, integration, resolutions)
+        {
+            BeforeTree = beforeTree,
+            // A rejected merge must retain the edit times of a preceding local commit.
+            PreviousIntegration = integration ? ReadPending() : null
+        };
         SavePending(record);
         RetainTemporaryIndex();
         return record;
@@ -118,6 +128,36 @@ internal sealed class GitIndexTransaction : IDisposable
         SavePending(pending);
         Install(pending, TemporaryIndexPath);
         _retainTemporaryIndex = false;
+    }
+
+    internal bool CanVerifyRejection(Pending pending, string branch, string head)
+        => pending.Branch == branch && pending.Base == head && pending.PreparedHash is null
+            && pending.BeforeTree is not null && pending.IndexName is not null
+            && HashFile(_indexPath) == pending.OriginalHash;
+
+    internal string PreparedPath(Pending pending)
+        => Path.Combine(Path.GetDirectoryName(_indexPath)!, pending.IndexName!);
+
+    internal Pending? RetireRejected(Pending pending)
+    {
+        // The caller has proved that the branch, live index and worktree still
+        // match the recorded pre-operation state under the checkout lock.
+        var prior = pending.PreviousIntegration;
+        if (prior is null)
+        {
+            File.Delete(JournalPath);
+        }
+        else
+        {
+            if (prior.Branch != pending.Branch || prior.Target != pending.Base || prior.IndexName is not null
+                || prior.Upstream != pending.Upstream || prior.IsIntegration || prior.EditTimes is null)
+            {
+                throw new IOException($"Invalid preceding transaction in '{JournalPath}'.");
+            }
+            SavePending(prior);
+        }
+        TryDelete(PreparedPath(pending));
+        return prior;
     }
 
     internal Pending? Recover(Pending pending, string branch, string head)
@@ -180,12 +220,17 @@ internal sealed class GitIndexTransaction : IDisposable
         _indexPath = Path.Combine(gitDirectory, "index");
         _lockPath = _indexPath + ".lock";
         TemporaryIndexPath = Path.Combine(gitDirectory, $"notemanager-checkout-{Guid.NewGuid():N}.index");
+        _installPath = TemporaryIndexPath + ".install";
 
         // Git checkout and other writers must claim the live index lock. Our Git commands
         // use the private index while we own that same lock, including the final mutation.
         _checkoutLock = new FileStream(_lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         try
         {
+            // Keep the ownership marker intact through publication. An empty
+            // or ordinary Git lock is never evidence of a dead NoteManager.
+            _checkoutLock.Write(Owner);
+            _checkoutLock.Flush(flushToDisk: true);
             if (File.Exists(_indexPath))
             {
                 File.Copy(_indexPath, TemporaryIndexPath);
@@ -199,6 +244,33 @@ internal sealed class GitIndexTransaction : IDisposable
         }
     }
 
+    internal static bool TryRecoverOwnedLock(string gitDirectory)
+    {
+        var path = Path.Combine(gitDirectory, "index.lock");
+        try
+        {
+            // The vault synchronization lock excludes another NoteManager cycle.
+            // Delete only a complete marker and only while holding its handle.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            if (stream.Length != Owner.Length)
+            {
+                return false;
+            }
+            var marker = new byte[Owner.Length];
+            stream.ReadExactly(marker);
+            if (!marker.AsSpan().SequenceEqual(Owner))
+            {
+                return false;
+            }
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     public string TemporaryIndexPath { get; }
 
     public void RetainTemporaryIndex() => _retainTemporaryIndex = true;
@@ -208,14 +280,13 @@ internal sealed class GitIndexTransaction : IDisposable
         try
         {
             using (var updatedIndex = File.OpenRead(prepared))
+            using (var destination = new FileStream(_installPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                updatedIndex.CopyTo(_checkoutLock);
+                updatedIndex.CopyTo(destination);
+                destination.Flush(flushToDisk: true);
             }
-
-            _checkoutLock.Flush(flushToDisk: true);
-            _checkoutLock.Dispose();
-            File.Move(_lockPath, _indexPath, overwrite: true);
-            _published = true;
+            // Publish the prepared bytes atomically while the Git lock is still held.
+            File.Move(_installPath, _indexPath, overwrite: true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -228,10 +299,8 @@ internal sealed class GitIndexTransaction : IDisposable
     public void Dispose()
     {
         _checkoutLock.Dispose();
-        if (!_published)
-        {
-            TryDelete(_lockPath);
-        }
+        TryDelete(_lockPath);
+        TryDelete(_installPath);
 
         if (!_retainTemporaryIndex)
         {

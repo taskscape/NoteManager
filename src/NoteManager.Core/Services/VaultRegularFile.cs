@@ -89,9 +89,11 @@ internal static class VaultRegularFile
         }
         while (result < 0 && error == Interrupted);
 
-        if (result < 0 && error == (OperatingSystem.IsMacOS() ? 35 : 11))
+        // A filesystem that refuses flock cannot guarantee a stable shared read.
+        if (result < 0)
         {
-            throw new IOException($"The vault file '{path}' is in use.", new Win32Exception(error));
+            var cause = new Win32Exception(error);
+            throw new IOException($"Could not lock the vault file '{path}'. {cause.Message}", cause);
         }
     }
 

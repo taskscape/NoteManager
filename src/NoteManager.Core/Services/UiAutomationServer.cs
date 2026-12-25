@@ -23,6 +23,8 @@ public sealed class UiAutomationServer : IDisposable
     private readonly Func<CancellationToken, Task>? _showPdfPicker;
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _listenerTask;
+    private int _disposed;
+    internal Func<CancellationToken, Task>? BeforeAccept { get; init; }
 
     public UiAutomationServer(
         string pipeName,
@@ -76,6 +78,10 @@ public sealed class UiAutomationServer : IDisposable
         {
             try
             {
+                if (BeforeAccept is { } beforeAccept)
+                {
+                    await beforeAccept(cancellationToken);
+                }
                 await ListenForOneCommandAsync(cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -86,14 +92,19 @@ public sealed class UiAutomationServer : IDisposable
             {
                 // A stalled client owns only its connection.
             }
-            catch (IOException) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                if (exception is not IOException)
+                {
+                    new ApplicationActivityLog().TryWriteOperationFailure("Automation listener", exception);
+                }
+
+                // Recreate the pipe after a failed accept without spinning on persistent errors.
                 await Task.Delay(100, cancellationToken);
-            }
-            catch (Exception exception)
-            {
-                new ApplicationActivityLog().TryWriteOperationFailure("Automation listener", exception);
-                return;
             }
         }
     }
@@ -252,7 +263,28 @@ public sealed class UiAutomationServer : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _cancellation.Cancel();
-        _cancellation.Dispose();
+        // A callback may be waiting for the UI thread that requested disposal.
+        // Transfer cleanup to the listener instead of blocking that dispatcher.
+        if (_listenerTask is { } listener)
+        {
+            _ = listener.ContinueWith(task =>
+            {
+                if (task.Exception is { } error)
+                {
+                    new ApplicationActivityLog().TryWriteOperationFailure("Automation listener", error);
+                }
+                _cancellation.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        else
+        {
+            _cancellation.Dispose();
+        }
     }
 }

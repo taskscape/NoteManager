@@ -6,6 +6,7 @@ namespace NoteManager.Plugin.Infostacker;
 internal sealed class InfostackerPlugin : INoteSharingPlugin
 {
     private CancellationTokenSource? _session;
+    private Task _drain = Task.CompletedTask;
 
     public PluginMetadata Metadata { get; } = new(
         "infostacker",
@@ -15,35 +16,38 @@ internal sealed class InfostackerPlugin : INoteSharingPlugin
 
     public INotePublisher? Publisher { get; private set; }
 
-    public Task StartAsync(PluginHostContext context, CancellationToken cancellationToken = default)
+    public async Task StartAsync(PluginHostContext context, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        EndSession();
+        await StopAsync(cancellationToken);
         _session = new CancellationTokenSource();
         Publisher = new InfostackerPublishingService(baseUri: context.InfostackerBaseUri)
         {
             Lifetime = _session.Token
         };
-        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken = default)
     {
-        EndSession();
-        return Task.CompletedTask;
+        if (_session is { } session && Publisher is InfostackerPublishingService service)
+        {
+            Publisher = null;
+            _session = null;
+            session.Cancel();
+            _drain = FinishSessionAsync(session, service);
+        }
+        return _drain.WaitAsync(cancellationToken);
     }
 
-    public ValueTask DisposeAsync()
-    {
-        EndSession();
-        return ValueTask.CompletedTask;
-    }
+    public async ValueTask DisposeAsync() => await StopAsync();
 
-    private void EndSession()
+    private static async Task FinishSessionAsync(CancellationTokenSource session, InfostackerPublishingService service)
     {
-        Publisher = null;
-        using var session = _session;
-        _session = null;
-        session?.Cancel();
+        // A timed-out caller may stop waiting, but the next start must join the
+        // previous upload and its receipt write before creating a new session.
+        using (session)
+        {
+            await service.DrainAsync().ConfigureAwait(false);
+        }
     }
 }

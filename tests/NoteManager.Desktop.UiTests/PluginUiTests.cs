@@ -183,6 +183,7 @@ internal sealed class PluginUiTests : UiTestBase
     {
         var failStop = true;
         var store = new PluginActivationStore();
+        PluginHostContext? retained = null;
         var plugin = new ShutdownPlugin("retry-stop", async () =>
         {
             if (failStop)
@@ -190,7 +191,7 @@ internal sealed class PluginUiTests : UiTestBase
                 await new PluginActivationStore().SetEnabledAsync(Vault.RootPath, "other-plugin", true);
                 throw new IOException("Plugin is still working.");
             }
-        });
+        }, context => retained = context);
         store.Save(Vault.RootPath, [plugin.Metadata.Id]);
         var manager = CreatePluginManager(plugin);
         await manager.SetVaultAsync(Vault.RootPath);
@@ -201,6 +202,7 @@ internal sealed class PluginUiTests : UiTestBase
         Assert.That(entry.IsEnabled, Is.True);
         Assert.That(entry.IsRunning, Is.True);
         Assert.That(entry.Status, Does.Contain("Plugin is still working"));
+        Assert.That(await retained!.SaveActiveNoteAsync(default), Is.True);
         Assert.That(store.Load(Vault.RootPath), Does.Contain(plugin.Metadata.Id));
         Assert.That(store.Load(Vault.RootPath), Does.Contain("other-plugin"));
 
@@ -208,6 +210,35 @@ internal sealed class PluginUiTests : UiTestBase
         await manager.SetEnabledAsync(entry, false);
         Assert.That(entry.IsRunning, Is.False);
         Assert.That(store.Load(Vault.RootPath), Does.Not.Contain(plugin.Metadata.Id));
+    }
+
+    [Test]
+    public async Task ShutdownTimeoutKeepsTheWorkerQuarantinedUntilItDrains()
+    {
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopCalls = 0;
+        var plugin = new ShutdownPlugin("slow", () =>
+        {
+            stopCalls++;
+            return stopped.Task;
+        });
+        new PluginActivationStore().Save(Vault.RootPath, [plugin.Metadata.Id]);
+        var manager = CreatePluginManager(plugin);
+        await manager.SetVaultAsync(Vault.RootPath);
+        try
+        {
+            Assert.That(await manager.TryStopForShutdownAsync(TimeSpan.FromMilliseconds(100)), Is.False);
+            Assert.That(manager.Plugins.Single().IsEnabled, Is.True);
+            Assert.That(await manager.TryStopForShutdownAsync(TimeSpan.FromMilliseconds(100)), Is.False);
+            Assert.That(stopCalls, Is.EqualTo(1), "A second close must join the original stop.");
+        }
+        finally
+        {
+            stopped.TrySetResult();
+        }
+        await manager.SetVaultAsync(Vault.RootPath);
+        Assert.That(manager.Plugins.Single().IsRunning, Is.True);
+        await manager.StopAllAsync();
     }
 
     private PluginManager CreatePluginManager(INoteManagerPlugin plugin)

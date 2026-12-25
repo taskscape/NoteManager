@@ -1354,6 +1354,166 @@ public sealed class GitSynchronizationServiceTests
         Assert.Contains("upstream", state.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task RejectedCommitCanBeRetriedWithoutDiscardingTheDraft()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        var git = Path.Combine(working, ".git");
+        var hook = Path.Combine(git, "hooks", "pre-commit");
+        Directory.CreateDirectory(Path.GetDirectoryName(hook)!);
+        File.WriteAllText(hook, "#!/bin/sh\nexit 1\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        File.WriteAllText(Path.Combine(working, "note.md"), "draft");
+        var (service, context) = CreateSynchronization(working);
+        Assert.False((await service.SynchronizeAsync(context)).Succeeded);
+        Assert.True(File.Exists(Path.Combine(git, "notemanager-sync.json")));
+        File.Delete(hook);
+
+        var retry = await CreateSynchronization(working).Service.SynchronizeAsync(context);
+        Assert.True(retry.Succeeded, retry.Message);
+        Assert.Equal("draft", RunGit(repository.BareRemote, "show", "HEAD:note.md"));
+        Assert.NotEmpty(RunGit(working, "for-each-ref", "refs/notemanager/recovery"));
+        Assert.False(File.Exists(Path.Combine(git, "notemanager-sync.json")));
+    }
+
+    [Fact]
+    public async Task RejectedCommitWithLaterChangesKeepsTheRecoveryJournalAndBothVersions()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        var git = Path.Combine(working, ".git");
+        var hook = Path.Combine(git, "hooks", "pre-commit");
+        Directory.CreateDirectory(Path.GetDirectoryName(hook)!);
+        File.WriteAllText(hook, "#!/bin/sh\nexit 1\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        var path = Path.Combine(working, "note.md");
+        File.WriteAllText(path, "first draft");
+        var (service, context) = CreateSynchronization(working);
+        Assert.False((await service.SynchronizeAsync(context)).Succeeded);
+        File.Delete(hook);
+        File.WriteAllText(path, "later revision");
+        var head = RunGit(working, "rev-parse", "HEAD");
+        var result = await CreateSynchronization(working).Service.SynchronizeAsync(context);
+        Assert.False(result.Succeeded);
+        Assert.Equal(head, RunGit(working, "rev-parse", "HEAD"));
+        Assert.Equal("later revision", File.ReadAllText(path));
+        Assert.True(File.Exists(Path.Combine(git, "notemanager-sync.json")));
+        var snapshot = RunGit(working, "for-each-ref", "--format=%(refname)", "refs/notemanager/recovery");
+        Assert.Equal("first draft", RunGit(working, "show", snapshot + ":note.md"));
+    }
+
+    [Fact]
+    public async Task RejectedFastForwardCanResumeAfterCollisionIsRemoved()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        repository.CloneForRemoteChanges();
+        var working = repository.WorkingCopy;
+        var tip = AddUpstreamFile(repository, "incoming.md");
+        var (service, context) = CreateSynchronization(working);
+        var path = Path.Combine(working, "incoming.md");
+        var rejected = await service.SynchronizeAsync(context with
+        {
+            ReportStatus = status =>
+            {
+                if (status.StartsWith("Applying the Git fast-forward", StringComparison.Ordinal))
+                {
+                    File.WriteAllText(path, "new local file");
+                }
+            }
+        });
+        Assert.False(rejected.Succeeded);
+        Assert.Equal("new local file", File.ReadAllText(path));
+        File.Move(path, Path.Combine(repository.Root, "preserved.md"));
+        var retry = await CreateSynchronization(working).Service.SynchronizeAsync(context);
+        Assert.True(retry.Succeeded, retry.Message);
+        Assert.Equal(tip, RunGit(working, "rev-parse", "HEAD"));
+    }
+
+    [Fact]
+    public async Task OnlyAnAbandonedNoteManagerLockIsRecoverable()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        var git = Path.Combine(working, ".git");
+        var path = Path.Combine(git, "index.lock");
+        var (service, context) = CreateSynchronization(working);
+        File.WriteAllText(path, "foreign lock");
+        Assert.False((await service.SynchronizeAsync(context)).Succeeded);
+        Assert.Equal("foreign lock", File.ReadAllText(path));
+        File.Delete(path);
+
+        byte[] marker;
+        using (var transaction = new GitIndexTransaction(git))
+        {
+            Assert.False((await service.SynchronizeAsync(context)).Succeeded);
+            Assert.True(File.Exists(path));
+        }
+        // A crash leaves the complete ownership marker without an open handle.
+        marker = "NoteManager checkout lock v1\n"u8.ToArray();
+        File.WriteAllBytes(path, marker);
+        var result = await service.SynchronizeAsync(context);
+        Assert.True(result.Succeeded, result.Message);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task TransientPushFailureRetriesTheSameCommitWithoutRestaging()
+    {
+        using var repository = new DisposableGitRepository();
+        repository.Initialize();
+        var working = repository.WorkingCopy;
+        var hook = Path.Combine(working, ".git", "hooks", "pre-push");
+        Directory.CreateDirectory(Path.GetDirectoryName(hook)!);
+        // A temporary local hook simulates a transport failure once. The
+        // remote repository and the complete retry path still use real Git.
+        File.WriteAllText(hook, """
+            #!/bin/sh
+            echo "$1" >> .git/attempts
+            if ! test -f .git/failed-once; then
+              touch .git/failed-once
+              echo 'connection reset by peer' >&2
+              exit 1
+            fi
+            """.ReplaceLineEndings("\n"));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        var original = RunGit(working, "rev-parse", "HEAD");
+        File.WriteAllText(Path.Combine(working, "note.md"), "save once");
+        var (service, context) = CreateSynchronization(working);
+        var result = await service.SynchronizeAsync(context);
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(2, File.ReadAllLines(Path.Combine(working, ".git", "attempts")).Length);
+        Assert.Equal("1", RunGit(working, "rev-list", "--count", original + "..HEAD"));
+        Assert.Equal(RunGit(working, "rev-parse", "HEAD"), RunGit(repository.BareRemote, "rev-parse", "HEAD"));
+    }
+
+    [Theory]
+    [InlineData("Could not resolve host", true)]
+    [InlineData("connection reset by peer", true)]
+    [InlineData("The requested URL returned error: 503", true)]
+    [InlineData("Authentication failed", false)]
+    [InlineData("non-fast-forward", false)]
+    [InlineData("Permission denied (publickey)", false)]
+    public void OnlyTransientNetworkFailuresAreRetried(string diagnostic, bool retry)
+    {
+        var failure = new GitCommandResult(128, "", diagnostic, TimeSpan.Zero, false, false);
+        Assert.Equal(retry, GitSynchronizationService.IsTransientNetworkFailure(failure));
+        Assert.False(GitSynchronizationService.IsTransientNetworkFailure(failure with { WasCancelled = true }));
+    }
+
     private static bool GitIsAvailable()
     {
         try

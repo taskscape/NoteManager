@@ -1,4 +1,5 @@
 using System.Text.Json;
+using NoteManager.App.Services;
 using System.Text.Json.Serialization;
 
 namespace NoteManager.Plugin.DocumentConversion;
@@ -35,24 +36,15 @@ public sealed class DocumentConversionOptions
         catch (FileNotFoundException)
         {
             var defaults = new DocumentConversionOptions();
-            var temporaryPath = Path.Combine(configurationDirectory, $".settings-{Guid.NewGuid():N}.tmp");
             try
             {
-                File.WriteAllText(temporaryPath, JsonSerializer.Serialize(defaults, JsonOptions));
-                try
-                {
-                    File.Move(temporaryPath, path);
-                    return defaults;
-                }
-                catch (IOException) when (File.Exists(path))
-                {
-                    // A concurrent creator owns the settings. Honor the file it published.
-                    return ReadOptions(path);
-                }
+                DurableFile.WriteText(path, JsonSerializer.Serialize(defaults, JsonOptions), overwrite: false);
+                return defaults;
             }
-            finally
+            catch (IOException) when (File.Exists(path))
             {
-                File.Delete(temporaryPath);
+                // A concurrent creator owns the settings. Honor the file it published.
+                return ReadOptions(path);
             }
         }
     }

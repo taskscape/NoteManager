@@ -1548,6 +1548,127 @@ public sealed class InfostackerPublishingServiceTests
         Assert.Empty(handler.Requests);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetryOriginalSurvivesPendingMarkerOrVerifiedRename(bool marked)
+    {
+        using var vault = new TestVault();
+        var body = marked ? "body\n\n%% infostacker:pending 1234567890abcdef1234567890abcdef %%" : "body";
+        var path = vault.Write("Plan.md", body);
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable), Success());
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, Path.Combine(vault.Path, "receipts"));
+        var service = Restart();
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(path), vault.Path));
+        if (!marked)
+        {
+            var destination = Path.Combine(vault.Path, "New.md");
+            service.MoveNote(path, destination, MarkdownFileRevision.Read(path), () => File.Move(path, destination));
+            path = destination;
+        }
+        var state = Restart().GetPublication(path, body).State;
+        Assert.NotNull(state.Original);
+        Assert.Equal(Url, await Restart().RetryOriginalAsync(path, vault.Path, state, default));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+        Assert.Equal(handler.Requests[0].Fingerprint, handler.Requests[1].Fingerprint);
+        // Multipart boundaries are random. Compare the previously reviewed text.
+        Assert.Contains("Plan\n\nbody", handler.Requests[0].Body);
+        Assert.Contains("Plan\n\nbody", handler.Requests[1].Body);
+        Assert.Equal(Guid.Parse(Id), Restart().GetPublication(path, body).State.Id);
+    }
+
+    [Fact]
+    public async Task RenameWithALockedReceiptLeavesTheOriginalUploadRecoverable()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "body");
+        var destination = Path.Combine(vault.Path, "New.md");
+        var storage = Path.Combine(vault.Path, "receipts");
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable), Success());
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, storage);
+        var service = Restart();
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(path), vault.Path));
+        var receipt = Directory.GetFiles(storage, "*.json").Single();
+        var revision = MarkdownFileRevision.Read(path);
+        using (File.Open(receipt, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<PublishingException>(() =>
+                service.MoveNote(path, destination, revision, () => File.Move(path, destination)));
+            Assert.True(File.Exists(path));
+            Assert.False(File.Exists(destination));
+        }
+        // A filesystem collision must roll back only the reservation.
+        Assert.Throws<IOException>(() => service.MoveNote(path, destination, revision, () => throw new IOException()));
+        Assert.Equal(receipt, Assert.Single(Directory.GetFiles(storage, "*.json")));
+        service.MoveNote(path, destination, revision, () => File.Move(path, destination));
+        var saved = Restart().GetPublication(destination, "body").State;
+        Assert.Equal(handler.Requests[0].Key, saved.Key);
+        Assert.Equal(Url, await Restart().RetryOriginalAsync(destination, vault.Path, saved, default));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task ConditionalUpdateHonorsTheBusyDeadlineAcrossRestarts(HttpStatusCode status)
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "body");
+        var handler = new ProtocolHandler(Success(), new HttpResponseMessage(status)
+        {
+            Headers = { RetryAfter = new(TimeSpan.FromMinutes(5)) }
+        });
+        using var client = new HttpClient(handler);
+        InfostackerPublishingService Restart() => new(client, new Uri("https://example.test/"), null, Path.Combine(vault.Path, "receipts"));
+        var note = CreateNote(path);
+        await Restart().PublishAsync(note, vault.Path);
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        var state = Restart().GetPublication(path, "body").State;
+        Assert.NotNull(state.RetryAfter);
+        Assert.Equal("\"v1\"", state.ETag);
+        await Assert.ThrowsAsync<PublishingException>(() => Restart().PublishAsync(note, vault.Path));
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task TimedOutOriginalReplayKeepsTheKeyForTheNextAttempt()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", "body");
+        var storage = Path.Combine(vault.Path, "receipts");
+        var endpoint = new Uri("https://example.test/");
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable), Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, endpoint, null, storage);
+        await Assert.ThrowsAsync<PublishingException>(() => service.PublishAsync(CreateNote(path), vault.Path));
+        var pending = service.GetPublication(path, "body").State;
+        using var stalled = new HttpClient(new StallingResponseHandler());
+        var timeout = new InfostackerPublishingService(stalled, endpoint, TimeSpan.FromMilliseconds(150), storage);
+        var error = await Assert.ThrowsAsync<PublishingException>(() =>
+            timeout.RetryOriginalAsync(path, vault.Path, pending, default));
+        Assert.Contains("timed out", error.Message, StringComparison.OrdinalIgnoreCase);
+        var recovered = service.GetPublication(path, "body").State;
+        Assert.Equal(pending.Key, recovered.Key);
+        Assert.Equal(pending.PendingHash, recovered.PendingHash);
+        Assert.Equal(Url, await service.RetryOriginalAsync(path, vault.Path, recovered, default));
+        Assert.Equal(handler.Requests[0].Key, handler.Requests[1].Key);
+    }
+
+    [Fact]
+    public async Task VerificationRetriesOnlyTheIdempotentGet()
+    {
+        using var vault = new TestVault();
+        var path = vault.Write("Plan.md", $"body\n\n%% infostacker:published {Id} %%");
+        var handler = new ProtocolHandler(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable), Success());
+        using var client = new HttpClient(handler);
+        var service = new InfostackerPublishingService(client, new Uri("https://example.test/"));
+        Assert.Equal(Url, await service.PublishAsync(CreateNote(path), vault.Path));
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+    }
+
     private static async Task WaitForIndexAsync(MainViewModel viewModel)
     {
         // Publishing schedules indexing after saving, so wait before the temporary vault is deleted.

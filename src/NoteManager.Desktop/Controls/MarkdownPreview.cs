@@ -129,7 +129,15 @@ public sealed class MarkdownPreview : Border
         }
         else if (source.Length <= BackgroundParseLength)
         {
-            ShowDocument(ParseBounded(source, CancellationToken.None));
+            try
+            {
+                ShowDocument(ParseBounded(source, CancellationToken.None));
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                new ApplicationActivityLog().TryWriteOperationFailure("Preview Markdown", error);
+                ShowDocument(null);
+            }
         }
         else
         {
@@ -143,7 +151,6 @@ public sealed class MarkdownPreview : Border
     private void ClearPreview()
     {
         _previewCancellation?.Cancel();
-        _previewCancellation?.Dispose();
         _previewCancellation = null;
         _renderedMarkdown = null;
         _renderedAttachments = null;
@@ -161,14 +168,30 @@ public sealed class MarkdownPreview : Border
                 if (ReferenceEquals(_previewCancellation, cancellation))
                 {
                     _previewCancellation = null;
-                    cancellation.Dispose();
                     ShowDocument(document);
                 }
             }, DispatcherPriority.Background, token);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception error) when (token.IsCancellationRequested && error is OperationCanceledException or ObjectDisposedException)
         {
             // A different note or editor mode replaced this preview.
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            new ApplicationActivityLog().TryWriteOperationFailure("Preview Markdown", error);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (ReferenceEquals(_previewCancellation, cancellation))
+                {
+                    _previewCancellation = null;
+                    ShowDocument(null);
+                }
+            });
+        }
+        finally
+        {
+            // Keep the token source alive until parsing and dispatch have both finished.
+            cancellation.Dispose();
         }
     }
 

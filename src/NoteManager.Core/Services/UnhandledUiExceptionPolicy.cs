@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
 
 namespace NoteManager.App.Services;
 
@@ -15,14 +17,17 @@ public static class UnhandledUiExceptionPolicy
 
     private static bool IsRecoverable(Exception exception)
     {
-        if (exception is UnauthorizedAccessException or COMException)
+        // Operational errors can be reported without taking down the editor.
+        if (exception is UnauthorizedAccessException or COMException or IOException or SqliteException
+            or HttpRequestException or TimeoutException or JsonException or OperationCanceledException)
         {
             return true;
         }
 
         if (exception is AggregateException aggregate)
         {
-            return aggregate.Flatten().InnerExceptions.Any(IsRecoverable);
+            var errors = aggregate.Flatten().InnerExceptions;
+            return errors.Count > 0 && errors.All(IsRecoverable);
         }
 
         return exception.InnerException is not null

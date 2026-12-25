@@ -56,7 +56,7 @@ public sealed class GitSynchronizationService(
         FileStream? synchronizationLock;
         try
         {
-            synchronizationLock = PluginFileLock.TryAcquire(lockPath);
+            synchronizationLock = await PluginFileLock.TryAcquireAsync(lockPath, cancellationToken);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -77,6 +77,12 @@ public sealed class GitSynchronizationService(
 
         await using var heldSynchronizationLock = synchronizationLock;
         var state = await _inspector.InspectAsync(context.VaultPath, cancellationToken);
+        if (state.HasIndexLock && GitIndexTransaction.TryRecoverOwnedLock(state.GitDirectory))
+        {
+            await log.TryWriteAsync($"Recovered an abandoned NoteManager index lock in '{state.GitDirectory}'.",
+                cancellationToken);
+            state = await _inspector.InspectAsync(context.VaultPath, cancellationToken);
+        }
         if (state.IsOutsideWorkTree)
         {
             GitSynchronizationIndicators.ReportIdle(context);
@@ -132,6 +138,26 @@ public sealed class GitSynchronizationService(
                 if (branchFailure is not null || !current.Succeeded || ReadRevision(current) != pullBase)
                 {
                     return branchFailure ?? await InterruptAsync("the branch changed during index recovery");
+                }
+
+                if (transaction.CanVerifyRejection(pending, branchRef, pullBase))
+                {
+                    var prepared = transaction.PreparedPath(pending);
+                    var tree = await RunLoggedAsync(context.VaultPath, ["write-tree"], cancellationToken, prepared);
+                    var changes = await RunLoggedAsync(context.VaultPath,
+                        ["diff", "--quiet", "--ignore-submodules=dirty", "--"], cancellationToken, prepared);
+                    var currentHead = await GetBranchTipAsync();
+                    if (!tree.Succeeded || ReadRevision(tree) != pending.BeforeTree || !changes.Succeeded
+                        || !currentHead.Succeeded || ReadRevision(currentHead) != pullBase
+                        || await CheckBranchAsync() is not null || !transaction.CanVerifyRejection(pending, branchRef, pullBase))
+                    {
+                        return await InterruptAsync($"the interrupted Git operation could not be verified. Review '{journal}'");
+                    }
+
+                    resume = transaction.RetireRejected(pending);
+                    await log.TryWriteAsync("Recovered a rejected Git operation with unchanged checkout and index.",
+                        cancellationToken);
+                    return null;
                 }
 
                 resume = transaction.Recover(pending, branchRef, pullBase);
@@ -209,7 +235,7 @@ public sealed class GitSynchronizationService(
 
         // A checkout after verification must still be unable to redirect the source of the push.
         var commitId = ReadRevision(pushSource);
-        var push = await RunLoggedAsync(
+        var push = await RunNetworkAsync(
             context.VaultPath,
             ["push", "--recurse-submodules=check", "--", state.UpstreamRemote, $"{commitId}:{state.UpstreamRef}"],
             cancellationToken);
@@ -224,6 +250,29 @@ public sealed class GitSynchronizationService(
         GitSynchronizationIndicators.ReportSynced(context);
         await LogAndReportAsync(context, success, cancellationToken);
         return new GitSynchronizationResult(true, false, success, stagedPaths.Count);
+
+        async Task<GitCommandResult> RunNetworkAsync(string path, IReadOnlyList<string> arguments, CancellationToken token)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                var result = await RunLoggedAsync(path, arguments, token);
+                if (attempt >= 2 || !IsTransientNetworkFailure(result))
+                {
+                    return result;
+                }
+                // Retry only the transport operation. Recheck the branch and
+                // upstream before reusing the pinned ref or non-forcing push.
+                context.ReportStatus($"Retrying Git {arguments[0]} after a connection failure…");
+                await Task.Delay(TimeSpan.FromSeconds(attempt == 0 ? 1 : 3), token);
+                var current = await _inspector.InspectAsync(path, token);
+                if (!current.CanSynchronize || current.Branch != state.Branch || current.GitDirectory != state.GitDirectory
+                    || current.UpstreamRemote != state.UpstreamRemote || current.UpstreamRef != state.UpstreamRef)
+                {
+                    return new(1, "", "The checkout or upstream changed during the retry.", TimeSpan.Zero, false, false);
+                }
+            }
+        }
 
         Task<GitCommandResult> GetBranchTipAsync()
             => RunLoggedAsync(context.VaultPath, ["rev-parse", "--verify", $"{branchRef}^{{commit}}"], cancellationToken);
@@ -421,7 +470,7 @@ public sealed class GitSynchronizationService(
                     }
 
                     var transactionRecord = transaction.Begin(branchRef, stagingBase, null, fetchedTip,
-                        needsIntegration ? localEditTimes : [], integration: false, []);
+                        needsIntegration ? localEditTimes : [], integration: false, [], ReadRevision(tree));
                     var commit = await RunLoggedAsync(
                         context.VaultPath,
                         ["commit", "-m", message],
@@ -565,7 +614,7 @@ public sealed class GitSynchronizationService(
             var fetchedRef = $"refs/notemanager/fetch/{Guid.NewGuid():N}";
             try
             {
-                var fetch = await RunLoggedAsync(context.VaultPath,
+                var fetch = await RunNetworkAsync(context.VaultPath,
                     ["fetch", "--no-write-fetch-head", "--", state.UpstreamRemote, $"{state.UpstreamRef}:{fetchedRef}"],
                     cancellationToken);
                 if (!fetch.Succeeded)
@@ -662,7 +711,10 @@ public sealed class GitSynchronizationService(
                 if (context.RefreshDocumentsAsync is not null && !cancellationToken.IsCancellationRequested)
                 {
                     context.ReportStatus("Refreshing notes after Git pull…");
-                    await context.RefreshDocumentsAsync(cancellationToken);
+                    if (!await context.TryRefreshDocumentsAsync(cancellationToken))
+                    {
+                        return await InterruptAsync("the disk changes were applied but the note list could not be refreshed");
+                    }
                 }
 
                 return null;
@@ -761,8 +813,13 @@ public sealed class GitSynchronizationService(
             }
 
             context.ReportStatus("Applying the Git fast-forward…");
+            var beforeTree = await RunLoggedAsync(context.VaultPath, ["write-tree"], cancellationToken, indexPath);
+            if (!beforeTree.Succeeded)
+            {
+                return await FailureAsync(context, "Git could not record the checkout tree", beforeTree, cancellationToken);
+            }
             var transactionRecord = transaction.Begin(branchRef, localTip, target, fetchedTip,
-                localEditTimes, integration: true, resolutions.ToArray());
+                localEditTimes, integration: true, resolutions.ToArray(), ReadRevision(beforeTree));
             var integration = await RunLoggedAsync(context.VaultPath,
                 ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", target], cancellationToken, indexPath);
             if (!integration.Succeeded)
@@ -1006,6 +1063,26 @@ public sealed class GitSynchronizationService(
             await LogAndReportAsync(context, message, cancellationToken);
             return new GitSynchronizationResult(false, false, message);
         }
+    }
+
+    internal static bool IsTransientNetworkFailure(GitCommandResult result)
+    {
+        if (result.Succeeded || result.WasCancelled)
+        {
+            return false;
+        }
+        var error = result.StandardError;
+        bool Contains(string value) => error.Contains(value, StringComparison.OrdinalIgnoreCase);
+        if (Contains("authentication failed") || Contains("permission denied") || Contains("non-fast-forward")
+            || Contains("rejected") || Contains("conflict") || Contains("host key verification failed"))
+        {
+            return false;
+        }
+
+        return result.TimedOut || Contains("could not resolve host") || Contains("connection reset")
+            || Contains("connection timed out") || Contains("connection refused") || Contains("early EOF")
+            || Contains("ssh_exchange_identification") || Contains("kex_exchange_identification")
+            || Contains("returned error: 429") || Contains("returned error: 502") || Contains("returned error: 503");
     }
 
     private async Task<GitCommandResult> RunLoggedAsync(

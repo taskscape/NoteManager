@@ -1181,6 +1181,92 @@ public sealed class DocumentConversionServiceTests
             StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task LockedRenamedNoteDefersConversionUntilItsMarkerCanBeRead()
+    {
+        using var folder = new TemporaryFolder();
+        var input = Path.Combine(folder.Path, "invoice.pdf");
+        var renamed = Path.Combine(folder.Path, "Paid.md");
+        File.WriteAllText(input, "pdf");
+        File.WriteAllText(renamed, "Paid\n\n<!-- notemanager-conversion-source: invoice.pdf -->");
+        var context = CreateContext(folder.Path);
+        var runner = new StubRunner((_, _) => throw new InvalidOperationException("Duplicate conversion"));
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+        using (var held = File.Open(renamed, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var result = await service.ConvertPendingAsync(context);
+            Assert.False(result.Succeeded);
+            Assert.Contains("Paid.md", result.Message);
+        }
+        Assert.True((await service.ConvertPendingAsync(context)).Succeeded);
+        Assert.False(File.Exists(Path.ChangeExtension(input, ".md")));
+    }
+
+    [Fact]
+    public async Task RetryUsesFreshStagingAndRefreshesAnEmptyFollowingScan()
+    {
+        using var folder = new TemporaryFolder();
+        var source = Path.Combine(folder.Path, "report.pdf");
+        File.WriteAllText(source, "source");
+        var calls = 0;
+        var refreshes = 0;
+        var context = CreateContext(folder.Path, refreshDocumentsAsync: _ =>
+        {
+            if (++refreshes <= 3) throw new IOException("temporarily unavailable");
+            return Task.CompletedTask;
+        });
+        var runner = new StubRunner((_, output) =>
+        {
+            Assert.False(File.Exists(output));
+            File.WriteAllText(output, ++calls == 1 ? "partial" : "complete");
+            return calls == 1 ? TimedOutResult() : SuccessResult();
+        });
+        var service = new DocumentConversionService(runner, new DocumentConversionLog(context.ConfigurationDirectory), new());
+        var first = await service.ConvertPendingAsync(context);
+        Assert.False(first.Succeeded);
+        Assert.Equal(1, first.Converted);
+        Assert.StartsWith("complete", File.ReadAllText(Path.ChangeExtension(source, ".md")));
+        var second = await service.ConvertPendingAsync(context);
+        Assert.True(second.Succeeded);
+        Assert.Equal(0, second.Converted);
+        Assert.Equal(2, calls);
+        Assert.Equal(4, refreshes);
+    }
+
+    [Fact]
+    public async Task ScanRecoversOnlyAbandonedOwnedStages()
+    {
+        using var folder = new TemporaryFolder();
+        string Stage(bool marked)
+        {
+            var name = ".notemanager-doc2md-" + Guid.NewGuid().ToString("N");
+            var directory = Directory.CreateDirectory(Path.Combine(folder.Path, name)).FullName;
+            File.WriteAllText(Path.Combine(directory, "partial.md"), "partial");
+            if (marked)
+            {
+                File.WriteAllText(Path.Combine(directory, ".notemanager-stage-owner"), name);
+            }
+            return directory;
+        }
+
+        var abandoned = Stage(true);
+        var active = Stage(true);
+        var unknown = Stage(false);
+        var context = CreateContext(folder.Path);
+        var service = new DocumentConversionService(new StubRunner((_, _) => throw new InvalidOperationException()),
+            new DocumentConversionLog(context.ConfigurationDirectory), new());
+        using (File.Open(Path.Combine(active, ".notemanager-stage-owner"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.True((await service.ConvertPendingAsync(context)).Succeeded);
+            Assert.False(Directory.Exists(abandoned));
+            Assert.True(File.Exists(Path.Combine(active, "partial.md")));
+            Assert.True(File.Exists(Path.Combine(unknown, "partial.md")));
+        }
+        Assert.True((await service.ConvertPendingAsync(context)).Succeeded);
+        Assert.False(Directory.Exists(active));
+        Assert.True(Directory.Exists(unknown));
+    }
+
     private static PluginHostContext CreateContext(
         string vaultPath,
         Action<string>? reportStatus = null,

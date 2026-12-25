@@ -158,13 +158,19 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
     {
         try
         {
-            await RunConversionAsync(context, service, log, cancellationToken);
-            using var timer = new PeriodicTimer(
-                TimeSpan.FromMinutes(options.IntervalMinutes));
-            while (await timer.WaitForNextTickAsync(cancellationToken))
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(options.IntervalMinutes));
+            do
             {
-                await RunConversionAsync(context, service, log, cancellationToken);
-            }
+                try
+                {
+                    await RunConversionAsync(context, service, log, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is not OutOfMemoryException)
+                {
+                    // A failed host callback or lock acquisition must not end the scheduler.
+                    await log.TryWriteAsync($"Document conversion cycle failed: {error.Message}", CancellationToken.None);
+                }
+            } while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -186,7 +192,7 @@ public sealed class DocumentConversionPlugin : INoteManagerPlugin, INoteManagerP
         {
             throw;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             var message = $"Document conversion scan failed: {exception.Message}";
             await log.TryWriteAsync(message, CancellationToken.None);

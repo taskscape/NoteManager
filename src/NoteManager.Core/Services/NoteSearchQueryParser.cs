@@ -616,7 +616,16 @@ public static class NoteSearchQueryParser
             {
                 var token = Current;
                 _index++;
-                var normalized = NormalizeLiteral(token.Text);
+                string normalized;
+                try
+                {
+                    normalized = NormalizeLiteral(token.Text);
+                }
+                catch (ArgumentException)
+                {
+                    // A pasted invalid Unicode sequence is a query error, not a dispatcher fault.
+                    throw new SearchSyntaxException("Invalid Unicode in search term", token.Position);
+                }
                 if (normalized.Length == 0)
                 {
                     throw new SearchSyntaxException(

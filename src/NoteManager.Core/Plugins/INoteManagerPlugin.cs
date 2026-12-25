@@ -57,4 +57,32 @@ public sealed record PluginHostContext(
     Func<CancellationToken, Task>? RefreshDocumentsAsync = null)
 {
     internal Uri? InfostackerBaseUri { get; init; }
+
+    internal async Task<bool> TryRefreshDocumentsAsync(CancellationToken token)
+    {
+        if (RefreshDocumentsAsync is null)
+        {
+            return true;
+        }
+        // Only the UI read is repeatable. A committed conversion or Git update
+        // must never be replayed to repair a failed listing.
+        for (var attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                await RefreshDocumentsAsync(token).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException && !token.IsCancellationRequested)
+            {
+                if (attempt >= 2 || error is not IOException)
+                {
+                    ReportStatus($"Notes could not be refreshed. {error.Message}");
+                    return false;
+                }
+                await Task.Delay(150 * (attempt + 1), token).ConfigureAwait(false);
+            }
+        }
+    }
 }

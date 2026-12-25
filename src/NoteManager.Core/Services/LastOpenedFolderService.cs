@@ -55,7 +55,7 @@ public sealed class LastOpenedFolderService
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(_stateFilePath)!);
-            File.WriteAllText(_stateFilePath, fullPath);
+            DurableFile.WriteText(_stateFilePath, fullPath);
             return true;
         }
         catch (Exception exception) when (

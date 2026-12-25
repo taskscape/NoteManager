@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using NoteManager.App.Services;
 
 namespace NoteManager.Desktop.Services;
 
@@ -43,7 +44,10 @@ internal sealed class GitHubReleaseService(HttpClient httpClient)
 {
     private const string Repository = "taskscape/NoteManager";
 
-    internal static GitHubReleaseService Default { get; } = new(new HttpClient
+    internal static GitHubReleaseService Default { get; } = new(new HttpClient(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    })
     {
         Timeout = TimeSpan.FromSeconds(10)
     });
@@ -53,12 +57,13 @@ internal sealed class GitHubReleaseService(HttpClient httpClient)
 
     internal async Task<ReleaseCheckResult> CheckAsync(CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get, $"https://api.github.com/repos/{Repository}/releases/latest");
-        request.Headers.UserAgent.ParseAdd("NoteManager");
-        request.Headers.Accept.ParseAdd("application/vnd.github+json");
-
-        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await HttpReadRetry.GetAsync(httpClient, () =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repository}/releases/latest");
+            request.Headers.UserAgent.ParseAdd("NoteManager");
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            return request;
+        }, cancellationToken, HttpCompletionOption.ResponseContentRead).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return new(null);

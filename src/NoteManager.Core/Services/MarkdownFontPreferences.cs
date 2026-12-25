@@ -70,25 +70,6 @@ public sealed class MarkdownFontPreferenceStore
             ?? throw new IOException("The Markdown preferences folder could not be resolved.");
         Directory.CreateDirectory(folder);
 
-        // Keep the staging file beside the settings so the rename stays on the same volume.
-        var temporaryPath = Path.Combine(folder, $".markdown-font.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(preferences, SerializerOptions));
-            File.Move(temporaryPath, settingsPath, overwrite: true);
-        }
-        catch
-        {
-            try
-            {
-                File.Delete(temporaryPath);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                // Preserve the original save error if the staging file cannot be removed.
-            }
-
-            throw;
-        }
+        DurableFile.WriteText(settingsPath, JsonSerializer.Serialize(preferences, SerializerOptions));
     }
 }

@@ -144,6 +144,23 @@ public sealed class UiAutomationServerTests
         Assert.Equal(2, calls);
     }
 
+    [Fact]
+    public async Task ListenerRestartsAfterAnUnexpectedAcceptFailure()
+    {
+        var name = $"nm-{Guid.NewGuid():N}"[..15];
+        var attempts = 0;
+        using var server = new UiAutomationServer(name, (_, _) => Task.CompletedTask)
+        {
+            BeforeAccept = _ => ++attempts == 1
+                ? Task.FromException(new InvalidOperationException("temporary accept failure"))
+                : Task.CompletedTask
+        };
+        server.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.Equal("OK", await SendCommandAsync(name, $"folder|{Path.GetTempPath()}", deadline.Token));
+        Assert.True(attempts >= 2);
+    }
+
     private static async Task<string?> SendCommandAsync(
         string pipeName,
         string command,

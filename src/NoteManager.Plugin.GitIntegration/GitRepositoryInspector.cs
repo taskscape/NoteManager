@@ -10,6 +10,7 @@ public sealed record GitRepositoryState(
     internal string UpstreamRemote { get; init; } = "";
     internal string UpstreamRef { get; init; } = "";
     internal bool IsOutsideWorkTree { get; init; }
+    internal bool HasIndexLock { get; init; }
 }
 
 public sealed class GitRepositoryInspector(GitProcessRunner runner)
@@ -133,7 +134,8 @@ public sealed class GitRepositoryInspector(GitProcessRunner runner)
         {
             return new GitRepositoryState(
                 false,
-                "Another Git process owns the repository index lock.");
+                "The repository index lock is present. Check for an active Git process or an abandoned lock.")
+                { HasIndexLock = true, GitDirectory = gitDirectory };
         }
 
         var conflicts = await runner.RunAsync(

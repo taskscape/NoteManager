@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using NoteManager.App.Models;
+using NoteManager.Plugins;
 
 namespace NoteManager.App.Services;
 
@@ -20,7 +21,16 @@ internal static class AtomicNoteFile
         string path,
         string content,
         MarkdownFileRevision expectedRevision,
-        Action? beforeCommit = null)
+        Action? beforeCommit = null,
+        Action? retrying = null)
+    {
+        // Each attempt must validate the original bytes again. Recovery exceptions
+        // after an exchange have a separate type and are never retried.
+        return FileRetry.Run(() => ReplaceOnce(path, content, expectedRevision, beforeCommit), retrying);
+    }
+
+    private static MarkdownFileRevision ReplaceOnce(
+        string path, string content, MarkdownFileRevision expectedRevision, Action? beforeCommit)
     {
         path = Path.GetFullPath(path);
         string? stagedPath = null;
@@ -76,7 +86,7 @@ internal static class AtomicNoteFile
         var (stagedPath, revision) = Stage(path, content, encoding);
         try
         {
-            MoveWithoutReplacement(stagedPath, path);
+            FileRetry.Run(() => MoveWithoutReplacement(stagedPath, path));
             return revision;
         }
         catch (IOException) when (File.Exists(path))
@@ -102,6 +112,11 @@ internal static class AtomicNoteFile
     }
 
     public static string RenameIfUnchanged(string path, byte[] reviewedHash, Func<string> renameFile)
+    {
+        return FileRetry.Run(() => RenameOnce(path, reviewedHash, renameFile));
+    }
+
+    private static string RenameOnce(string path, byte[] reviewedHash, Func<string> renameFile)
     {
         const string changedMessage = "The note changed. Review the current revision before renaming.";
         if (!reviewedHash.AsSpan().SequenceEqual(ReadDeletionRevision(path)))
@@ -129,6 +144,11 @@ internal static class AtomicNoteFile
     public static void DeleteIfUnchanged(
         string path, byte[] confirmedHash, Action<string> deleteFile, Action? beforeMove = null)
     {
+        FileRetry.Run(() => DeleteOnce(path, confirmedHash, deleteFile, beforeMove));
+    }
+
+    private static void DeleteOnce(string path, byte[] confirmedHash, Action<string> deleteFile, Action? beforeMove)
+    {
         const string changedMessage = "The note changed. Review it before confirming deletion again.";
         if (!confirmedHash.AsSpan().SequenceEqual(ReadDeletionRevision(path)))
         {
@@ -146,6 +166,8 @@ internal static class AtomicNoteFile
                 throw new IOException(changedMessage);
             }
 
+            // The quarantined file is owned by this attempt. If deletion fails,
+            // restore it before retrying against the original name.
             deleteFile(heldPath);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -163,7 +185,8 @@ internal static class AtomicNoteFile
         }
         catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            throw new IOException($"Check the competing revision at '{heldPath}'. {operationFailure.Message}", restoreException);
+            // A failed rollback has an uncertain outcome and must stop retries.
+            throw new NoteSaveRecoveryException($"Check the competing revision at '{heldPath}'. {operationFailure.Message}", restoreException);
         }
     }
 

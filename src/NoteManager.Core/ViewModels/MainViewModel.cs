@@ -4,6 +4,7 @@ using System.Diagnostics;
 using NoteManager.App.Infrastructure;
 using NoteManager.App.Models;
 using NoteManager.App.Services;
+using NoteManager.Plugins;
 
 namespace NoteManager.App.ViewModels;
 
@@ -42,6 +43,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isFolderMode;
     private bool _isGitStatusVisible;
     private bool _isLoadingFolder;
+    private readonly HashSet<NoteItem> _savingNotes = [];
+    private long _selectionGeneration;
+    private NoteItem? _requestedNote;
+    internal bool IsSelectingNote { get; private set; }
+    private bool _desktopNavigation;
+    internal void UseDesktopNavigation() => _desktopNavigation = true;
     private bool _isIndexing;
     private bool _isPublishing;
     private bool _isSearchIndexAvailable;
@@ -76,6 +83,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private long _folderLoadGeneration;
     private long _searchGeneration;
     private long _refreshGeneration;
+    private bool _refreshFailed;
+    public bool CanRetryFolderRefresh => _refreshFailed && IsFolderMode && !IsLoadingFolder;
     private long _vaultContentsVersion;
     private long _markdownSaveVersion;
     private HashSet<NoteItem>? _notesSavedDuringRefresh;
@@ -209,7 +218,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _publishAttachments);
         NavigationItems = [];
 
-        NewNoteCommand = new AsyncRelayCommand(_ => CreateNewNoteAsync(), _ => CanCreateNote);
+        NewNoteCommand = new AsyncRelayCommand(_ => CreateNewNoteAsync(), _ => CanCreateNote, error =>
+        {
+            _activityLog.TryWriteOperationFailure("Create note", error);
+            SetStatus($"Could not create note: {error.Message}");
+        });
         ClearTagFilterCommand = new RelayCommand(_ => ClearTagFilter());
         SyncCommand = new RelayCommand(_ => Sync());
         ShareCommand = new RelayCommand(_ => ToggleSharePanel(), _ => IsSharingAvailable);
@@ -296,7 +309,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _centerHeading, value);
     }
 
-    public string VisibleNoteCount => $"{NotesView.Count:N0} notes";
+    private const int SearchResultLimit = 2000;
+    private bool _hasMoreResults;
+    public string VisibleNoteCount => _hasMoreResults && IsSearchActive
+        ? $"{NotesView.Count:N0} shown · more matches exist" : $"{NotesView.Count:N0} notes";
     public bool HasNoSearchResults => IsSearchActive && NotesView.Count == 0;
     public bool IsSearchAvailable
         => IsFolderMode && _isSearchIndexAvailable && !IsIndexing;
@@ -336,65 +352,167 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsSortBySize
         => !IsSearchActive && SelectedSortType == NoteSortType.Size;
 
+    // Desktop bindings can await the save/read boundary without blocking the
+    // dispatcher. Synchronous model callers retain immediate selection semantics.
+    public NoteItem? RequestedNote
+    {
+        get => IsSelectingNote ? _requestedNote : SelectedNote;
+        set
+        {
+            // List resets briefly clear the selection. Only a user-selected
+            // row can supersede an in-flight load.
+            if (!_restoringFolderSelection && !IsLoadingFolder && value is not null
+                && !ReferenceEquals(value, RequestedNote))
+            {
+                _ = SelectNoteAsync(value);
+            }
+        }
+    }
+
+    public NavigationItem? RequestedNavigationItem
+    {
+        get => SelectedNavigationItem;
+        set
+        {
+            // Rebuilding the tag list can clear Avalonia’s selection temporarily.
+            if (value is not null && !IsLoadingFolder && !ReferenceEquals(value, SelectedNavigationItem))
+            {
+                _ = SelectNavigationAsync(value);
+            }
+        }
+    }
+
+    private async Task SelectNavigationAsync(NavigationItem? item)
+    {
+        try
+        {
+            if (await TrySaveSelectedNoteAsync() && (item is null || NavigationItems.Contains(item)))
+            {
+                SelectedNavigationItem = item;
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _activityLog.TryWriteOperationFailure("Change navigation", error);
+            SetStatus($"Could not change the view. {error.Message}");
+        }
+        finally
+        {
+            OnPropertyChanged(nameof(RequestedNavigationItem));
+        }
+    }
+
+    internal async Task SelectNoteAsync(NoteItem? value)
+    {
+        var generation = ++_selectionGeneration;
+        IsSelectingNote = true;
+        _requestedNote = value;
+        var vault = VaultGeneration;
+        var previous = SelectedNote;
+        try
+        {
+            if (value is null && previous is not null && NotesView.Contains(previous))
+            {
+                return;
+            }
+
+            if (!await TrySaveSelectedNoteAsync() || generation != _selectionGeneration
+                || vault != VaultGeneration || _isDisposed || !ReferenceEquals(previous, SelectedNote))
+            {
+                return;
+            }
+
+            if (value is { IsMarkdownFile: true, IsContentLoaded: false })
+            {
+                await TryLoadMarkdownContentAsync(value);
+            }
+            if (generation == _selectionGeneration && vault == VaultGeneration && !_isDisposed
+                && ReferenceEquals(previous, SelectedNote) && previous?.IsDirty != true
+                && (value is null || _allNotes.Contains(value)))
+            {
+                SetSelection(value, loadContent: false);
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _activityLog.TryWriteOperationFailure("Select note", error);
+            SetStatus($"Could not select the note. {error.Message}");
+        }
+        finally
+        {
+            if (generation == _selectionGeneration)
+            {
+                IsSelectingNote = false;
+                _requestedNote = null;
+                OnPropertyChanged(nameof(RequestedNote));
+            }
+        }
+    }
+
     public NoteItem? SelectedNote
     {
         get => _selectedNote;
-        set
+        set => SetSelection(value, loadContent: true);
+    }
+
+    private void SetSelection(NoteItem? value, bool loadContent)
+    {
+        // A list reset can briefly report no selection while the reviewed row is still visible.
+        if (value is null && IsPublishing && _selectedNote is { } selected && NotesView.Contains(selected))
         {
-            // A list reset can briefly report no selection while the reviewed row is still visible.
-            if (value is null && IsPublishing && _selectedNote is { } selected && NotesView.Contains(selected))
-            {
-                return;
-            }
+            return;
+        }
 
-            if (!ReferenceEquals(value, _selectedNote)
-                && !TrySaveSelectedNote())
-            {
-                OnPropertyChanged(nameof(SelectedNote));
-                return;
-            }
+        if (!ReferenceEquals(value, _selectedNote)
+            && !TrySaveSelectedNote())
+        {
+            OnPropertyChanged(nameof(SelectedNote));
+            return;
+        }
 
-            var tagsChanged = false;
-            if (value is { IsMarkdownFile: true, IsContentLoaded: false })
-            {
-                TryLoadMarkdownContent(value, out tagsChanged);
-            }
+        var tagsChanged = false;
+        if (loadContent && value is { IsMarkdownFile: true, IsContentLoaded: false })
+        {
+            TryLoadMarkdownContent(value, out tagsChanged);
+        }
 
-            if (!_restoringPublicationSelection && !ReferenceEquals(value, _selectedNote)
-                && (_publicationReview is not { } review
-                    || !MatchesPublicationTarget(review.Target, review.Markdown, value)))
-            {
-                ShareStatusText = string.Empty;
-                CancelPublishing();
-            }
+        if (!_restoringPublicationSelection && !ReferenceEquals(value, _selectedNote)
+            && (_publicationReview is not { } review
+                || !MatchesPublicationTarget(review.Target, review.Markdown, value)))
+        {
+            ShareStatusText = string.Empty;
+            CancelPublishing();
+        }
 
-            var previousNote = _selectedNote;
-            if (SetProperty(ref _selectedNote, value))
+        var previousNote = _selectedNote;
+        // The helper, rather than the property setter, owns this change.
+        // Notify the editor, title, preview and publication bindings together.
+        if (SetProperty(ref _selectedNote, value, nameof(SelectedNote)))
+        {
+            OnPropertyChanged(nameof(RequestedNote));
+            DetachSelectedNote(previousNote);
+            AttachSelectedNote(value);
+            OnPropertyChanged(nameof(OtherDrafts));
+            OnPropertyChanged(nameof(DraftWarning));
+            OnPropertyChanged(nameof(CanRetryDraft));
+            if (!_restoringFolderSelection && value is not null)
             {
-                DetachSelectedNote(previousNote);
-                AttachSelectedNote(value);
-                OnPropertyChanged(nameof(OtherDrafts));
-                OnPropertyChanged(nameof(DraftWarning));
-                OnPropertyChanged(nameof(CanRetryDraft));
-                if (!_restoringFolderSelection && value is not null)
-                {
-                    RestoreDraftCheckpoint(value);
-                }
-                NotifySelectedSaveConflictChanged();
-                OnPropertyChanged(nameof(CanDeleteSelectedNote));
-                OnPropertyChanged(nameof(CanEditSelectedNote));
-                OnPropertyChanged(nameof(CanPublishSelectedNote));
-                OnPropertyChanged(nameof(CanSubmitPublication));
-                OnPropertyChanged(nameof(CanAssignTags));
-                OnPropertyChanged(nameof(CanRetryLoadSelectedNote));
-                RetryLoadSelectedNoteCommand.RaiseCanExecuteChanged();
-                OpenAttachmentCommand.RaiseCanExecuteChanged();
+                RestoreDraftCheckpoint(value);
             }
+            NotifySelectedSaveConflictChanged();
+            OnPropertyChanged(nameof(CanDeleteSelectedNote));
+            OnPropertyChanged(nameof(CanEditSelectedNote));
+            OnPropertyChanged(nameof(CanPublishSelectedNote));
+            OnPropertyChanged(nameof(CanSubmitPublication));
+            OnPropertyChanged(nameof(CanAssignTags));
+            OnPropertyChanged(nameof(CanRetryLoadSelectedNote));
+            RetryLoadSelectedNoteCommand.RaiseCanExecuteChanged();
+            OpenAttachmentCommand.RaiseCanExecuteChanged();
+        }
 
-            if (tagsChanged)
-            {
-                RefreshTagsAndFilteredNotes();
-            }
+        if (tagsChanged)
+        {
+            RefreshTagsAndFilteredNotes();
         }
     }
 
@@ -421,6 +539,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            OnPropertyChanged(nameof(RequestedNavigationItem));
             CenterHeading = value?.Label ?? "All notes";
             RefreshNoteFilter();
         }
@@ -677,6 +796,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool HasPendingSaveConflict => PendingSaveConflict is not null;
     public bool CanAcceptExternalDeletion => PendingSaveConflict?.Kind == NoteSaveConflictKind.ExternalDeletion;
     public bool HasExternalRevision => PendingSaveConflict?.ExternalContent is not null;
+    public bool CanRecheckDisk => HasPendingSaveConflict && !HasExternalRevision && !CanAcceptExternalDeletion;
     public bool CanResolveSaveConflictByWriting => CanAcceptExternalDeletion || HasExternalRevision;
     public string ExternalDeletionGuidance
         => CanAcceptExternalDeletion && SelectedNote is { } note && GetUnavailableOriginalFolder(note) is { } parent
@@ -689,6 +809,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasPendingSaveConflict));
         OnPropertyChanged(nameof(CanAcceptExternalDeletion));
         OnPropertyChanged(nameof(HasExternalRevision));
+        OnPropertyChanged(nameof(CanRecheckDisk));
         OnPropertyChanged(nameof(CanResolveSaveConflictByWriting));
         OnPropertyChanged(nameof(ExternalDeletionGuidance));
     }
@@ -748,6 +869,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// Attempts a fresh disk read after a recoverable load failure without
     /// treating the error diagnostic as document content.
     /// </summary>
+    public async Task RetryLoadSelectedNoteAsync()
+    {
+        if (CanRetryLoadSelectedNote && SelectedNote is { } note && await TryLoadMarkdownContentAsync(note))
+        {
+            RefreshTagsAndFilteredNotes();
+        }
+    }
+
     public bool RetryLoadSelectedNote()
     {
         var note = SelectedNote;
@@ -814,7 +943,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool ApplyTagsToNote(
         NoteOperationTarget target,
         IEnumerable<string> selectedTags)
-        => ApplyTagsToNoteCore(target, selectedTags, reviewedTags: null);
+        => ApplyTagsToNoteCoreAsync(target, selectedTags, reviewedTags: null, background: false).GetAwaiter().GetResult();
 
     public bool ApplyTagsToNote(
         NoteOperationTarget target,
@@ -822,13 +951,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IEnumerable<string> reviewedTags)
     {
         ArgumentNullException.ThrowIfNull(reviewedTags);
-        return ApplyTagsToNoteCore(target, selectedTags, reviewedTags);
+        return ApplyTagsToNoteCoreAsync(target, selectedTags, reviewedTags, background: false).GetAwaiter().GetResult();
     }
 
-    private bool ApplyTagsToNoteCore(
+    internal Task<bool> ApplyTagsToNoteAsync(NoteOperationTarget target, IEnumerable<string> selectedTags,
+        IEnumerable<string> reviewedTags)
+        => ApplyTagsToNoteCoreAsync(target, selectedTags, reviewedTags, background: true);
+
+    private async Task<bool> ApplyTagsToNoteCoreAsync(
         NoteOperationTarget target,
         IEnumerable<string> selectedTags,
-        IEnumerable<string>? reviewedTags)
+        IEnumerable<string>? reviewedTags, bool background)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(selectedTags);
@@ -864,9 +997,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             note.PlainTextContent,
             normalizedTags);
 
+        // Guard against writing a tag block inside protected Markdown.
+        if (!MarkdownMetadataParser.ParseTags(updatedMarkdown).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals(normalizedTags))
+        {
+            SetStatus("Could not place the tags safely. Check the note's comments and metadata.");
+            return false;
+        }
         note.PlainTextContent = updatedMarkdown;
         // The common save pipeline parses persisted Markdown so a failed dialog write cannot alter model tags or navigation.
-        if (!TrySaveNote(note, updateSearchIndex: true, allowConflictOverwrite: false))
+        if (!await SaveNoteAsync(note, updateSearchIndex: true, allowConflictOverwrite: false, background))
         {
             return false;
         }
@@ -1021,7 +1161,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        SelectedNote = NotesView.FirstOrDefault();
+        if (_desktopNavigation)
+        {
+            if (!IsSelectingNote)
+            {
+                _ = SelectNoteAsync(NotesView.FirstOrDefault());
+            }
+        }
+        else
+        {
+            SelectedNote = NotesView.FirstOrDefault();
+        }
     }
 
     internal async Task CreateNewNoteAsync()
@@ -1032,7 +1182,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (!TrySaveSelectedNote())
+        if (!await TrySaveSelectedNoteAsync())
         {
             return;
         }
@@ -1044,7 +1194,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var note = await Task.Run(() =>
             {
                 var path = _createMarkdownFile(folderPath);
-                return MarkdownFolderService.CreateNote(folderPath, new FileInfo(path), mediaIndex);
+                return LoadClaimedNote(path, () => MarkdownFolderService.CreateNote(folderPath, new FileInfo(path), mediaIndex));
             });
             if (!IsCurrentVault(folderPath, vaultGeneration))
             {
@@ -1060,11 +1210,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             RebuildTagNavigation();
-            if (TrySaveSelectedNote(updateSearchIndex: false))
+            if (await TrySaveSelectedNoteAsync(updateSearchIndex: false))
             {
                 SearchText = string.Empty;
                 ClearTagFilter();
-                SelectedNote = currentNote;
+                await SelectNoteAsync(currentNote);
                 IsEditingMarkdown = true;
                 SetStatus($"Created {note.FileName}");
             }
@@ -1078,6 +1228,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             or NotSupportedException)
         {
             SetStatus($"Could not create note: {exception.Message}");
+        }
+    }
+
+    internal NoteItem LoadClaimedNote(string path, Func<NoteItem> load)
+    {
+        try
+        {
+            return load();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // Only roll back the empty file created by this command. A concurrent
+            // edit must survive even if constructing the row failed.
+            try
+            {
+                AtomicNoteFile.DeleteIfUnchanged(path, System.Security.Cryptography.SHA256.HashData([]), File.Delete);
+            }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+            {
+                _activityLog.TryWriteOperationFailure("Clean up new note", cleanup);
+            }
+            throw;
         }
     }
 
@@ -1533,7 +1705,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!ReferenceEquals(SelectedNote, targetNote))
             {
-                SelectedNote = targetNote;
+                await SelectNoteAsync(targetNote);
                 if (!ReferenceEquals(SelectedNote, targetNote))
                 {
                     return false;
@@ -1614,7 +1786,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ? kind
                         : EmbeddedMediaKind.Document)));
 
-            if (!TrySaveSelectedNote())
+            if (!await TrySaveSelectedNoteAsync())
             {
                 return false;
             }
@@ -2014,7 +2186,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         // Saving can refresh the note list and change its selection. Continue to use the reviewed target.
-        if (!TrySaveNote(note, updateSearchIndex: true, allowConflictOverwrite: false))
+        if (!await SaveNoteAsync(note, updateSearchIndex: true, allowConflictOverwrite: false, background: true))
         {
             ShareStatusText = StatusText;
             return null;
@@ -2179,6 +2351,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     public void SavePublicLinkInNote(PublicationReview review)
+        => SavePublicLinkInNoteAsync(review, background: false).GetAwaiter().GetResult();
+
+    internal async Task SavePublicLinkInNoteAsync(PublicationReview review, bool background = true)
     {
         if (!ReferenceEquals(review, _publicationReview) || !CanSavePublicLinkInNote
             || SelectedNote is not { } note || !MatchesPublicationTarget(review.Target, review.Markdown, note)
@@ -2190,7 +2365,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         // Opt in only. A vault may be checked into a repository shared with others.
         note.PlainTextContent = publisher.AddLinkMarker(review.Markdown, url);
-        if (!TrySaveNote(note, updateSearchIndex: true, allowConflictOverwrite: false))
+        if (!await SaveNoteAsync(note, updateSearchIndex: true, allowConflictOverwrite: false, background))
         {
             ShareStatusText = StatusText;
             return;
@@ -2275,6 +2450,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     public bool TryRenameNoteTarget(NoteOperationTarget target, string requestedFileName)
+        => RenameNoteTargetAsync(target, requestedFileName, background: false).GetAwaiter().GetResult();
+
+    internal async Task<bool> RenameNoteTargetAsync(NoteOperationTarget target, string requestedFileName, bool background = true)
     {
         ArgumentNullException.ThrowIfNull(target);
         if (!TryResolveCurrentNoteTarget(target, "Rename", out var note))
@@ -2312,35 +2490,68 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return true;
         }
 
-        if (!TrySaveNote(note, updateSearchIndex: false, allowConflictOverwrite: false))
+        if (!await SaveNoteAsync(note, updateSearchIndex: false, allowConflictOverwrite: false, background))
         {
             return false;
         }
 
         try
         {
-            VerifyVaultFilePath(CurrentFolderPath, sourcePath);
-            var destinationPath = Path.Combine(sourceFolder, fileName);
-            var caseOnly = FileSystemPathIdentity.AreSameFilePath(sourcePath, destinationPath);
-            var reviewedHash = note.FileRevision?.Hash ?? AtomicNoteFile.ReadDeletionRevision(sourcePath);
-            destinationPath = AtomicNoteFile.RenameIfUnchanged(sourcePath, reviewedHash, () =>
+            var vault = CurrentFolderPath;
+            var publisher = _publisher;
+            var revision = note.FileRevision;
+            string Rename()
             {
-                if (caseOnly)
+                VerifyVaultFilePath(vault, sourcePath);
+                var desiredPath = Path.Combine(sourceFolder, fileName);
+                var caseOnly = FileSystemPathIdentity.AreSameFilePath(sourcePath, desiredPath);
+                var reviewedHash = revision?.Hash ?? AtomicNoteFile.ReadDeletionRevision(sourcePath);
+                void MoveTo(string candidate)
                 {
-                    // The destination is another spelling of the source on this filesystem.
-                    File.Move(sourcePath, destinationPath);
-                    return destinationPath;
+                    void Move()
+                    {
+                        // Keep the receipt reservation until the post-move
+                        // revision check finishes, including a possible rollback.
+                        AtomicNoteFile.RenameIfUnchanged(sourcePath, reviewedHash, () =>
+                        {
+                            if (caseOnly)
+                            {
+                                File.Move(sourcePath, candidate);
+                            }
+                            else
+                            {
+                                AtomicNoteFile.MoveWithoutReplacement(sourcePath, candidate);
+                            }
+                            return candidate;
+                        });
+                    }
+
+                    // Reserve the receipt before the file changes names. A
+                    // failed reservation lets the user retry the original note.
+                    if (publisher is not null && revision is not null)
+                    {
+                        publisher.MoveNote(sourcePath, candidate, revision, Move);
+                    }
+                    else
+                    {
+                        Move();
+                    }
                 }
 
-                return NumberedFileName.Claim(sourceFolder, fileName,
-                    candidate => AtomicNoteFile.MoveWithoutReplacement(sourcePath, candidate));
-            });
-            _vaultContentsVersion++;
-            if (note.FileRevision is { } renamedRevision)
-            {
-                TrackPublication(() => _publisher?.RecordRename(sourcePath, destinationPath, renamedRevision));
+                if (caseOnly)
+                {
+                    MoveTo(desiredPath);
+                    return desiredPath;
+                }
+                return NumberedFileName.Claim(sourceFolder, fileName, MoveTo);
             }
 
+            var destinationPath = background ? await Task.Run(Rename) : Rename();
+            if (CurrentFolderPath != vault || _isDisposed)
+            {
+                return false;
+            }
+            _vaultContentsVersion++;
             note.UpdateFileIdentity(
                 Path.GetFileName(destinationPath),
                 destinationPath);
@@ -2353,7 +2564,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         catch (Exception exception) when (
             exception is IOException
             or UnauthorizedAccessException
-            or NotSupportedException)
+            or NotSupportedException
+            or PublishingException)
         {
             if (_searchIndexNeedsUpdate)
             {
@@ -2401,13 +2613,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     // Closing pauses imports before saving. Defer the index until the window
     // resumes if the close is cancelled, so shutdown does not reopen SQLite.
-    public bool TrySaveVaultDrafts() => TrySaveVaultDrafts(deferIndex: _pdfImportsPaused);
+    public bool TrySaveVaultDrafts() => SaveVaultDraftsAsync(_pdfImportsPaused, background: false).GetAwaiter().GetResult();
 
-    private bool TrySaveVaultDrafts(bool deferIndex)
+    public Task<bool> TrySaveVaultDraftsAsync() => SaveVaultDraftsAsync(_pdfImportsPaused, background: true);
+
+    public Task<bool> TrySaveSelectedNoteAsync(bool updateSearchIndex = true)
+        => SaveNoteAsync(SelectedNote, updateSearchIndex, allowConflictOverwrite: false, background: true);
+
+    private async Task<bool> SaveVaultDraftsAsync(bool deferIndex, bool background)
     {
         try
         {
-            return SaveAllDrafts();
+            return await SaveAllDraftsAsync(background);
         }
         finally
         {
@@ -2418,7 +2635,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool SaveAllDrafts()
+    private async Task<bool> SaveAllDraftsAsync(bool background)
     {
         if (_deletingNotes.Any(note => note.IsDirty))
         {
@@ -2426,7 +2643,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        if (!TrySaveSelectedNote(updateSearchIndex: false))
+        if (!await SaveNoteAsync(SelectedNote, updateSearchIndex: false, allowConflictOverwrite: false, background))
         {
             return false;
         }
@@ -2434,7 +2651,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         // A failed deletion can leave a draft in the list after the user has selected another note.
         foreach (var note in _allNotes.Where(note => note.IsDirty).ToArray())
         {
-            if (!TrySaveNote(note, updateSearchIndex: false, allowConflictOverwrite: false))
+            if (!await SaveNoteAsync(note, updateSearchIndex: false, allowConflictOverwrite: false, background))
             {
                 SelectedNote = note;
                 return false;
@@ -2445,10 +2662,66 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Reloads the externally changed file only after the user chooses this
-    /// resolution; normal refreshes must continue preserving the draft.
+    /// Rechecks the baseline after an inconclusive read. Keep the recovered
+    /// draft in the editor even when the disk has a different revision.
     /// </summary>
+    public async Task<bool> RetryConflictDiskCheckAsync()
+    {
+        if (SelectedNote is not { IsDirty: true } note || PendingSaveConflict is not { } conflict)
+        {
+            return false;
+        }
+
+        var path = note.SourceFilePath;
+        var vault = CurrentFolderPath;
+        bool StillCurrent() => ReferenceEquals(note, SelectedNote) && ReferenceEquals(conflict, PendingSaveConflict)
+            && !_isDisposed && note.SourceFilePath == path;
+        try
+        {
+            var disk = await Task.Run(() =>
+            {
+                VerifyVaultFilePath(vault, path, allowMissingFile: true);
+                return MarkdownFileRevision.Read(path);
+            });
+            if (!StillCurrent())
+            {
+                return false;
+            }
+
+            // Comparing the baseline must never load disk text over the draft.
+            if (note.FileRevision?.Matches(disk.Hash) == true)
+            {
+                ClearSaveConflict(note);
+                SetStatus($"The disk revision of {note.FileName} matches the original. Your draft can be saved.");
+            }
+            else
+            {
+                SetSaveConflict(note, NoteSaveConflictKind.ExternalModification, disk);
+            }
+
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            if (StillCurrent())
+            {
+                if (IsMissingEntry(path))
+                {
+                    SetSaveConflict(note, NoteSaveConflictKind.ExternalDeletion, null);
+                }
+                else
+                {
+                    SetStatus($"Could not check {note.FileName}. Your draft is preserved. {error.Message}");
+                }
+            }
+            return false;
+        }
+    }
+
     public bool TryReloadSelectedNoteAfterSaveConflict()
+        => ReloadConflictAsync(background: false).GetAwaiter().GetResult();
+
+    internal async Task<bool> ReloadConflictAsync(bool background = true)
     {
         var note = SelectedNote;
         var conflict = PendingSaveConflict;
@@ -2461,9 +2734,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath, allowMissingFile: true);
-            var revision = MarkdownFileRevision.Read(note.SourceFilePath);
-            UpdateNoteMetadataFromDisk(note);
+            var vault = CurrentFolderPath;
+            var text = note.PlainTextContent;
+            var path = note.SourceFilePath;
+            (MarkdownFileRevision Revision, (long Length, DateTime Modified) Metadata) Read()
+            {
+                // Capture metadata with the disk read before changing the draft.
+                VerifyVaultFilePath(vault, path, allowMissingFile: true);
+                return (MarkdownFileRevision.Read(path), FileRetry.Run(() => ReadMetadata(path)));
+            }
+
+            var (revision, metadata) = background ? await Task.Run(Read) : Read();
+            if (!ReferenceEquals(note, SelectedNote) || !ReferenceEquals(conflict, PendingSaveConflict)
+                || note.SourceFilePath != path || note.PlainTextContent != text)
+            {
+                return false;
+            }
+            ApplyMetadata(note, metadata);
             note.LoadMarkdownRevision(revision);
             DiscardDraftCheckpoint(note, CurrentFolderPath);
             _markdownSaveVersion++;
@@ -2475,11 +2762,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             StartBackgroundIndex(CurrentFolderPath);
             return true;
         }
-        catch (Exception exception) when (
-            exception is IOException
-            or UnauthorizedAccessException
-            or NotSupportedException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
         {
+            if (IsMissingEntry(note.SourceFilePath))
+            {
+                SetSaveConflict(note, NoteSaveConflictKind.ExternalDeletion, null);
+                return false;
+            }
             SetStatus($"Could not reload {note.FileName}; the local draft is still preserved: {exception.Message}");
             return false;
         }
@@ -2526,6 +2815,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// Saves the draft after the user has merged the external text into it;
     /// the external revision is checked again before it can be replaced.
     /// </summary>
+    internal Task<bool> SaveConflictDraftAsync(NoteSaveConflict? confirmed)
+        => confirmed is not null && ReferenceEquals(confirmed, PendingSaveConflict)
+            ? SaveNoteAsync(SelectedNote, updateSearchIndex: true, allowConflictOverwrite: true, background: true)
+            : Task.FromResult(false);
+
     public bool TrySaveMergedConflictDraft(bool updateSearchIndex = true)
         => TrySaveSelectedNote(updateSearchIndex, allowConflictOverwrite: true);
 
@@ -2573,6 +2867,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         NoteItem? note,
         bool updateSearchIndex,
         bool allowConflictOverwrite)
+        => SaveNoteAsync(note, updateSearchIndex, allowConflictOverwrite, background: false).GetAwaiter().GetResult();
+
+    private async Task<bool> SaveNoteAsync(NoteItem? note, bool updateSearchIndex, bool allowConflictOverwrite,
+        bool background)
     {
         if (IsNoteDeleting(note))
         {
@@ -2611,71 +2909,126 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        if (!_savingNotes.Add(note))
+        {
+            SetStatus($"Saving {note.FileName}. Please wait for the current save to finish.");
+            return false;
+        }
+
+        var path = note.SourceFilePath;
+        var vault = CurrentFolderPath;
+        var text = note.PlainTextContent;
+        var previous = note.FileRevision;
+        var expected = conflict is null ? previous : conflict.ExternalRevision;
+        var recreate = conflict?.Kind == NoteSaveConflictKind.ExternalDeletion;
+        var saveGeneration = VaultGeneration;
         var writeCompleted = false;
         try
         {
-            if (conflict?.Kind == NoteSaveConflictKind.ExternalDeletion && !CheckOriginalFolderForRecreate(note))
+            if (recreate && !CheckOriginalFolderForRecreate(note))
             {
                 return false;
             }
-
-            VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath, allowMissingFile: true);
-            var previous = note.FileRevision;
-            string? identity = null;
-            if (conflict is null && previous is not null)
+            if (!recreate && expected is null)
             {
-                TrackPublication(() => identity = _publisher?.GetSaveIdentity(note.SourceFilePath));
-            }
-
-            MarkdownFileRevision savedRevision;
-            if (conflict?.Kind == NoteSaveConflictKind.ExternalDeletion)
-            {
-                // A deleted file is recreated only after an explicit choice and only if it remains absent.
-                savedRevision = AtomicNoteFile.CreateIfMissing(
-                    note.SourceFilePath, note.PlainTextContent, note.FileRevision?.Encoding ?? MarkdownFileRevision.Utf8);
-            }
-            else
-            {
-                var expectedRevision = conflict is null ? note.FileRevision : conflict.ExternalRevision;
-                if (expectedRevision is null)
+                if (conflict is null)
                 {
-                    if (conflict is null)
-                    {
-                        SetSaveConflict(note, NoteSaveConflictKind.BaselineUnavailable, externalRevision: null);
-                    }
-                    else
-                    {
-                        SetStatus($"Reload a readable disk revision of {note.FileName} before saving. Your draft is preserved.");
-                    }
+                    SetSaveConflict(note, NoteSaveConflictKind.BaselineUnavailable, null);
+                }
+                else
+                {
+                    SetStatus($"Retry the disk check for {note.FileName} before saving. Your draft is preserved.");
+                }
+                return false;
+            }
 
-                    return false;
+            if (background)
+            {
+                SetStatus($"Saving {note.FileName}…");
+            }
+
+            // Post retry progress on the originating UI context. A delayed
+            // callback must never replace a terminal save or conflict status.
+            IProgress<string>? retryStatus = background && SynchronizationContext.Current is not null
+                ? new Progress<string>(message =>
+                {
+                    if (_savingNotes.Contains(note) && !writeCompleted && IsCurrentVault(vault, saveGeneration))
+                    {
+                        SetStatus(message);
+                    }
+                })
+                : null;
+            MarkdownFileRevision Write()
+            {
+                VerifyVaultFilePath(vault, path, allowMissingFile: true);
+                string? identity = null;
+                if (conflict is null && previous is not null)
+                {
+                    TrackPublication(() => identity = _publisher?.GetSaveIdentity(path));
                 }
 
-                savedRevision = AtomicNoteFile.Replace(note.SourceFilePath, note.PlainTextContent, expectedRevision);
+                var saved = recreate
+                    ? AtomicNoteFile.CreateIfMissing(path, text, previous?.Encoding ?? MarkdownFileRevision.Utf8)
+                    : AtomicNoteFile.Replace(path, text, expected!,
+                        retrying: () => retryStatus?.Report($"Retrying save of {note.FileName}…"));
+                if (conflict is null && previous is not null && identity is not null)
+                {
+                    TrackPublication(() => _publisher?.RecordSave(path, previous, saved, identity));
+                }
+                return saved;
             }
 
+            var savedRevision = background ? await Task.Run(Write) : Write();
             writeCompleted = true;
             _searchIndexNeedsUpdate = true;
             _markdownSaveVersion++;
             _notesSavedDuringRefresh?.Add(note);
             note.FileRevision = savedRevision;
-            if (conflict is null && previous is not null && identity is not null)
+
+            // The replace committed the bytes. A metadata lock must not turn it
+            // into a failed save or cause a second write on the next navigation.
+            try
             {
-                TrackPublication(() => _publisher?.RecordSave(note.SourceFilePath, previous, savedRevision, identity));
+                var metadata = background
+                    ? await FileRetry.RunAsync(() => ReadMetadata(path), CancellationToken.None)
+                    : FileRetry.Run(() => ReadMetadata(path));
+                ApplyMetadata(note, metadata);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                if (IsMissingEntry(path))
+                {
+                    throw;
+                }
+                _activityLog.TryWriteOperationFailure("Refresh saved note metadata", error);
             }
 
-            UpdateNoteMetadataFromDisk(note);
+            if (note.PlainTextContent != text)
+            {
+                ClearSaveConflict(note);
+                note.KeepDraft();
+                QueueDraftCheckpoint(note);
+                SetStatus($"New edits to {note.FileName} are still pending.");
+                return false;
+            }
             note.MarkSaved();
-            // A deletion while publishing the clean state must not strand the draft as a clean note.
-            _ = File.GetAttributes(note.SourceFilePath);
-            DiscardDraftCheckpoint(note, CurrentFolderPath);
+            try
+            {
+                _ = File.GetAttributes(path);
+            }
+            catch (Exception error) when ((error is IOException or UnauthorizedAccessException) && !IsMissingEntry(path))
+            {
+                _activityLog.TryWriteOperationFailure("Check saved note", error);
+            }
+
+            DiscardDraftCheckpoint(note, vault);
             ClearSaveConflict(note);
             RefreshSavedNoteMetadata(note);
-            FinishAttachmentImports(note, note.PlainTextContent);
+            FinishAttachmentImports(note, text);
             SetStatus($"Saved {note.FileName}");
             if (updateSearchIndex)
             {
-                StartBackgroundIndex(CurrentFolderPath);
+                StartBackgroundIndex(vault);
             }
 
             return true;
@@ -2708,9 +3061,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             or NotSupportedException
             or System.Text.EncoderFallbackException)
         {
-            SetStatus(
-                $"Could not save {note.FileName}; the current note remains open: {exception.Message}");
+            if (writeCompleted)
+            {
+                _activityLog.TryWriteOperationFailure("Update saved note", exception);
+                SetStatus($"Saved {note.FileName}. Could not refresh its details. {exception.Message}");
+                return true;
+            }
+            SetStatus($"Could not save {note.FileName}; the current note remains open: {exception.Message}");
             return false;
+        }
+        finally
+        {
+            _savingNotes.Remove(note);
         }
     }
 
@@ -2785,15 +3147,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SetStatus($"Save conflict for {note.FileName}. Your draft and the external revision are preserved. {resolution}{recovery}");
     }
 
-    private static void UpdateNoteMetadataFromDisk(NoteItem note)
+    private static (long Length, DateTime Modified) ReadMetadata(string path)
     {
-        var savedFile = new FileInfo(note.SourceFilePath);
-        note.UpdateFileMetadata(
-            MarkdownFolderService.FormatFileSize(savedFile.Length),
-            savedFile.Length,
-            savedFile.LastWriteTime.ToString("dd.MM.yyyy HH:mm"),
-            savedFile.LastWriteTimeUtc);
+        var file = new FileInfo(path);
+        return (file.Length, file.LastWriteTimeUtc);
     }
+
+    private static void ApplyMetadata(NoteItem note, (long Length, DateTime Modified) metadata)
+        => note.UpdateFileMetadata(MarkdownFolderService.FormatFileSize(metadata.Length), metadata.Length,
+            metadata.Modified.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), metadata.Modified);
+
+    private static void UpdateNoteMetadataFromDisk(NoteItem note)
+        => ApplyMetadata(note, ReadMetadata(note.SourceFilePath));
 
     /// <summary>
     /// Synchronizes the in-memory note and tag navigation with content that
@@ -2949,11 +3314,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            if (!TrySaveVaultDrafts(deferIndex: true))
+            if (!await SaveVaultDraftsAsync(deferIndex: true, background: true))
             {
                 return false;
             }
 
+            // Invalidate a pending selection before switching its vault.
+            _selectionGeneration++;
+            IsSelectingNote = false;
+            _requestedNote = null;
             CancelPublishing();
             IsLoadingFolder = true;
             SetStatus($"Loading Markdown notes from {folderPath}…");
@@ -2983,7 +3352,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
 
                 // An edit can reach the model while the disk scan is running.
-                if (!TrySaveVaultDrafts(deferIndex: true))
+                if (!await SaveVaultDraftsAsync(deferIndex: true, background: true))
                 {
                     return false;
                 }
@@ -2992,6 +3361,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             cancellationToken.ThrowIfCancellationRequested();
             _refreshGeneration++;
+            _refreshFailed = false;
+            OnPropertyChanged(nameof(CanRetryFolderRefresh));
 
             IReadOnlyList<NoteItem> notes = vaultChanged
                 ? result.Notes.Concat(result.UnavailableNotes).ToArray()
@@ -3024,9 +3395,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             try
             {
                 RefreshNoteFilter(ensureSelection: false);
-                SelectedNote = (selectedFilePath is null ? null : FindNoteForOpen(selectedFilePath))
+                var initial = (selectedFilePath is null ? null : FindNoteForOpen(selectedFilePath))
                     ?? (mostRecentDraft is null ? null : FindNoteForOpen(mostRecentDraft))
                     ?? NotesView.FirstOrDefault();
+                if (_desktopNavigation && initial is { IsContentLoaded: false })
+                {
+                    await TryLoadMarkdownContentAsync(initial, cancellationToken);
+                    if (loadGeneration != _folderLoadGeneration)
+                    {
+                        return false;
+                    }
+                    SetSelection(initial, loadContent: false);
+                }
+                else
+                {
+                    SelectedNote = initial;
+                }
             }
             finally
             {
@@ -3093,6 +3477,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var folderPath = CurrentFolderPath;
         var vaultGeneration = _vaultGeneration;
         var refreshGeneration = ++_refreshGeneration;
+        // Keep a manual retry available until a same-vault scan succeeds.
+        _refreshFailed = false;
+        OnPropertyChanged(nameof(CanRetryFolderRefresh));
         var notesSavedDuringRefresh = new HashSet<NoteItem>();
         _notesSavedDuringRefresh = notesSavedDuringRefresh;
 
@@ -3121,6 +3508,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 if (!IsCurrentRefresh())
                 {
                     return;
+                }
+
+                // Finish the slow read before publishing the new rows. Otherwise a
+                // search can see the new list with the previous index still marked ready.
+                while (_desktopNavigation && SelectedNote is { IsDirty: false } selected
+                       && result.Notes.FirstOrDefault(note => note.SourceFilePath == selected.SourceFilePath)
+                           is { IsContentLoaded: false } incoming)
+                {
+                    await TryLoadMarkdownContentAsync(incoming, cancellationToken, staged: true);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!IsCurrentRefresh())
+                    {
+                        return;
+                    }
+
+                    // A user can navigate or edit while the reader is off the UI thread.
+                    if (ReferenceEquals(selected, SelectedNote) || scanVersion != _vaultContentsVersion)
+                    {
+                        break;
+                    }
                 }
             }
             while (scanVersion != _vaultContentsVersion);
@@ -3156,7 +3563,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         QueueEmbeddedMediaRefresh(restoredSelection, immediate: true);
                     }
 
-                    SelectedNote = restoredSelection;
+                    if (_desktopNavigation)
+                    {
+                        SetSelection(restoredSelection, loadContent: false);
+                    }
+                    else
+                    {
+                        SelectedNote = restoredSelection;
+                    }
                 }
 
                 RefreshNoteFilter();
@@ -3183,14 +3597,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             // Folder changes and shutdown supersede a conversion-triggered refresh.
         }
-        catch (Exception exception) when (
-            exception is IOException
-            or UnauthorizedAccessException
-            or NotSupportedException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            _activityLog.TryWriteOperationFailure("Refresh notes", exception);
             if (IsCurrentRefresh())
             {
                 SetStatus($"Notes could not be refreshed: {exception.Message}");
+                _refreshFailed = true;
+                OnPropertyChanged(nameof(CanRetryFolderRefresh));
             }
         }
         finally
@@ -3199,6 +3613,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 _notesSavedDuringRefresh = null;
             }
+        }
+    }
+
+    internal async Task RefreshPluginDocumentsAsync(CancellationToken cancellationToken)
+    {
+        // Only a failed, still-current refresh should be retried by the plugin.
+        var generation = _refreshGeneration + 1;
+        await RefreshMarkdownFolderAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_refreshGeneration == generation && _refreshFailed)
+        {
+            throw new IOException(StatusText);
         }
     }
 
@@ -3242,6 +3668,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (SetProperty(ref _selectedNavigationItem, value))
         {
+            OnPropertyChanged(nameof(RequestedNavigationItem));
             CenterHeading = value?.Label ?? "All notes";
         }
     }
@@ -3252,7 +3679,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _indexIncomplete = false;
         _incrementalRetry = false;
         _indexCancellation?.Cancel();
-        _indexCancellation?.Dispose();
+        _indexCancellation = null;
         CancelQueuedSearch();
 
         _indexCancellation = new CancellationTokenSource();
@@ -3281,16 +3708,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SearchIndexStatus = $"Indexing {Math.Clamp(percentage, 0, 100)}%";
         });
 
-        _ = RunIndexUpdateAsync(folderPath, generation, progress, cancellationToken, forceRebuild);
+        _ = RunIndexUpdateAsync(folderPath, generation, progress, _indexCancellation, forceRebuild);
     }
 
     private async Task RunIndexUpdateAsync(
         string folderPath,
         long generation,
         IProgress<NoteSearchIndexProgress> progress,
-        CancellationToken cancellationToken,
+        CancellationTokenSource owner,
         bool forceRebuild)
     {
+        var cancellationToken = owner.Token;
         try
         {
             NoteSearchIndexResult result;
@@ -3300,10 +3728,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 try
                 {
                     result = await Task.Run(
-                        () => NoteSearchIndexService.UpdateIndex(folderPath, progress, cancellationToken, forceRebuild),
+                        () => NoteSearchIndexService.UpdateIndex(folderPath, progress, cancellationToken, forceRebuild,
+                            allowPartialRebuild: attempt >= 2),
                         cancellationToken);
                 }
-                catch (Exception exception) when (IsTransientIndexFailure(exception))
+                catch (Exception exception) when (IsTransientIndexFailure(exception)
+                    || exception is NoteSearchIndexService.IncompleteIndexException)
                 {
                     if (attempt >= 2)
                     {
@@ -3328,6 +3758,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 await Task.Delay(150 * (attempt + 1), cancellationToken);
             }
 
+            // Indexing and the editor take separate snapshots. Keep the
+            // affected rows retryable if a lock returns between those reads.
+            _unreadableNotes.UnionWith(retryPaths);
             retryPaths.ExceptWith(result.RetryPaths);
             if (retryPaths.Count > 0 && _mediaIndex is { } media)
             {
@@ -3340,22 +3773,30 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                 foreach (var row in recovered)
                 {
-                    _unreadableNotes.Remove(row.SourceFilePath);
+                    // Keep the retry flag until a second read has actually succeeded.
                     if (FindLoadedNote(row.SourceFilePath) is not { IsDirty: false } existing || IsNoteDeleting(existing))
                     {
+                        _unreadableNotes.Remove(row.SourceFilePath);
                         continue;
                     }
 
                     if (ReferenceEquals(existing, SelectedNote))
                     {
-                        if (!existing.IsContentLoaded)
+                        // A retained clean row may still display an older revision.
+                        var loaded = await TryLoadMarkdownContentAsync(existing, cancellationToken);
+                        if (generation != _indexGeneration || cancellationToken.IsCancellationRequested)
                         {
-                            TryLoadMarkdownContent(existing, out _);
+                            return;
+                        }
+                        if (loaded || existing.IsDirty)
+                        {
+                            _unreadableNotes.Remove(row.SourceFilePath);
                         }
                     }
                     else
                     {
                         _allNotes[_allNotes.IndexOf(existing)] = row;
+                        _unreadableNotes.Remove(row.SourceFilePath);
                     }
                 }
 
@@ -3365,6 +3806,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
             }
 
+            // A transiently unreadable file can disappear before the next
+            // scan. Only retain a retry for an entry the vault still knows.
+            if (_unreadableNotes.Count > 0)
+            {
+                var knownPaths = _allNotes.Select(row => row.SourceFilePath).ToHashSet(StringComparer.Ordinal);
+                _unreadableNotes.RemoveWhere(path => !knownPaths.Contains(path) && !result.RetryPaths.Contains(path));
+            }
             _indexIncomplete = result.FailedFiles > 0 || _unreadableNotes.Count > 0;
             SearchIndexStatus = _indexIncomplete
                 ? $"Partial index · {Math.Max(result.FailedFiles, _unreadableNotes.Count):N0} unreadable"
@@ -3390,6 +3838,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SetSearchIndexAvailable(false);
             IsIndexing = false;
             _activityLog.TryWriteOperationFailure("Update full-text index", exception);
+        }
+        finally
+        {
+            if (ReferenceEquals(_indexCancellation, owner))
+            {
+                _indexCancellation = null;
+            }
+            owner.Dispose();
         }
     }
 
@@ -3460,7 +3916,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _searchCancellation = new CancellationTokenSource();
-        var cancellationToken = _searchCancellation.Token;
         var folderPath = CurrentFolderPath;
         // Searches are tied to the index snapshot rather than the vault-lifetime counter.
         var indexGeneration = _indexGeneration;
@@ -3473,7 +3928,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             searchGeneration,
             useDebounce,
             reportResult,
-            cancellationToken);
+            _searchCancellation);
     }
 
     private async Task RunFullTextSearchAsync(
@@ -3484,14 +3939,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         long searchGeneration,
         bool useDebounce,
         bool reportResult,
-        CancellationToken cancellationToken)
+        CancellationTokenSource owner)
     {
+        var cancellationToken = owner.Token;
         var statusVersion = StatusVersion;
         try
         {
             if (useDebounce)
             {
-                await Task.Delay(250);
+                await Task.Delay(250, cancellationToken);
                 if (cancellationToken.IsCancellationRequested)
                 {
                     return;
@@ -3503,14 +3959,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 () => NoteSearchIndexService.Search(
                     folderPath,
                     query,
-                    maxResults: int.MaxValue,
+                    maxResults: SearchResultLimit,
                     cancellationToken), cancellationToken);
 
             var result = await SearchAsync();
-            if (result.IsTemporarilyUnavailable && indexGeneration == _indexGeneration
-                && searchGeneration == _searchGeneration)
+            for (var attempt = 1; attempt <= 2 && result.IsTemporarilyUnavailable
+                && indexGeneration == _indexGeneration && searchGeneration == _searchGeneration; attempt++)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(150), cancellationToken);
+                await Task.Delay(150 * attempt, cancellationToken);
                 result = await SearchAsync();
             }
 
@@ -3539,6 +3995,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     return;
                 }
 
+                _hasMoreResults = result.HasMoreResults;
                 _fullTextHits = result.Hits.ToDictionary(
                     hit => hit.Path,
                     StringComparer.Ordinal);
@@ -3548,7 +4005,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 {
                     SetStatus(
                         $"{(result.Mode == NoteSearchMode.Strict ? "Strict search" : "Best match")} · "
-                        + $"{NotesView.Count:N0} notes");
+                        + VisibleNoteCount);
                 }
                 return;
             }
@@ -3561,12 +4018,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 $"Search unavailable for \"{queryText}\"; displayed notes are not search results. "
                 + $"Rebuild the index to retry. {result.Error ?? "No diagnostic details were provided."}");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // A later keystroke, folder switch, or shutdown superseded this query.
         }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _activityLog.TryWriteOperationFailure("Search notes", error);
+            if (indexGeneration == _indexGeneration && searchGeneration == _searchGeneration)
+            {
+                ClearActiveSearch(refreshNotes: true);
+                SetStatus($"Search failed. Try again. {error.Message}");
+            }
+        }
         finally
         {
+            if (ReferenceEquals(_searchCancellation, owner))
+            {
+                _searchCancellation = null;
+            }
+            owner.Dispose();
             if (searchGeneration == _searchGeneration)
             {
                 IsSearching = false;
@@ -3577,7 +4048,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void CancelQueuedSearch()
     {
         _searchCancellation?.Cancel();
-        _searchCancellation?.Dispose();
         _searchCancellation = null;
         _searchGeneration++;
         IsSearching = false;
@@ -3596,6 +4066,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         var wasActive = IsSearchActive;
         _fullTextHits = null;
+        _hasMoreResults = false;
         _activeSearchMode = null;
         if (wasActive)
         {
@@ -3666,13 +4137,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Interlocked.Increment(ref _vaultGeneration);
         _indexGeneration++;
         _indexCancellation?.Cancel();
-        _indexCancellation?.Dispose();
         _indexCancellation = null;
         _searchCancellation?.Cancel();
-        _searchCancellation?.Dispose();
         _searchCancellation = null;
         _mediaRefreshCancellation?.Cancel();
-        _mediaRefreshCancellation?.Dispose();
         _mediaRefreshCancellation = null;
         DetachSelectedNote(SelectedNote);
         CancelPublishing();
@@ -3770,6 +4238,59 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// Reads Markdown into the editor only on success; I/O diagnostics remain
     /// in the note's unavailable state so retry can safely read the real file.
     /// </summary>
+    private async Task<bool> TryLoadMarkdownContentAsync(NoteItem note, CancellationToken token = default, bool staged = false)
+    {
+        var path = note.SourceFilePath;
+        var vault = CurrentFolderPath;
+        var generation = VaultGeneration;
+        var original = note.FileRevision;
+        bool IsCurrent() => !_isDisposed && !token.IsCancellationRequested && IsCurrentVault(vault, generation)
+            && note.SourceFilePath == path && ReferenceEquals(note.FileRevision, original)
+            && !note.IsDirty && (staged || _allNotes.Contains(note));
+        try
+        {
+            var (revision, metadata) = await Task.Run(() =>
+            {
+                VerifyVaultFilePath(vault, path);
+                return (_readMarkdownContent(path), ReadMetadata(path));
+            }, token);
+            if (!IsCurrent())
+            {
+                return false;
+            }
+            ApplyMetadata(note, metadata);
+            ApplyLoadedRevision(note, revision);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            if (IsCurrent())
+            {
+                MarkReadFailure(note, error);
+            }
+            return false;
+        }
+    }
+
+    private bool ApplyLoadedRevision(NoteItem note, MarkdownFileRevision revision)
+    {
+        note.LoadMarkdownRevision(revision);
+        var tags = MarkdownMetadataParser.ParseTags(revision.Content);
+        var changed = !note.Tags.SequenceEqual(tags, StringComparer.Ordinal);
+        if (changed)
+        {
+            note.ReplaceTags(tags);
+        }
+        SetStatus($"Loaded {note.FileName}");
+        return changed;
+    }
+
+    private void MarkReadFailure(NoteItem note, Exception error)
+    {
+        note.MarkContentUnavailable($"The Markdown file could not be read.{Environment.NewLine}{error.Message}");
+        SetStatus($"Could not read {note.FileName}. Retry after access is restored.");
+    }
+
     private bool TryLoadMarkdownContent(NoteItem note, out bool tagsChanged)
     {
         tagsChanged = false;
@@ -3778,22 +4299,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             VerifyVaultFilePath(CurrentFolderPath, note.SourceFilePath);
             var revision = _readMarkdownContent(note.SourceFilePath);
             UpdateNoteMetadataFromDisk(note);
-            note.LoadMarkdownRevision(revision);
-            var tags = MarkdownMetadataParser.ParseTags(revision.Content);
-            tagsChanged = !note.Tags.SequenceEqual(tags, StringComparer.Ordinal);
-            if (tagsChanged)
-            {
-                note.ReplaceTags(tags);
-            }
-
-            SetStatus($"Loaded {note.FileName}");
+            tagsChanged = ApplyLoadedRevision(note, revision);
             return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            note.MarkContentUnavailable(
-                $"The Markdown file could not be read.{Environment.NewLine}{exception.Message}");
-            SetStatus($"Could not read {note.FileName}. Retry after access is restored.");
+            MarkReadFailure(note, exception);
             return false;
         }
     }
@@ -3801,7 +4312,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void QueueEmbeddedMediaRefresh(NoteItem note, bool immediate = false)
     {
         _mediaRefreshCancellation?.Cancel();
-        _mediaRefreshCancellation?.Dispose();
         _mediaRefreshCancellation = null;
 
         if (_mediaIndex is not { } index || !CanResolveEmbeddedMediaFor(note))
@@ -3810,11 +4320,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _mediaRefreshCancellation = new CancellationTokenSource();
-        var cancellationToken = _mediaRefreshCancellation.Token;
         // Media refreshes need only the vault identity; saving the note may restart indexing meanwhile.
         var generation = _vaultGeneration;
         _ = RefreshEmbeddedMediaReferencesAsync(note, index, note.PlainTextContent, note.SourceFilePath,
-            generation, immediate, cancellationToken);
+            generation, immediate, _mediaRefreshCancellation);
     }
 
     private async Task RefreshEmbeddedMediaReferencesAsync(
@@ -3824,8 +4333,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string sourcePath,
         long generation,
         bool immediate,
-        CancellationToken cancellationToken)
+        CancellationTokenSource owner)
     {
+        var cancellationToken = owner.Token;
         try
         {
             if (!immediate)
@@ -3850,9 +4360,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             // A newer edit, folder switch, or shutdown superseded this refresh.
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            // A failed media resolver must not fault the detached worker.
             _activityLog.TryWriteOperationFailure("Refresh note attachments", exception);
+        }
+        finally
+        {
+            if (ReferenceEquals(_mediaRefreshCancellation, owner))
+            {
+                _mediaRefreshCancellation = null;
+            }
+            owner.Dispose();
         }
     }
 

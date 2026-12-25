@@ -25,6 +25,20 @@ internal static class MarkdownSourceRanges
             return null;
         }
 
+        // An open Obsidian comment hides every subsequent tag or generated marker.
+        // Check before merging ranges so an adjacent closed comment stays intact.
+        if (markdown.Contains("%%", StringComparison.Ordinal))
+        {
+            var protectedRanges = FindLiteralRanges(markdown, includeComments: false).ToList();
+            _ = FindObsidianComments(markdown, protectedRanges, out var unfinishedComment);
+            if (unfinishedComment is { } start)
+            {
+                var blockStart = document.FirstOrDefault(item => item.Span.Start <= start && item.Span.End >= start)
+                    ?.Span.Start ?? start;
+                return markdown.AsSpan(0, blockStart).LastIndexOfAny('\r', '\n') + 1;
+            }
+        }
+
         var topLevel = document[^1];
         var block = topLevel;
         while (block is ContainerBlock { Count: > 0 } container)
@@ -56,7 +70,12 @@ internal static class MarkdownSourceRanges
     }
 
     internal static List<LiteralRange> FindObsidianComments(string markdown, List<LiteralRange> protectedRanges)
+        => FindObsidianComments(markdown, protectedRanges, out _);
+
+    private static List<LiteralRange> FindObsidianComments(string markdown, List<LiteralRange> protectedRanges,
+        out int? unfinished)
     {
+        unfinished = null;
         var comments = new List<LiteralRange>();
         if (!markdown.Contains("%%", StringComparison.Ordinal))
         {
@@ -99,13 +118,14 @@ internal static class MarkdownSourceRanges
 
         if (start >= 0)
         {
+            unfinished = start;
             comments.Add(new(start, markdown.Length));
         }
 
         return comments;
     }
 
-    internal static LiteralRange[] FindLiteralRanges(string markdown)
+    internal static LiteralRange[] FindLiteralRanges(string markdown, bool includeComments = true)
     {
         var ranges = new List<LiteralRange>();
         char[]? masked = null;
@@ -139,7 +159,10 @@ internal static class MarkdownSourceRanges
 
         // Obsidian comments are invisible to Markdig. Delimiters in code and HTML
         // samples cannot open a comment that hides the remainder of the note.
-        ranges.AddRange(FindObsidianComments(markdown, ranges));
+        if (includeComments)
+        {
+            ranges.AddRange(FindObsidianComments(markdown, ranges));
+        }
         var merged = new List<LiteralRange>();
         foreach (var range in ranges.OrderBy(item => item.Start).ThenBy(item => item.End))
         {

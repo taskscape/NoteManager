@@ -36,6 +36,26 @@ public sealed class PluginActivationStoreTests
     }
 
     [Fact]
+    public async Task CorruptActivationRecoversTheLastExplicitOptOut()
+    {
+        var vault = Directory.CreateTempSubdirectory("NoteManager.Activation.");
+        try
+        {
+            var store = new PluginActivationStore(["infostacker"]);
+            await store.SetEnabledAsync(vault.FullName, "infostacker", false);
+            File.WriteAllText(store.GetActivationFilePath(vault.FullName), "{");
+            Assert.Empty(store.LoadWithRecovery(vault.FullName, out var warning));
+            Assert.Contains("last valid", warning);
+            await store.SetEnabledAsync(vault.FullName, "git-integration", true);
+            Assert.Equal(["git-integration"], store.Load(vault.FullName));
+        }
+        finally
+        {
+            vault.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void SaveAndLoad_UsesTheVaultLocalNotePluginFolder()
     {
         var vault = Directory.CreateDirectory(Path.Combine(

@@ -142,7 +142,7 @@
                    AutomationProperties.AutomationId="NavigationList"
                    Classes="rail"
                    ItemsSource="{Binding NavigationItems}"
-                   SelectedItem="{Binding SelectedNavigationItem, Mode=TwoWay}">
+                   SelectedItem="{Binding RequestedNavigationItem, Mode=TwoWay}">
             <ListBox.ItemTemplate>
               <DataTemplate>
                 <Grid AutomationProperties.Name="{Binding Label}"
@@ -283,7 +283,7 @@
                      AutomationProperties.AutomationId="NotesList"
                      Classes="notes"
                      ItemsSource="{Binding NotesView}"
-                     SelectedItem="{Binding SelectedNote, Mode=TwoWay}">
+                     SelectedItem="{Binding RequestedNote, Mode=TwoWay}">
               <ListBox.ItemTemplate>
                 <DataTemplate>
                   <!-- Row drops are handled by the row so an unselected note becomes the explicit PDF target.
@@ -434,6 +434,8 @@
               <StackPanel IsVisible="{Binding SelectedNote.IsMarkdownFile}">
                 <StackPanel Margin="0,0,0,8" IsVisible="{Binding DraftWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
                   <TextBlock Text="{Binding DraftWarning}" TextWrapping="Wrap" />
+                  <Button Content="Retry draft recovery" IsVisible="{Binding CanRetryRecovery}"
+                          Click="RetryDraftRecovery_OnClick" />
                   <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding CanRetryDraft}">
                     <Button Content="Retry recovery save" Click="RetryDraft_OnClick" />
                     <Button Content="Export draft" Click="ExportDraft_OnClick" />
@@ -480,6 +482,9 @@
                     <StackPanel HorizontalAlignment="Right"
                                 Orientation="Horizontal"
                                 Spacing="7">
+                      <Button Classes="editorAction textOnly"
+                              IsVisible="{Binding CanRecheckDisk}" Content="Retry disk check"
+                              Click="RetryConflictDiskCheck_OnClick" />
                       <Button Classes="editorAction textOnly"
                               AutomationProperties.AutomationId="ReloadDiskAfterSaveConflict"
                               Click="ReloadConflictNote_OnClick">
@@ -529,7 +534,7 @@
                     <Button HorizontalAlignment="Right"
                             Classes="editorAction textOnly"
                             AutomationProperties.AutomationId="RetryLoadSelectedNote"
-                            Command="{Binding RetryLoadSelectedNoteCommand}">
+                            Click="RetryLoadSelectedNote_OnClick">
                       <TextBlock Text="Retry reading note" />
                     </Button>
                   </StackPanel>
@@ -739,6 +744,10 @@
                        Text="{Binding SearchIndexStatus}" />
           </Border>
           <!-- A failed search index can be rebuilt immediately instead of leaving the user with an unavailable search box. -->
+          <!-- A failed listing can be retried without repeating the plugin's disk operation. -->
+          <Button Classes="textOnly" Content="Retry folder refresh"
+                  IsVisible="{Binding CanRetryFolderRefresh}"
+                  Click="RetryFolderRefresh_OnClick" />
           <Button x:Name="RetrySearchIndexButton"
                   Classes="textOnly"
                   AutomationProperties.AutomationId="RetrySearchIndexButton"

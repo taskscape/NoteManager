@@ -20,6 +20,8 @@ public sealed class DocumentConversionService(
     DocumentConversionLog log,
     DocumentConversionOptions options)
 {
+    private bool _refreshPending;
+    private const string StageOwner = ".notemanager-stage-owner";
     private static readonly HashSet<string> SupportedExtensions = new(
         [".pdf", ".doc", ".docx", ".docm", ".xlsx", ".xls", ".xlsm",
          ".pptx", ".ppt", ".pptm", ".rtf", ".odt", ".ods", ".odp",
@@ -66,7 +68,7 @@ public sealed class DocumentConversionService(
         FileStream? conversionLock;
         try
         {
-            conversionLock = PluginFileLock.TryAcquire(lockPath);
+            conversionLock = await PluginFileLock.TryAcquireAsync(lockPath, cancellationToken);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -86,7 +88,7 @@ public sealed class DocumentConversionService(
         await using var heldConversionLock = conversionLock;
         var protectedPdfs = new ProtectedPdfResults(context.ConfigurationDirectory, options);
         context.ReportStatus("Checking for documents that need Markdown counterparts…");
-        var (pendingDocuments, collisions) = await DiscoverDocumentsAsync(
+        var (pendingDocuments, collisions, deferred) = await DiscoverDocumentsAsync(
             context.VaultPath,
             options.Recursive,
             cancellationToken);
@@ -100,27 +102,40 @@ public sealed class DocumentConversionService(
 
         var converted = 0;
         string? singleFailure = null;
+        DocumentConversionResult result;
         try
         {
-            return await ConvertBatchAsync();
+            result = await ConvertBatchAsync();
         }
         finally
         {
-            if (converted > 0 && context.RefreshDocumentsAsync is not null)
+            _refreshPending |= converted > 0;
+            if (_refreshPending && context.RefreshDocumentsAsync is not null)
             {
-                // Published files survive cancellation. The host checks that the vault is still open.
-                await context.RefreshDocumentsAsync(CancellationToken.None);
+                // A failed refresh remains pending even on a later empty scan.
+                // Published files survive cancellation and are never converted twice.
+                _refreshPending = !await context.TryRefreshDocumentsAsync(CancellationToken.None);
             }
         }
+
+        return _refreshPending && context.RefreshDocumentsAsync is not null
+            ? result with { Succeeded = false, Message = result.Message + " The note list still needs a refresh." }
+            : result;
 
         async Task<DocumentConversionResult> ConvertBatchAsync()
         {
             var skipped = 0;
-            var failures = 0;
+            var failures = deferred;
+            var retries = 0;
+            byte[]? retryRevision = null;
             for (var index = 0; index < pendingDocuments.Count; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var document = pendingDocuments[index];
+                if (retries == 0)
+                {
+                    retryRevision = null;
+                }
                 if (File.Exists(document.OutputPath))
                 {
                     skipped++;
@@ -131,6 +146,7 @@ public sealed class DocumentConversionService(
                     context.VaultPath,
                     document.InputPath);
                 StagingOutput? stagingOutput = null;
+                var retry = false;
                 try
                 {
                     if (document.IsPdf && await protectedPdfs.MatchesAsync(document.InputPath, relativePath, cancellationToken))
@@ -145,6 +161,13 @@ public sealed class DocumentConversionService(
                     var input = await PrepareConversionInputAsync(
                         document.InputPath, stagingOutput.DirectoryPath, cancellationToken);
 
+                    if (retryRevision is not null && !retryRevision.AsSpan().SequenceEqual(input.Revision))
+                    {
+                        failures++;
+                        await LogItemFailureAsync(relativePath, "the source changed before retry");
+                        continue;
+                    }
+                    retryRevision = input.Revision;
                     var process = await runner.ConvertFileAsync(
                         input.Path,
                         stagingOutput.OutputPath,
@@ -155,6 +178,12 @@ public sealed class DocumentConversionService(
                         return await CancelledResultAsync();
                     }
 
+                    if ((process.TimedOut || process.ExitCode == -1) && retries == 0 && !File.Exists(document.OutputPath))
+                    {
+                        // Each retry owns fresh staging files, including any CLI artifacts.
+                        retry = true;
+                        continue;
+                    }
                     if (process.TimedOut)
                     {
                         failures++;
@@ -230,6 +259,16 @@ public sealed class DocumentConversionService(
 
                     if (hasOutput)
                     {
+                        // A note may have been renamed while the converter was running.
+                        var markers = await FindConvertedInputPathsAsync(context.VaultPath,
+                            VaultFileDiscovery.CreateVaultEnumerationOptions(), cancellationToken);
+                        if (markers.Unreadable.Count > 0 || markers.Paths.Any(path =>
+                                FileSystemPathIdentity.AreSameFilePath(path, document.InputPath)))
+                        {
+                            failures++;
+                            await LogItemFailureAsync(relativePath, "the existing conversion could not be ruled out");
+                            continue;
+                        }
                         // The file move commits the result. A later cancellation leaves that output published.
                         if (!TryPublishModernizedSibling(input.Path, document.InputPath))
                         {
@@ -262,6 +301,11 @@ public sealed class DocumentConversionService(
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
+                    if (retries < 2 && FileRetry.IsTransient(exception) && !File.Exists(document.OutputPath))
+                    {
+                        retry = true;
+                        continue;
+                    }
                     failures++;
                     await LogItemFailureAsync(relativePath, exception.Message);
                 }
@@ -270,6 +314,16 @@ public sealed class DocumentConversionService(
                     if (stagingOutput is not null)
                     {
                         CleanupStagingOutput(stagingOutput);
+                    }
+                    if (retry)
+                    {
+                        retries++;
+                        index--;
+                        await Task.Delay(100 * retries, cancellationToken);
+                    }
+                    else
+                    {
+                        retries = 0;
                     }
                 }
             }
@@ -333,7 +387,7 @@ public sealed class DocumentConversionService(
         CancellationToken cancellationToken = default)
         => (await DiscoverDocumentsAsync(vaultPath, recursive, cancellationToken)).Pending;
 
-    private static async Task<(IReadOnlyList<PendingDocument> Pending, IReadOnlyList<string> Collisions)> DiscoverDocumentsAsync(
+    private static async Task<(IReadOnlyList<PendingDocument> Pending, IReadOnlyList<string> Collisions, int Deferred)> DiscoverDocumentsAsync(
         string vaultPath,
         bool recursive,
         CancellationToken cancellationToken)
@@ -348,15 +402,27 @@ public sealed class DocumentConversionService(
         };
 
         var vaultRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(vaultPath));
-        var convertedInputPaths = (await FindConvertedInputPathsAsync(vaultRoot, enumerationOptions, cancellationToken))
-            .ToLookup(path => Path.GetDirectoryName(path)!, StringComparer.OrdinalIgnoreCase);
-        var documentsByFolder = VaultFileDiscovery.EnumerateFiles(vaultPath, "*", enumerationOptions, cancellationToken)
+        var markers = await FindConvertedInputPathsAsync(vaultRoot, enumerationOptions, cancellationToken);
+        var convertedInputPaths = markers.Paths.ToLookup(path => Path.GetDirectoryName(path)!, StringComparer.OrdinalIgnoreCase);
+        var abandoned = new List<string>();
+        var documentsByFolder = VaultFileDiscovery.EnumerateFiles(vaultPath, "*", enumerationOptions,
+                cancellationToken, abandoned.Add)
             .Where(IsSupportedDocument)
             .Select(path => new FileInfo(path))
-            .GroupBy(file => file.DirectoryName!, StringComparer.Ordinal);
+            .GroupBy(file => file.DirectoryName!, StringComparer.Ordinal).ToArray();
+        foreach (var stage in abandoned)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RecoverAbandonedStage(stage);
+        }
         var comparers = new Dictionary<string, StringComparer>(StringComparer.Ordinal);
         var pending = new List<PendingDocument>();
         var collisions = new List<string>();
+        var deferred = 0;
+        foreach (var missing in markers.Unreadable)
+        {
+            collisions.Add($"Could not check the conversion marker in '{missing}'. Pending conversions will be retried.");
+        }
         foreach (var folder in documentsByFolder)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -378,7 +444,27 @@ public sealed class DocumentConversionService(
             foreach (var output in documentsByOutput)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var candidates = output
+                var readable = new List<FileInfo>();
+                foreach (var file in output)
+                {
+                    try
+                    {
+                        // Capture metadata before sorting so one vanished file cannot abort the scan.
+                        _ = file.Length;
+                        readable.Add(file);
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        deferred++;
+                        collisions.Add($"Could not inspect '{file.FullName}'. {error.Message}");
+                    }
+                }
+                if (readable.Count == 0)
+                {
+                    continue;
+                }
+
+                var candidates = readable
                     .OrderBy(file => ModernizedExtensions.ContainsKey(file.Extension) ? 1 : 0)
                     .ThenByDescending(file => file.LastWriteTimeUtc)
                     .ThenBy(file => file.FullName, comparer)
@@ -395,6 +481,13 @@ public sealed class DocumentConversionService(
                 // A source marker follows a renamed note and prevents regeneration at the old basename.
                 if (!File.Exists(outputPath) && !convertedNames.Contains(input.Name))
                 {
+                    // Relative source markers can refer across folders. An unreadable
+                    // note makes an absent counterpart inconclusive for this scan.
+                    if (markers.Unreadable.Count > 0)
+                    {
+                        deferred++;
+                        continue;
+                    }
                     pending.Add(new PendingDocument(input.FullName, outputPath, input.LastWriteTimeUtc));
                 }
             }
@@ -405,7 +498,7 @@ public sealed class DocumentConversionService(
             .ThenBy(document => document.InputPath, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         cancellationToken.ThrowIfCancellationRequested();
-        return (ordered, collisions);
+        return (ordered, collisions, deferred);
 
         StringComparer GetComparer(string folderPath)
         {
@@ -444,12 +537,13 @@ public sealed class DocumentConversionService(
            && ModernizedExtensions.TryGetValue(sources[1].Extension, out var modernExtension)
            && modernExtension.Equals(sources[0].Extension, StringComparison.OrdinalIgnoreCase);
 
-    private static async Task<List<string>> FindConvertedInputPathsAsync(
+    private static async Task<(List<string> Paths, List<string> Unreadable)> FindConvertedInputPathsAsync(
         string vaultPath,
         EnumerationOptions enumerationOptions,
         CancellationToken cancellationToken)
     {
         var convertedInputPaths = new List<string>();
+        var unreadable = new List<string>();
 
         foreach (var markdownPath in VaultFileDiscovery.EnumerateFiles(
                      vaultPath,
@@ -483,11 +577,16 @@ public sealed class DocumentConversionService(
                 or NotSupportedException
                 or UriFormatException)
             {
-                // An unreadable or malformed Markdown note must not stop unrelated conversion work.
+                // A local read failure is not proof that the original marker is absent.
+                if (exception is IOException or UnauthorizedAccessException
+                    && exception is not (InvalidMarkdownEncodingException or MarkdownFileTooLargeException))
+                {
+                    unreadable.Add(markdownPath);
+                }
             }
         }
 
-        return convertedInputPaths;
+        return (convertedInputPaths, unreadable);
     }
 
     private static bool IsPathInsideVault(string path, string vaultPath)
@@ -611,9 +710,58 @@ public sealed class DocumentConversionService(
             directory,
             $"{VaultFileDiscovery.ConversionStagingPrefix}{Guid.NewGuid():N}");
         Directory.CreateDirectory(stagingDirectory);
-        return new StagingOutput(
-            stagingDirectory,
-            Path.Combine(stagingDirectory, Path.GetFileName(outputPath)));
+        var owner = new FileStream(Path.Combine(stagingDirectory, StageOwner), FileMode.CreateNew,
+            FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            // The marker binds cleanup to this specific operation. A matching
+            // directory name alone is insufficient authority to remove files.
+            owner.Write(Encoding.ASCII.GetBytes(Path.GetFileName(stagingDirectory)));
+            owner.Flush(flushToDisk: true);
+            return new StagingOutput(stagingDirectory,
+                Path.Combine(stagingDirectory, Path.GetFileName(outputPath)), owner);
+        }
+        catch
+        {
+            owner.Dispose();
+            throw;
+        }
+    }
+
+    private static void RecoverAbandonedStage(string directory)
+    {
+        try
+        {
+            var path = Path.Combine(directory, StageOwner);
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0
+                || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+
+            // Keep an active converter's files intact, even when two vault
+            // configurations overlap. Older unmarked directories stay untouched.
+            using (var owner = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var expected = Encoding.ASCII.GetBytes(Path.GetFileName(directory));
+                if (owner.Length != expected.Length)
+                {
+                    return;
+                }
+                var bytes = new byte[expected.Length];
+                owner.ReadExactly(bytes);
+                if (!expected.AsSpan().SequenceEqual(bytes))
+                {
+                    return;
+                }
+            }
+
+            DeleteStage(directory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // A busy or inaccessible stage is isolated from other documents.
+        }
     }
 
     private static bool TryPublishStagedDocument(
@@ -648,16 +796,32 @@ public sealed class DocumentConversionService(
 
     private static void CleanupStagingOutput(StagingOutput stagingOutput)
     {
+        stagingOutput.Owner.Dispose();
+        DeleteStage(stagingOutput.DirectoryPath);
+    }
+
+    private static void DeleteStage(string directory)
+    {
         try
         {
-            if (Directory.Exists(stagingOutput.DirectoryPath))
+            // Delete the marker last so a blocked artifact can be retried
+            // next scan. Keep nested or linked entries for manual review.
+            var entries = Directory.GetFileSystemEntries(directory);
+            foreach (var entry in entries)
             {
-                // The unique directory is operation-owned, so recursive cleanup cannot target another writer's files.
-                Directory.Delete(stagingOutput.DirectoryPath, recursive: true);
+                if ((File.GetAttributes(entry) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                {
+                    return;
+                }
             }
+            foreach (var entry in entries.Where(entry => Path.GetFileName(entry) != StageOwner))
+            {
+                FileRetry.Run(() => File.Delete(entry));
+            }
+            File.Delete(Path.Combine(directory, StageOwner));
+            Directory.Delete(directory);
         }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // The individual conversion failure remains the primary outcome.
         }
@@ -697,7 +861,10 @@ public sealed class DocumentConversionService(
             throw new InvalidDataException("Could not place an active source marker and attachment in the converted note.");
         }
 
-        await File.WriteAllTextAsync(stagedOutputPath, updated, output.Encoding, cancellationToken);
+        // Replace the private staged result only after its complete encoded
+        // bytes are durable. The later no-overwrite publication remains separate.
+        cancellationToken.ThrowIfCancellationRequested();
+        AtomicNoteFile.Replace(stagedOutputPath, updated, output, cancellationToken.ThrowIfCancellationRequested);
     }
 
     private static bool TryReadItemResult(
@@ -786,7 +953,7 @@ public sealed class DocumentConversionService(
     }
 
     // This record explicitly marks the directory and file that a single conversion operation owns.
-    private sealed record StagingOutput(string DirectoryPath, string OutputPath);
+    private sealed record StagingOutput(string DirectoryPath, string OutputPath, FileStream Owner);
 
     // Preserve DOC2MD's structured error so expected document states can be reported separately from failures.
     private sealed record CliItemResult(bool Succeeded, bool Skipped, string? Error);

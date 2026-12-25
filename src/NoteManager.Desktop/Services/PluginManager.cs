@@ -58,6 +58,7 @@ public sealed class PluginListItemViewModel : ObservableObject
 
     public bool CanChangeActivation { get; internal set; }
     internal bool StopFailed { get; set; }
+    internal Task? PendingStop { get; set; }
     internal long RunId;
 
     internal void NotifyActivationAvailabilityChanged()
@@ -161,7 +162,12 @@ public sealed class PluginManager
             IReadOnlySet<string> enabledPluginIds;
             try
             {
-                enabledPluginIds = _activationStore.Load(targetVault);
+                enabledPluginIds = _activationStore.LoadWithRecovery(targetVault, out var warning);
+                if (warning is not null)
+                {
+                    _reportStatus(targetVault, warning);
+                    _activityLog.TryWriteOperationFailure("Read plugin activation", new InvalidDataException(warning));
+                }
             }
             catch (Exception exception) when (
                 exception is IOException
@@ -285,6 +291,22 @@ public sealed class PluginManager
         {
             _lifecycleLock.Release();
             RefreshPublisher();
+        }
+    }
+
+    internal async Task<bool> TryStopForShutdownAsync(TimeSpan timeout)
+    {
+        using var deadline = new CancellationTokenSource(timeout);
+        try
+        {
+            await StopAllAsync(deadline.Token).WaitAsync(deadline.Token);
+            return Plugins.All(entry => !entry.IsRunning && !entry.StopFailed);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            _activityLog.TryWriteOperationFailure("Plugin shutdown",
+                new TimeoutException("The shutdown deadline elapsed while plugins were still stopping."));
+            return false;
         }
     }
 
@@ -413,19 +435,32 @@ public sealed class PluginManager
             return;
         }
 
-        Interlocked.Increment(ref entry.RunId);
+        // A failed manual stop can restore the same running session. Vault
+        // changes independently revoke all callbacks via ActivationGeneration.
         entry.Status = "Stopping…";
         try
         {
-            await entry.DiscoveredPlugin.Instance.StopAsync(cancellationToken);
+            // A timeout only ends our wait. Rejoin a non-cooperative stop
+            // before starting another instance or invoking StopAsync again.
+            entry.PendingStop ??= entry.DiscoveredPlugin.Instance.StopAsync(cancellationToken);
+            await entry.PendingStop.WaitAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            Interlocked.Increment(ref entry.RunId);
             entry.Status = "Still stopping";
             entry.IsRunning = false;
             entry.StopFailed = true;
             throw;
         }
+        finally
+        {
+            if (entry.PendingStop?.IsCompleted == true)
+            {
+                entry.PendingStop = null;
+            }
+        }
+        Interlocked.Increment(ref entry.RunId);
         entry.IsRunning = false;
         entry.StopFailed = false;
     }

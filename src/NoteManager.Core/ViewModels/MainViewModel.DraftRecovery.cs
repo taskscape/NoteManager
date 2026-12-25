@@ -22,6 +22,7 @@ public sealed partial class MainViewModel
 
     public string? DraftWarning => SelectedNote is { } note && _checkpointWarnings.TryGetValue(note, out var warning)
         ? warning : _draftRecoveryStore.ReadWarning;
+    public bool CanRetryRecovery => _draftRecoveryStore.ReadWarning is not null || _draftRecoveryStore.HasPendingResolution;
     public bool CanRetryDraft => SelectedNote is { IsDirty: true } note && _checkpointWarnings.ContainsKey(note);
 
     public void RetryDraftCheckpoint()
@@ -29,6 +30,64 @@ public sealed partial class MainViewModel
         if (CanRetryDraft && SelectedNote is { } note)
         {
             QueueDraftCheckpoint(note);
+        }
+    }
+
+    public async Task RetryDraftRecoveryAsync()
+    {
+        if (!IsFolderMode || _isDisposed || !CanRetryRecovery)
+        {
+            return;
+        }
+
+        var folder = CurrentFolderPath;
+        var generation = VaultGeneration;
+        try
+        {
+            var drafts = await Task.Run(() =>
+            {
+                _draftRecoveryStore.RetryResolutions();
+                return ReadDraftCheckpoints(folder);
+            });
+            if (!IsCurrentVault(folder, generation) || _isDisposed)
+            {
+                return;
+            }
+
+            // A retry can finish after the editor has changed. Offer those copies
+            // for review and leave both the live draft and its baseline alone.
+            var known = _recoverableDrafts.Values.Concat(_restoredDraftCheckpoints.Values)
+                .Concat(_otherDrafts).Select(item => item.Path).ToHashSet(StringComparer.Ordinal);
+            foreach (var draft in drafts.Where(item => known.Add(item.Path)))
+            {
+                var note = FindLoadedNote(draft.Draft.NotePath);
+                if (draft.ReviewOnly || note?.IsDirty == true || !_recoverableDrafts.TryAdd(draft.Draft.NotePath, draft))
+                {
+                    _otherDrafts.Add(draft);
+                }
+            }
+
+            _allNotes.ReplaceRange(AddMissingRecoveryNotes(_allNotes.ToArray()));
+            if (SelectedNote is { IsDirty: false, IsContentLoaded: true } selected)
+            {
+                RestoreDraftCheckpoint(selected);
+            }
+            RefreshNoteFilter();
+            foreach (var note in _checkpointWarnings.Keys.Where(item => !item.IsDirty).ToArray())
+            {
+                SetCheckpointWarning(note, null);
+            }
+            OnPropertyChanged(nameof(OtherDrafts));
+            OnPropertyChanged(nameof(DraftWarning));
+            OnPropertyChanged(nameof(CanRetryRecovery));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            _activityLog.TryWriteOperationFailure("Retry draft recovery", error);
+            if (IsCurrentVault(folder, generation))
+            {
+                SetStatus($"Could not retry draft recovery. {error.Message}");
+            }
         }
     }
 
@@ -66,6 +125,7 @@ public sealed partial class MainViewModel
 
         OnPropertyChanged(nameof(DraftWarning));
         OnPropertyChanged(nameof(CanRetryDraft));
+        OnPropertyChanged(nameof(CanRetryRecovery));
     }
 
     private IReadOnlyList<DraftRecoveryStore.StoredDraft> ReadDraftCheckpoints(string vaultPath)
@@ -88,6 +148,7 @@ public sealed partial class MainViewModel
         _checkpointWarnings.Clear();
         _restoredDraftCheckpoints.Clear();
         OnPropertyChanged(nameof(DraftWarning));
+        OnPropertyChanged(nameof(CanRetryRecovery));
         foreach (var draft in drafts)
         {
             if (draft.ReviewOnly || !_recoverableDrafts.TryAdd(draft.Draft.NotePath, draft))
@@ -168,6 +229,7 @@ public sealed partial class MainViewModel
         note.KeepDraft();
         if (baselineChanged)
         {
+            // A failed read is inconclusive until the file can be checked again.
             var kind = disk is null && IsMissingEntry(note.SourceFilePath)
                 ? NoteSaveConflictKind.ExternalDeletion
                 : NoteSaveConflictKind.ExternalModification;
@@ -253,11 +315,12 @@ public sealed partial class MainViewModel
             cancellation.Cancel();
         }
 
-        _restoredDraftCheckpoints.Remove(note, out var restored);
+        _restoredDraftCheckpoints.TryGetValue(note, out var restored);
         SetCheckpointWarning(note, null);
         try
         {
             _draftRecoveryStore.Discard(vaultPath, note.SourceFilePath, restored);
+            _restoredDraftCheckpoints.Remove(note);
             foreach (var alternative in _otherDrafts.Where(item => item.Draft.NotePath == note.SourceFilePath
                 && item.Draft.Markdown == note.PlainTextContent && !note.IsDirty).ToArray())
             {

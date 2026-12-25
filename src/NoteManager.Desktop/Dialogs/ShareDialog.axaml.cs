@@ -54,7 +54,7 @@ public partial class ShareDialog : Window
                 await CopyPublishedLinkAsync(review);
             }
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // Async event handlers cannot return faults to their caller, so contain unexpected upload failures here.
             ViewModel.ReportUnexpectedPublishingFailure(exception);
@@ -72,19 +72,19 @@ public partial class ShareDialog : Window
         var dialog = new ConfirmDialog("Recover publication", "Retry the original upload?",
             $"This sends the previously reviewed text and attachments. Your current edits stay in the editor. Files: {files}",
             "Retry original");
-        if (await dialog.ShowDialog<bool>(this))
+        // A window can close while the confirmation is open. Keep the
+        // review available and surface a failed dialog or recovery locally.
+        try
         {
-            try
+            if (await dialog.ShowDialog<bool>(this)
+                && await ViewModel.RetryOriginalPublicationAsync(review) is not null)
             {
-                if (await ViewModel.RetryOriginalPublicationAsync(review) is not null)
-                {
-                    await CopyPublishedLinkAsync(review);
-                }
+                await CopyPublishedLinkAsync(review);
             }
-            catch (Exception exception)
-            {
-                ViewModel.ReportUnexpectedPublishingFailure(exception);
-            }
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            ViewModel.ReportUnexpectedPublishingFailure(exception);
         }
     }
 
@@ -98,18 +98,32 @@ public partial class ShareDialog : Window
         var prompt = review.Publication.PendingHash is null
             ? "The existing public link will keep its contents. Reopen Share to create a separate link."
             : "Check Infostacker first. Confirm only if the previous upload did not publish. Reopen Share to start a new upload.";
-        if (await new ConfirmDialog("New link", "Start a separate publication?", prompt, "Confirm")
-                .ShowDialog<bool>(this) && ViewModel.RetirePublication(review))
+        try
         {
-            Close();
+            if (await new ConfirmDialog("New link", "Start a separate publication?", prompt, "Confirm")
+                    .ShowDialog<bool>(this) && ViewModel.RetirePublication(review))
+            {
+                Close();
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            ViewModel.ReportUnexpectedPublishingFailure(error);
         }
     }
 
-    private void SaveLink_OnClick(object? sender, RoutedEventArgs e)
+    private async void SaveLink_OnClick(object? sender, RoutedEventArgs e)
     {
         if (_review is { } review)
         {
-            ViewModel.SavePublicLinkInNote(review);
+            try
+            {
+                await ViewModel.SavePublicLinkInNoteAsync(review);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                ViewModel.ReportUnexpectedPublishingFailure(error);
+            }
         }
     }
 
@@ -117,7 +131,14 @@ public partial class ShareDialog : Window
     {
         if (_review is { } review)
         {
-            await CopyPublishedLinkAsync(review);
+            try
+            {
+                await CopyPublishedLinkAsync(review);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                ViewModel.ReportUnexpectedPublishingFailure(error);
+            }
         }
     }
 

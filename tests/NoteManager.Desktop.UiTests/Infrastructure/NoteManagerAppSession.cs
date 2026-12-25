@@ -356,7 +356,12 @@ internal sealed class NoteManagerAppSession : IDisposable
     }
 
     public void SelectNote(string fileName)
-        => SelectListItem("NotesList", fileName);
+    {
+        SelectListItem("NotesList", fileName);
+        // The row changes before asynchronous navigation has saved the
+        // previous note and loaded the next one into the editor.
+        WaitForSelectedTitle(fileName);
+    }
 
     public ListBoxItem WaitForNoteItem(string fileName)
         => WaitForListItem(WaitForByAutomationId("NotesList").AsListBox(), fileName, "NotesList");

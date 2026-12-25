@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using NoteManager.Plugins;
 
 namespace NoteManager.App.Services;
 
@@ -10,6 +11,14 @@ internal sealed class DraftRecoveryStore : IDisposable
     private readonly int _maximumBytes;
     internal string? ReadWarning { get; private set; }
     private readonly Lock _writeLock = new();
+    // The writer knows the exact bytes it published even when a later exclusive
+    // reader prevents reopening the JSON during a successful note save.
+    private readonly Dictionary<string, byte[]> _published = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, byte[]> _pendingResolution = new(StringComparer.Ordinal);
+    internal bool HasPendingResolution
+    {
+        get { lock (_writeLock) return _pendingResolution.Count > 0; }
+    }
     private readonly string _root;
     private readonly string _session = Guid.NewGuid().ToString("N");
     private FileStream? _ownerLock;
@@ -26,13 +35,25 @@ internal sealed class DraftRecoveryStore : IDisposable
     {
         ReadWarning = null;
         var folder = GetVaultFolder(vaultPath);
-        if (!Directory.Exists(folder))
+        string[] paths;
+        try
         {
+            // Directory.Exists hides access errors. A failed enumeration
+            // needs the same recovery action as a locked checkpoint.
+            paths = FileRetry.Run(() => Directory.GetFiles(folder, "*.json"));
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            ReadWarning = $"Could not read the draft folder '{folder}'. {error.Message}";
             return [];
         }
 
         var drafts = new List<StoredDraft>();
-        foreach (var path in Directory.EnumerateFiles(folder, "*.json"))
+        foreach (var path in paths)
         {
             var fileName = Path.GetFileNameWithoutExtension(path);
             var separator = fileName.LastIndexOf('-');
@@ -45,7 +66,7 @@ internal sealed class DraftRecoveryStore : IDisposable
 
             try
             {
-                using var input = VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete);
+                using var input = FileRetry.Run(() => VaultRegularFile.OpenRead(path, share: FileShare.Read | FileShare.Delete));
                 if (input.Length > _maximumBytes)
                 {
                     ReadWarning = $"An oversized draft needs manual recovery at '{path}'.";
@@ -78,8 +99,18 @@ internal sealed class DraftRecoveryStore : IDisposable
                     continue;
                 }
 
+                // Match a case-only rename to the actual directory entry without
+                // merging distinct case-sensitive names or changing the checkpoint key.
+                var notePath = Path.GetFullPath(relative, vaultPath);
+                if (File.Exists(notePath) && VaultFilePath.IsUnlinkedDescendant(vaultPath, notePath))
+                {
+                    var folderPath = Path.GetDirectoryName(notePath)!;
+                    notePath = Directory.EnumerateFiles(folderPath)
+                        .FirstOrDefault(candidate => FileSystemPathIdentity.AreSameFilePath(candidate, notePath))
+                        ?? notePath;
+                }
                 drafts.Add(new StoredDraft(path, hash,
-                    draft with { VaultPath = vaultPath, NotePath = Path.GetFullPath(relative, vaultPath) })
+                    draft with { VaultPath = vaultPath, NotePath = notePath })
                 {
                     ReviewOnly = File.Exists(Marker(path, hash, "review"))
                 });
@@ -144,6 +175,8 @@ internal sealed class DraftRecoveryStore : IDisposable
                     options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 }
 
+                options.Access = FileAccess.ReadWrite;
+                byte[] hash;
                 using (var stream = new FileStream(stagedPath, options))
                 {
                     // Bound the encoded JSON, including escaping, before replacing the known-good copy.
@@ -155,10 +188,13 @@ internal sealed class DraftRecoveryStore : IDisposable
                         throw new DraftTooLargeException();
                     }
                     stream.Flush(flushToDisk: true);
+                    stream.Position = 0;
+                    hash = SHA256.HashData(stream);
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
                 File.Move(stagedPath, destination, overwrite: true);
+                _published[destination] = hash;
             }
             finally
             {
@@ -205,17 +241,40 @@ internal sealed class DraftRecoveryStore : IDisposable
         lock (_writeLock)
         {
             var own = GetSessionPath(vaultPath, notePath);
-            if (File.Exists(own))
+            if (_published.Remove(own, out var hash))
             {
-                using var input = VaultRegularFile.OpenRead(own, share: FileShare.Read | FileShare.Delete);
-                var hash = SHA256.HashData(input);
-                input.Dispose();
-                Resolve(own, hash);
+                _pendingResolution[own] = hash;
             }
-
             if (loaded is not null)
             {
-                Resolve(loaded.Path, loaded.Hash);
+                _pendingResolution[loaded.Path] = loaded.Hash;
+            }
+            RetryResolutions();
+        }
+    }
+
+    internal void RetryResolutions()
+    {
+        lock (_writeLock)
+        {
+            Exception? failure = null;
+            foreach (var (path, hash) in _pendingResolution.ToArray())
+            {
+                try
+                {
+                    FileRetry.Run(() => Resolve(path, hash));
+                    _pendingResolution.Remove(path);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // A blocked marker must not prevent resolving another session's copy.
+                    failure ??= error;
+                }
+            }
+
+            if (failure is not null)
+            {
+                throw new IOException("Could not record draft cleanup. " + failure.Message, failure);
             }
         }
     }
@@ -231,11 +290,6 @@ internal sealed class DraftRecoveryStore : IDisposable
 
     internal static void Resolve(string path, byte[] hash)
     {
-        if (!File.Exists(path))
-        {
-            return;
-        }
-
         // A locked JSON file can outlive a successful save. Record the decision
         // first so reopening cannot silently revive that exact checkpoint.
         WriteMarker(Marker(path, hash, "resolved"));
@@ -284,6 +338,17 @@ internal sealed class DraftRecoveryStore : IDisposable
         lock (_writeLock)
         {
             _disposed = true;
+            if (_pendingResolution.Count > 0)
+            {
+                try
+                {
+                    RetryResolutions();
+                }
+                catch (IOException)
+                {
+                    // Leave unresolved copies available for manual recovery.
+                }
+            }
             if (_ownerLock is null)
             {
                 return;

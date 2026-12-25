@@ -59,6 +59,28 @@ internal sealed class GitHubReleaseServiceTests
         Assert.That(state.Available, Is.Null);
     }
 
+    [Test]
+    public async Task TransientReleaseCheckRetriesWithANewGet()
+    {
+        var handler = new BusyOnce();
+        using var client = new HttpClient(handler);
+        var release = await new GitHubReleaseService(client).GetLatestReleaseAsync(default);
+        Assert.That(release?.Version, Is.EqualTo(new Version(2, 0, 0)));
+        Assert.That(handler.Count, Is.EqualTo(2));
+    }
+
+    private sealed class BusyOnce : HttpMessageHandler
+    {
+        internal int Count;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Assert.That(request.Method, Is.EqualTo(HttpMethod.Get));
+            return Task.FromResult(++Count == 1
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"tag_name":"v2.0.0"}""") });
+        }
+    }
+
     private sealed class LatestReleaseHandler(HttpStatusCode status, string body) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(

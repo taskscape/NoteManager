@@ -275,6 +275,30 @@ public sealed class FolderLoadTransitionTests
         Assert.True(viewModel.SelectedNote.IsDirty);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedRowConstructionRollsBackOnlyAnUnchangedEmptyClaim(bool edited)
+    {
+        using var folder = new TemporaryNoteFolder();
+        using var model = new MainViewModel();
+        var path = folder.WriteNote("Untitled note.md", "");
+        var error = Assert.Throws<IOException>(() => model.LoadClaimedNote(path, () =>
+        {
+            if (edited)
+            {
+                File.WriteAllText(path, "concurrent change");
+            }
+            throw new IOException("Unable to read metadata.");
+        }));
+        Assert.Equal("Unable to read metadata.", error.Message);
+        Assert.Equal(edited, File.Exists(path));
+        if (edited)
+        {
+            Assert.Equal("concurrent change", File.ReadAllText(path));
+        }
+    }
+
     [Fact]
     public async Task NewNote_WhenItsCreationFinishesAfterOpeningAnotherVault_LeavesTheNewVaultOpen()
     {
@@ -579,6 +603,80 @@ public sealed class FolderLoadTransitionTests
         await viewModel.RefreshMarkdownFolderAsync();
         Assert.NotSame(original, viewModel.NotesView.Single(note => note.SourceFilePath == lockedPath));
         await WaitForIndexAsync(viewModel);
+    }
+
+    [Fact]
+    public async Task PluginRefreshRetriesTheListingWithoutReplayingTheCompletedOperation()
+    {
+        using var folder = new TemporaryNoteFolder();
+        folder.WriteNote("first.md", "first");
+        var scans = 0;
+        using var model = new MainViewModel(path =>
+        {
+            if (++scans == 2)
+            {
+                throw new IOException("Temporary enumeration failure.");
+            }
+            return MarkdownFolderService.LoadFolder(path);
+        });
+        await model.LoadMarkdownFolderAsync(folder.Path);
+        await WaitForIndexAsync(model);
+        folder.WriteNote("incoming.md", "new");
+        var context = new NoteManager.Plugins.PluginHostContext(folder.Path, folder.Path,
+            _ => Task.FromResult(true), _ => { }, RefreshDocumentsAsync: model.RefreshPluginDocumentsAsync);
+        Assert.True(await context.TryRefreshDocumentsAsync(default));
+        Assert.Equal(3, scans);
+        Assert.False(model.CanRetryFolderRefresh);
+        Assert.Contains(model.NotesView, note => note.FileName == "incoming.md");
+        await WaitForIndexAsync(model);
+    }
+
+    [Fact]
+    public async Task DesktopRefresh_PublishesRowsWithTheNewIndexAndKeepsNavigationDuringTheRead()
+    {
+        using var folder = new TemporaryNoteFolder();
+        var first = folder.WriteNote("first.md", "First");
+        var second = folder.WriteNote("second.md", "Second");
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var pause = false;
+        using var model = new MainViewModel(path =>
+        {
+            if (pause && path == first)
+            {
+                started.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+            }
+            return MarkdownFileRevision.Read(path);
+        });
+        model.UseDesktopNavigation();
+        await model.LoadMarkdownFolderAsync(folder.Path, first);
+        await WaitForIndexAsync(model);
+        folder.WriteNote("added.md", "milestones");
+        pause = true;
+        var refresh = model.RefreshMarkdownFolderAsync();
+        try
+        {
+            await WaitForSetAsync(started);
+            // The old index can still be searched while the replacement is staged.
+            Assert.Equal(2, model.NotesView.Count);
+            var notifications = new List<string?>();
+            model.PropertyChanged += (_, args) => notifications.Add(args.PropertyName);
+            await model.SelectNoteAsync(model.NotesView.Single(note => note.SourceFilePath == second));
+            // The desktop binds to SelectedNote, so a method-name notification is insufficient.
+            Assert.Contains(nameof(model.SelectedNote), notifications);
+        }
+        finally
+        {
+            release.Set();
+        }
+        await refresh;
+        await WaitForIndexAsync(model);
+        Assert.Equal(3, model.NotesView.Count);
+        Assert.Equal(second, model.SelectedNote?.SourceFilePath);
+        Assert.Equal("Second", model.SelectedNote?.PlainTextContent);
+        var results = NoteSearchIndexService.Search(folder.Path, "body:milestones", 10, default);
+        Assert.Equal("added.md", Assert.Single(results.Hits).Name);
     }
 
     private static async Task WaitForSetAsync(ManualResetEventSlim gate)
